@@ -2,12 +2,6 @@
 	Tools = ordered() {
 		AdvancedDirtRemoval11 = MacroOperator {
 			Inputs = ordered() {
-				Input1 = InstanceInput {
-					SourceOp = "OpticalFlow1",
-					Source = "Advanced.NumIters",
-					Name = "Aggressiveness",
-					Default = 2,
-				},
 				MainInput1 = InstanceInput {
 					SourceOp = "CustomFilter1",
 					Source = "Input",
@@ -23,7 +17,7 @@
 				Input4 = InstanceInput {
 					SourceOp = "AutomaticDirtRemoval1",
 					Source = "temporalThreshold",
-					Default = 0.8,
+					Default = 0.45,
 				},
 				Input5 = InstanceInput {
 					SourceOp = "AutomaticDirtRemoval1",
@@ -38,7 +32,7 @@
 				Input7 = InstanceInput {
 					SourceOp = "AutomaticDirtRemoval1",
 					Source = "motionThreshold",
-					Default = 25.2,
+					Default = 25,
 				},
 				Input8 = InstanceInput {
 					SourceOp = "AutomaticDirtRemoval1",
@@ -61,6 +55,12 @@
 					SourceOp = "ChannelBooleans1",
 					Source = "Background",
 					Name = "Mask Paint/Magic Mask",
+				},
+				Input1 = InstanceInput {
+					SourceOp = "OpticalFlow1",
+					Source = "Advanced.NumIters",
+					Name = "Motion Mask Safety",
+					Default = 2,
 				},
 				Input11 = InstanceInput {
 					SourceOp = "Switch1",
@@ -303,11 +303,11 @@
 						},
 						motionEstType = Input { Value = FuID { "OF_MODE_HS_BETTER" }, },
 						supportLength = Input { Value = FuID { "SUPPORT_LENGTH_4" }, },
-						temporalThreshold = Input { Value = 0.8, },
+						temporalThreshold = Input { Value = 0.45, },
 						dirtSize = Input { Value = 0.01, },
 						showRepairMask = Input { Value = 0, },
 						fineControlGroup = Input { Value = 1, },
-						motionThreshold = Input { Value = 25.2, },
+						motionThreshold = Input { Value = 25, },
 						edgeAttenuation = Input { Value = 0, },
 						blendGroup = Input { Value = 0, },
 						blendIn = Input { Value = 1, },
