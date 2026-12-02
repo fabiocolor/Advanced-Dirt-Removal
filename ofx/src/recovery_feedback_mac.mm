@@ -18,11 +18,13 @@
 @property(strong) NSPanel *panel;
 @property(strong) NSTextField *status;
 @property(strong) NSTextField *detail;
+@property(strong) NSTextField *hint;
 @property(strong) NSProgressIndicator *bar;
 @property(strong) NSButton *button;
 @property(strong) NSTimer *timer;
 - (void)tick;
 - (void)cancelOrClose:(id)sender;
+- (BOOL)requestCancelIfBusy;
 @end
 static NSMutableSet<FBCADRRecoveryProgress*> *controllers;
 static std::atomic<bool> presentationUsed{false};
@@ -40,22 +42,27 @@ static std::atomic<bool> presentationUsed{false};
  else if(phase==S::Cancelled)self.status.stringValue=[NSString stringWithFormat:@"Cancelled — %d / %d frames saved",done,total];
  else self.status.stringValue=@"Calculation failed — see the plugin error";
  self.detail.stringValue=[NSString stringWithFormat:@"Elapsed: %.1f seconds%@",elapsed,busy&&snapshot->cancel?@" · stopping at a safe boundary":@""];
- self.button.title=busy?@"Cancel":@"Close";self.button.enabled=!busy||!snapshot->cancel;
+ const char*hint=recovery_feedback::queuedHint(*snapshot,elapsed);
+ self.hint.stringValue=hint?[NSString stringWithUTF8String:hint]:@"";
+ // After Cancel the button closes the panel; running work keeps stopping in the background.
+ self.button.title=busy&&!snapshot->cancel?@"Cancel":@"Close";self.button.enabled=YES;
  if(self.panel.visible&&(phase!=lastLoggedPhase||done/10!=lastLoggedBucket)){
   std::fprintf(stderr,"ADR visible auto-recovery panel: %s | %s | %.0f%%\n",self.status.stringValue.UTF8String,self.detail.stringValue.UTF8String,self.bar.doubleValue);
   lastLoggedPhase=phase;lastLoggedBucket=done/10;
  }
  if(!busy){[self.timer invalidate];self.timer=nil;}
 }
-- (void)cancelOrClose:(id)sender {
+- (BOOL)requestCancelIfBusy {
  const int phase=snapshot->phase.load();
- if(phase==recovery_feedback::State::Queued||phase==recovery_feedback::State::Running){snapshot->cancel=true;[self tick];}
- else [self.panel close];
+ if((phase==recovery_feedback::State::Queued||phase==recovery_feedback::State::Running)&&!snapshot->cancel){recovery_feedback::requestCancel(*snapshot);[self tick];return YES;}
+ return NO;
+}
+- (void)cancelOrClose:(id)sender {
+ if(![self requestCancelIfBusy])[self.panel close];
 }
 - (BOOL)windowShouldClose:(NSWindow*)sender {
- const int phase=snapshot->phase.load();
- if(phase==recovery_feedback::State::Queued||phase==recovery_feedback::State::Running){snapshot->cancel=true;[self tick];return NO;}
- return YES;
+ // The first click cancels; a second click always closes, even if the host never renders again.
+ return ![self requestCancelIfBusy];
 }
 - (void)windowWillClose:(NSNotification*)notification {
  [self.timer invalidate];self.timer=nil;self.panel.delegate=nil;[controllers removeObject:self];
@@ -74,15 +81,16 @@ void show(const std::shared_ptr<State>&state){
  if(!controllers)controllers=[NSMutableSet new];
  for(FBCADRRecoveryProgress *old in [controllers copy])if(old->snapshot->phase.load()>=State::Complete)[old.panel close];
  FBCADRRecoveryProgress *ui=[FBCADRRecoveryProgress new];ui->lastLoggedPhase=-1;ui->lastLoggedBucket=-1;ui->snapshot=state;ui->opened=std::chrono::steady_clock::now();
- ui.panel=[[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,490,156) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
+ ui.panel=[[NSPanel alloc] initWithContentRect:NSMakeRect(0,0,490,200) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
  ui.panel.title=[NSString stringWithUTF8String:state->title.c_str()];ui.panel.releasedWhenClosed=NO;ui.panel.delegate=ui;
  ui.panel.hidesOnDeactivate=YES;ui.panel.floatingPanel=YES;ui.panel.becomesKeyOnlyIfNeeded=YES;
  ui.panel.collectionBehavior=NSWindowCollectionBehaviorFullScreenAuxiliary|NSWindowCollectionBehaviorMoveToActiveSpace;
- ui.status=[NSTextField labelWithString:@""];ui.status.frame=NSMakeRect(20,112,450,24);ui.status.font=[NSFont systemFontOfSize:14 weight:NSFontWeightMedium];
- ui.bar=[[NSProgressIndicator alloc]initWithFrame:NSMakeRect(20,86,450,16)];ui.bar.minValue=0;ui.bar.maxValue=100;
- ui.detail=[NSTextField labelWithString:@""];ui.detail.frame=NSMakeRect(20,55,450,22);
+ ui.status=[NSTextField labelWithString:@""];ui.status.frame=NSMakeRect(20,156,450,24);ui.status.font=[NSFont systemFontOfSize:14 weight:NSFontWeightMedium];
+ ui.bar=[[NSProgressIndicator alloc]initWithFrame:NSMakeRect(20,130,450,16)];ui.bar.minValue=0;ui.bar.maxValue=100;
+ ui.detail=[NSTextField labelWithString:@""];ui.detail.frame=NSMakeRect(20,99,450,22);
+ ui.hint=[NSTextField wrappingLabelWithString:@""];ui.hint.frame=NSMakeRect(20,50,450,44);ui.hint.textColor=NSColor.secondaryLabelColor;ui.hint.font=[NSFont systemFontOfSize:12];
  ui.button=[NSButton buttonWithTitle:@"Cancel" target:ui action:@selector(cancelOrClose:)];ui.button.frame=NSMakeRect(370,15,100,28);ui.button.bezelStyle=NSBezelStyleRounded;
- for(NSView *v in @[ui.status,ui.bar,ui.detail,ui.button])[ui.panel.contentView addSubview:v];
+ for(NSView *v in @[ui.status,ui.bar,ui.detail,ui.hint,ui.button])[ui.panel.contentView addSubview:v];
  [controllers addObject:ui];[ui tick];
  ui.timer=[NSTimer timerWithTimeInterval:.1 repeats:YES block:^(NSTimer*){[ui tick];}];
  [[NSRunLoop mainRunLoop]addTimer:ui.timer forMode:NSRunLoopCommonModes];

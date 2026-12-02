@@ -819,8 +819,20 @@ int main(int argc,char**argv){
   verify(e.output.images[100]->backing==before,"cancelled analysis publishes no output pixels");
   progressCancel=false;progressV1=nullptr;
   verify(calculate()==kOfxStatOK,"queue native presentation cancellation test");
-  auto feedback=std::atomic_load(&i.recoveryFeedback);verify(bool(feedback),"each calculation owns a presentation snapshot");feedback->cancel=true;
-  verify(renderAnalysis()!=kOfxStatOK&&i.recoveryState==Instance::Cancelled,"presentation cancels work without host progress support");
+  auto feedback=std::atomic_load(&i.recoveryFeedback);verify(bool(feedback),"each calculation owns a presentation snapshot");
+  // Workshop 1 Dec 2026: with Bypass on, Resolve never made the full render a
+  // queued request waits for, and the panel's Cancel stayed "Cancelling..." forever.
+  verify(recovery_feedback::queuedHint(*feedback,1.)==nullptr&&recovery_feedback::queuedHint(*feedback,4.)!=nullptr,"a waiting request explains itself after a few seconds");
+  ++feedback->thumbnailsWhileQueued;verify(std::string(recovery_feedback::queuedHint(*feedback,4.)).find("Bypass")!=std::string::npos,"thumbnails without a full render point at Bypass");
+  recovery_feedback::requestCancel(*feedback);
+  verify(feedback->phase==recovery_feedback::State::Cancelled&&recovery_feedback::queuedHint(*feedback,10.)==nullptr,"panel Cancel ends a queued request without any host render");
+  {Properties needed;verify(plugin->mainEntry(kOfxImageEffectActionGetFramesNeeded,handle,ip,H(needed))==kOfxStatOK&&needed.doubles["OfxImageClipPropFrameRange_Source"]==std::vector<double>({100.,104.}),"cancelled request no longer declares the whole shot");}
+  verify(!i.calculateRequested&&i.recoveryState==Instance::Cancelled&&feedback->phase==recovery_feedback::State::Cancelled,"plugin drops the cancelled request outside a render");
+  verify(calculate()==kOfxStatOK,"queue running presentation cancellation test");
+  feedback=std::atomic_load(&i.recoveryFeedback);verify(feedback&&!feedback->cancel,"new calculation does not inherit the queued Cancel");
+  {std::function<void()> cancelWhileRunning;cancelWhileRunning=[&]{if(feedback->phase!=recovery_feedback::State::Running){duringImage=cancelWhileRunning;return;}recovery_feedback::requestCancel(*feedback);};duringImage=cancelWhileRunning;}
+  verify(renderAnalysis()!=kOfxStatOK&&i.recoveryState==Instance::Cancelled,"presentation cancels running work without host progress support");
+  duringImage=nullptr;
   verify(feedback->phase==recovery_feedback::State::Cancelled&&e.output.images[100]->backing==before,"presentation receives terminal cancellation; no partial output published");
   const auto folder=logFolder/"analysis-mattes";
   paint_ui::setText(handle,"recovery_folder",folder.u8string());
@@ -1025,8 +1037,11 @@ int main(int argc,char**argv){
   setDouble(ip,kOfxPropTime,0,100);
   const auto previewFolder=logFolder/"preview-must-not-save-mattes";setString(H(e.parameters.at("recovery_folder").props),kOfxParamPropDefault,0,previewFolder.u8string().c_str());setInt(H(e.parameters.at("auto_recovery").props),kOfxParamPropDefault,0,1);
   const bool queued=instance(handle).calculateRequested;const auto state=instance(handle).recoveryState.load();instance(handle).calculateRequested=true;instance(handle).recoveryState=Instance::Queued;
+  auto waiting=std::make_shared<recovery_feedback::State>();auto previousFeedback=std::atomic_load(&instance(handle).recoveryFeedback);std::atomic_store(&instance(handle).recoveryFeedback,waiting);
   verify(plugin->mainEntry(kOfxImageEffectActionRender,handle,ip,nullptr)==kOfxStatOK,"tiny auto-recovery preview renders");
   verify(instance(handle).calculateRequested&&instance(handle).recoveryState==Instance::Queued&&!std::filesystem::exists(previewFolder),"preview does not consume queued native analysis or save reduced mattes");
+  verify(waiting->thumbnailsWhileQueued==1,"thumbnail renders while queued are counted for the Bypass hint");
+  std::atomic_store(&instance(handle).recoveryFeedback,previousFeedback);
   instance(handle).calculateRequested=queued;instance(handle).recoveryState=state;
   e.source.images=std::move(nativeSource);e.output.images=std::move(nativeOutput);e.original.images=std::move(nativeOriginal);e.original.props=originalProperties;testRod=nativeRod;
   // The mock host hands out pointers to its parameter objects as OFX handles.

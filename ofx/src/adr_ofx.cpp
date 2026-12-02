@@ -761,8 +761,20 @@ Settings readSettings(Instance&i,double time){
  s.encoding=s.encoding==1;s.mode=s.mode>0?1:0;s.view=std::max(0,std::min(7,s.view));s.confidence=std::max(.5,std::min(.99,s.confidence));
  return s;
 }
+// A request cancelled from its panel before any render started ends here, from
+// any action, without needing the full render the host may never make (for
+// example with Bypass on). Only atomics change, so metadata actions may call it.
+bool dropCancelledRequest(Instance&i){
+ auto feedback=std::atomic_load(&i.recoveryFeedback);
+ if(!feedback||!feedback->cancel||i.recoveryState.load()!=Instance::Queued)return false;
+ int queued=Instance::Queued;if(!i.recoveryState.compare_exchange_strong(queued,Instance::Cancelled))return false;
+ i.calculateRequested=false;i.cancelCalculation=true;feedback->phase=recovery_feedback::State::Cancelled;
+ adrlog::info(i.label()+" auto recovery: request cancelled before Resolve started it");
+ return true;
+}
 void syncRecoveryFeedback(Instance&i){
  auto feedback=std::atomic_load(&i.recoveryFeedback);if(!feedback)return;
+ dropCancelledRequest(i);
  if(feedback->cancel)i.cancelCalculation=true;
  feedback->done=i.recoveryDone.load();feedback->total=i.recoveryTotal.load();feedback->seconds=i.recoverySeconds.load();
  const int state=i.recoveryState.load();
@@ -787,7 +799,7 @@ void refreshRecoveryUI(OfxImageEffectHandle e){
  const int done=i.recoveryDone.load(),total=i.recoveryTotal.load();const double secs=i.recoverySeconds.load();
  char text[256];
  switch(state){
-  case Instance::Queued:std::snprintf(text,sizeof text,"Queued: waiting for Resolve to render");break;
+  case Instance::Queued:std::snprintf(text,sizeof text,"Queued: waiting for Resolve to render this node (is Bypass off?)");break;
   case Instance::Running:std::snprintf(text,sizeof text,"%s %d/%d frames (%.0f%%), %.1f s",i.cancelCalculation?"Cancelling":"Calculating",done,total,100.*done/std::max(1,total),secs);break;
   case Instance::Complete:std::snprintf(text,sizeof text,"Complete: %d frames in %.1f s (%.2f s/frame)",done,secs,secs/std::max(1,done));break;
   case Instance::Cancelled:std::snprintf(text,sizeof text,"Cancelled: %d/%d frames saved",done,total);break;
@@ -1096,7 +1108,12 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
  } completeTiming{i,frameTime(in)};
  const double sx=number(in,kOfxImageEffectPropRenderScale,0),sy=number(in,kOfxImageEffectPropRenderScale,1);
  require(sx>0&&sx<=1&&sy>0&&sy<=1,"Invalid render scale");
- if(sx!=1.||sy!=1.)return renderPreview(e,in,i,sx,sy);
+ if(sx!=1.||sy!=1.){
+  // A queued calculation only starts in a full render. Count thumbnails so the
+  // panel can tell the user that Resolve is drawing them but not this node.
+  if(!dropCancelledRequest(i)&&i.calculateRequested){auto feedback=std::atomic_load(&i.recoveryFeedback);if(feedback&&feedback->phase.load()==recovery_feedback::State::Queued&&feedback->thumbnailsWhileQueued++==0)adrlog::info(i.label()+" auto recovery: Resolve is rendering thumbnails but not this node; waiting for a full render");}
+  return renderPreview(e,in,i,sx,sy);
+ }
  try{
 #if ADR_HOST_METAL_TRANSPORT
   HostMetalScope transport(in);
@@ -1120,7 +1137,7 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
   std::ostringstream key;key<<identity<<'|'<<range[0]<<'|'<<range[1]<<'|'<<w<<'x'<<h<<'|'<<i.generation<<"|enc"<<st.encoding<<(windowed?"|spanish-window":"");
   const int sourceKind=paint_ui::getInt(e,"paint_source_kind");
   const bool prepared=sourceKind!=0;
-  if(!prepared&&st.mode&&st.maskMode!=2&&i.calculateRequested.exchange(false)){
+  if(!prepared&&st.mode&&st.maskMode!=2&&!dropCancelledRequest(i)&&i.calculateRequested.exchange(false)){
    try{calculateShot(e,i);}catch(const Error&ex){i.recoveryState=std::strstr(ex.what(),"render aborted")?Instance::Cancelled:Instance::Failed;syncRecoveryFeedback(i);throw;}catch(...){i.recoveryState=Instance::Failed;syncRecoveryFeedback(i);throw;}
   }
   const int index=time-range[0],count=range[1]-range[0]+1;
@@ -1515,6 +1532,7 @@ ss(p,kOfxPropLabel,ADR_PLUGIN_LABEL);ss(p,kOfxImageEffectPluginPropGrouping,"Fab
  }
  if(!std::strcmp(action,kOfxImageEffectActionGetFramesNeeded)){
   const int t=frameTime(in);auto&i=instance(e);const auto r=sourceRange(i);
+  dropCancelledRequest(i);  // a cancelled request no longer declares the whole shot
   double v[2]={double(t),double(t)};
   if(t>=r[0]&&t<=r[1]&&(i.prepareRequested||(paint_ui::getInt(e,"paint_source_kind")==0&&!untouchedSpanish(e,t)))){
    if(spanishWindow(e,t)){if(!nativeScale(in)||!spanishCleanCached(e,t)){v[0]=std::max(r[0],t-kSpanishBack);v[1]=std::min(r[1],t+kSpanishAhead);}}
