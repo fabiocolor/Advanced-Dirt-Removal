@@ -29,7 +29,7 @@ constexpr COLORREF accent = RGB(104, 166, 213);
 struct Panel {
  std::shared_ptr<State> state;
  HWND owner = nullptr;
- HWND window = nullptr, status = nullptr, details = nullptr, progress = nullptr, button = nullptr;
+ HWND window = nullptr, status = nullptr, details = nullptr, hint = nullptr, progress = nullptr, button = nullptr;
  HFONT font = nullptr;
  std::chrono::steady_clock::time_point opened = std::chrono::steady_clock::now();
  std::atomic<bool> stop{false}, exited{false};
@@ -84,8 +84,12 @@ void refresh(Panel& panel) {
  InvalidateRect(panel.progress, nullptr, FALSE);
  SetWindowTextW(panel.status, status);
  SetWindowTextW(panel.details, details);
- SetWindowTextW(panel.button, busy ? L"Cancel" : L"Close");
- EnableWindow(panel.button, !cancelling);
+ wchar_t hint[192]{};
+ if (const char* text = queuedHint(state, elapsed)) MultiByteToWideChar(CP_UTF8, 0, text, -1, hint, 192);
+ SetWindowTextW(panel.hint, hint);
+ // After Cancel the button closes the panel; running work keeps stopping in the background.
+ SetWindowTextW(panel.button, busy && !cancelling ? L"Cancel" : L"Close");
+ EnableWindow(panel.button, TRUE);
 }
 
 void fill(HDC dc, const RECT& rect, COLORREF color) {
@@ -109,7 +113,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
    }
    case WM_CTLCOLORSTATIC: {
     const auto dc = reinterpret_cast<HDC>(wParam);
-    SetTextColor(dc, reinterpret_cast<HWND>(lParam) == panel->details ? secondary : foreground);
+    const auto control = reinterpret_cast<HWND>(lParam);
+    SetTextColor(dc, control == panel->details || control == panel->hint ? secondary : foreground);
     SetBkColor(dc, background);
     return reinterpret_cast<LRESULT>(panel->backdrop);
    }
@@ -154,8 +159,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     if (LOWORD(wParam) != actionButton || HIWORD(wParam) != BN_CLICKED) break;
     [[fallthrough]];
    case WM_CLOSE:
-    if (isBusy(panel->state->phase.load())) {
-     panel->state->cancel = true;
+    // The first click cancels; a second click always closes, even if the host never renders again.
+    if (isBusy(panel->state->phase.load()) && !panel->state->cancel.load()) {
+     requestCancel(*panel->state);
      refresh(*panel);
     } else {
      DestroyWindow(window);
@@ -197,7 +203,7 @@ void runPanel(Panel& panel) {
  const auto px = [dpi](int size) { return MulDiv(size, dpi ? dpi : 96, 96); };
  const DWORD style = WS_CAPTION | WS_SYSMENU;
  const DWORD extraStyle = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
- RECT size{0, 0, px(470), px(144)};
+ RECT size{0, 0, px(470), px(184)};
  AdjustWindowRectExForDpi(&size, style, FALSE, extraStyle, dpi ? dpi : 96);
  RECT anchor{};
  if (!owner || !GetWindowRect(owner, &anchor)) SystemParametersInfoW(SPI_GETWORKAREA, 0, &anchor, 0);
@@ -220,13 +226,14 @@ void runPanel(Panel& panel) {
  panel.status = child(L"STATIC", SS_NOPREFIX, 16, 16, 438, 22);
  panel.progress = child(L"STATIC", SS_OWNERDRAW, 16, 46, 438, 8, progressControl);
  panel.details = child(L"STATIC", SS_NOPREFIX, 16, 69, 438, 22);
- panel.button = child(L"BUTTON", BS_OWNERDRAW, 354, 100, 100, 28, actionButton);
- if (panel.status && panel.details && panel.progress && panel.button &&
+ panel.hint = child(L"STATIC", SS_NOPREFIX, 16, 96, 438, 40);
+ panel.button = child(L"BUTTON", BS_OWNERDRAW, 354, 142, 100, 28, actionButton);
+ if (panel.status && panel.details && panel.hint && panel.progress && panel.button &&
      SetTimer(panel.window, refreshTimer, 100, nullptr)) {
   panel.font = CreateFontW(-px(15), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
    DEFAULT_PITCH, L"Segoe UI");
-  for (HWND label : {panel.status, panel.details, panel.button})
+  for (HWND label : {panel.status, panel.details, panel.hint, panel.button})
    SendMessageW(label, WM_SETFONT, reinterpret_cast<WPARAM>(panel.font), FALSE);
   refresh(panel);
   ShowWindow(panel.window, SW_SHOWNOACTIVATE);
