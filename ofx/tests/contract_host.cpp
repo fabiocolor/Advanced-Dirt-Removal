@@ -789,6 +789,7 @@ int main(int argc,char**argv){
  // avoid rerunning either cleaning or classification.
  {
   pas.paramSetValue=paintSetValue;pas.paramGetPropertySet=paintParameterProperties;
+  paint_ui::setText(handle,"recovery_folder",(logFolder/"cancel-mattes").u8string());
   Properties changed;setString(H(changed),kOfxPropType,0,kOfxTypeParameter);setString(H(changed),kOfxPropName,0,"recovery_calculate");
   setString(H(changed),kOfxPropChangeReason,0,kOfxChangeUserEdited);
   auto calculate=[&]{return plugin->mainEntry(kOfxActionInstanceChanged,handle,H(changed),nullptr);};
@@ -830,9 +831,13 @@ int main(int argc,char**argv){
   verify(!i.calculateRequested&&i.recoveryState==Instance::Cancelled&&feedback->phase==recovery_feedback::State::Cancelled,"plugin drops the cancelled request outside a render");
   verify(calculate()==kOfxStatOK,"queue running presentation cancellation test");
   feedback=std::atomic_load(&i.recoveryFeedback);verify(feedback&&!feedback->cancel,"new calculation does not inherit the queued Cancel");
-  {std::function<void()> cancelWhileRunning;cancelWhileRunning=[&]{if(feedback->phase!=recovery_feedback::State::Running){duringImage=cancelWhileRunning;return;}recovery_feedback::requestCancel(*feedback);};duringImage=cancelWhileRunning;}
-  verify(renderAnalysis()!=kOfxStatOK&&i.recoveryState==Instance::Cancelled,"presentation cancels running work without host progress support");
-  duringImage=nullptr;
+  {
+   std::function<void()> cancelWhileRunning;
+   cancelWhileRunning=[&]{if(feedback->phase!=recovery_feedback::State::Running){duringImage=cancelWhileRunning;return;}recovery_feedback::requestCancel(*feedback);};
+   duringImage=cancelWhileRunning;
+   verify(renderAnalysis()!=kOfxStatOK&&i.recoveryState==Instance::Cancelled,"presentation cancels running work without host progress support");
+   duringImage=nullptr;
+  }
   verify(feedback->phase==recovery_feedback::State::Cancelled&&e.output.images[100]->backing==before,"presentation receives terminal cancellation; no partial output published");
   const auto folder=logFolder/"analysis-mattes";
   paint_ui::setText(handle,"recovery_folder",folder.u8string());
