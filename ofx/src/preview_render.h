@@ -78,15 +78,20 @@ OfxStatus renderPreview(OfxImageEffectHandle e,OfxPropertySetHandle in,Instance&
   auto pad=[&](const std::vector<float>&rgb){std::vector<float> v(size_t(pw)*ph*3);for(int y=0;y<ph;++y)for(int x=0;x<pw;++x)for(int c=0;c<3;++c)v[(size_t(y)*pw+x)*3+c]=rgb[(size_t(std::min(y,h-1))*w+std::min(x,w-1))*3+c];return v;};
   if(settings.encoding)controls.extended_range=1;
   if(controls.limit_spot_size)controls.largest_spot=std::clamp(int(std::lround(controls.largest_spot*std::sqrt(sx*sy))),1,256);
-  if(spanishWindow(e,time)){range[0]=std::max(range[0],time-kSpanishBack);range[1]=std::min(range[1],time+kSpanishAhead);}
+  const bool spanish=spanishWindow(e,time);
+  range[0]=std::max(range[0],time-(spanish?kSpanishBack:kWarmupBack));
+  range[1]=std::min(range[1],time+(spanish?kSpanishAhead:kLookAhead));
+  const int target=time-range[0];
   char error[2048]={};std::unique_ptr<adr_sequence,decltype(&adr_sequence_destroy)> sequence(adr_sequence_create(context(),&controls,pw,ph,range[1]-range[0]+1,error,sizeof error),adr_sequence_destroy);
   require(bool(sequence),std::string("Preview sequence: ")+error,kOfxStatFailed);
   std::vector<float> repaired(size_t(pw)*ph*3),linear;
   for(;;){
    require(!fx->abort(e),"Preview render aborted",kOfxStatFailed);
-   const int f=adr_sequence_pull(sequence.get(),repaired.data(),size_t(pw)*12,error,sizeof error);
+   const int f=adr_sequence_next_output(sequence.get())==target
+    ?adr_sequence_pull(sequence.get(),repaired.data(),size_t(pw)*12,error,sizeof error)
+    :adr_sequence_skip(sequence.get(),error,sizeof error);
    require(f>=-1,std::string("Preview repair: ")+error,kOfxStatFailed);
-   if(f==time-range[0])break;
+   if(f==target)break;
    if(f>=0)continue;
    const int next=adr_sequence_next_source(sequence.get());require(next>=0,"Preview sequence stalled",kOfxStatFailed);
    auto raw=pad(range[0]+next==time?working:read(range[0]+next));const float* pixels=raw.data();

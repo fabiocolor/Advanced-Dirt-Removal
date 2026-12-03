@@ -375,14 +375,18 @@ struct Instance {
  int cachedFrame=std::numeric_limits<int>::min();
  std::atomic<int> frameW{0},frameH{0}; // last rendered size, so frames-needed can find a cached Spanish clean
  frame_cache::Cache::Frame cached;  // immutable shared output, top-down packed RGB
- // While Paint in viewer is on: the last few cleaned frames, so stepping back
- // and forth to paint does not clean them again. Same key as the sequence.
- std::map<int,frame_cache::Cache::Frame> recent;
- size_t recentBytes=0;  // this instance's share of the process-wide window budget
+ // Bounded per-node LRU window of cleaned frames, keyed by cleanKeyFor(...).
+ // Protected by pinLock so GetFramesNeeded can inspect and pin cached frames
+ // without taking the render lock.
+ struct RecentEntry {uint64_t print=0;frame_cache::Cache::Frame frame;size_t bytes=0;uint64_t used=0;};
+ std::map<std::string,RecentEntry> recent;
+ uint64_t recentClock=0;
+ std::atomic<size_t> recentBytes{0};  // this instance's share of the process-wide window budget
  void recentClear();
- // A Spanish clean that frames-needed promised to reuse ([t,t] declared),
- // held so a shared-cache eviction cannot leave the render without its frames.
- // Released by that frame's render or a purge; at most 4 (then frames-needed declares the full window).
+ // A cleaned frame that frames-needed promised to reuse ([t,t] declared),
+ // held so eviction cannot leave the render without its frames.
+ // Released by that frame's render or a purge; at most 8 (oldest evicted if
+ // the host queries more without rendering).
  struct Pin {uint64_t print=0;frame_cache::Cache::Frame frame;uint64_t order=0;};
  std::mutex pinLock;std::map<std::string,Pin> pins;uint64_t pinOrder=0;
  void clearPins(){std::lock_guard<std::mutex> g(pinLock);pins.clear();}
@@ -423,7 +427,7 @@ struct Instance {
   }
   rendered=servedCached=0;renderMs=0;sourceSeen=flatWarned=rangeWarned=false;
  }
- void close(){sourcePrints.clear();originalSource.clear();preparedFrames.clear();summary("closed");prefetchTime=std::numeric_limits<int>::min();const bool live=sequence!=nullptr;if(sequence)adr_sequence_destroy(sequence);sequence=nullptr;if(history)adr_history_destroy(history);history=nullptr;key.clear();cachedFrame=std::numeric_limits<int>::min();cached.reset();recentClear();recoveryIdFor.clear();
+ void close(){sourcePrints.clear();originalSource.clear();preparedFrames.clear();summary("closed");prefetchTime=std::numeric_limits<int>::min();const bool live=sequence!=nullptr;if(sequence)adr_sequence_destroy(sequence);sequence=nullptr;if(history)adr_history_destroy(history);history=nullptr;key.clear();cachedFrame=std::numeric_limits<int>::min();cached.reset();recentClear();clearPins();recoveryIdFor.clear();
   // A closed sequence (new settings or clip, error, instance gone) leaves its
   // buffers in the engine's reuse pool. Release them: the next sequence may use
   // other sizes, and on unified-memory Macs pooled buffers are system RAM.
@@ -437,7 +441,7 @@ struct Instance {
 // the memory growth of issue #9.
 std::atomic<size_t> recentTotalBytes{0};
 size_t recentBudget(){const size_t shared=frame_cache::shared().capacity();return std::min<size_t>(size_t(2)<<30,std::max<size_t>(size_t(512)<<20,shared));}
-void Instance::recentClear(){recentTotalBytes-=recentBytes;recentBytes=0;recent.clear();}
+void Instance::recentClear(){std::lock_guard<std::mutex> g(pinLock);const size_t prev=recentBytes.exchange(0);recentTotalBytes-=prev;recent.clear();}
 Instance& instance(OfxImageEffectHandle e){void*p=nullptr;check(prop->propGetPointer(properties(e),kOfxPropInstanceData,0,&p),"instance data");require(p,"missing instance",kOfxStatErrBadHandle);return *static_cast<Instance*>(p);}
 void updateRecoveryEnabled(Instance&);
 void refreshRecoveryUI(OfxImageEffectHandle);
@@ -820,34 +824,49 @@ paint::Document frameStrokes(Instance&i,int time){
  if(params->paramGetValueAtTime(i.parameters.at("paint_data"),time,&text)==kOfxStatOK&&text&&*text)return paint::decode(text);
  return {};
 }
-// Spanish dirt removal cleans the finished picture as its own pass: each
-// painted frame is cleaned from its own window of source frames, never from
-// the clip start, so Resolve renders the nodes before it only for those
-// frames. The engine needs 3 frames ahead; 8 back matched the full-shot
-// output exactly, including fast pans, in the native-host qualification.
+// Bounded lookback window for cold mid-shot jumps, previews, and Spanish passes.
+// Sequential renders from frame 0 still keep one continuous sequence with full
+// motion history. 8 frames back matched full-shot output exactly across fast
+// pans and cuts, while preventing multi-node Resolve pipelines from replaying
+// hundreds of upstream frames from frame 0 on every seek or stacked render.
+constexpr int kWarmupBack=8,kLookAhead=4;
 constexpr int kSpanishBack=8,kSpanishAhead=3;
 bool spanishWindow(OfxImageEffectHandle e,int time){
  auto&i=instance(e);
  return paintHost()&&paint_ui::getInt(e,"paint_source_kind")==0&&!i.prepareRequested&&readSettings(i,time).maskMode==2;
 }
-// Key of a cleaned frame in the shared cache (the engine picture, without strokes).
+// Key of a cleaned frame in the shared cache and per-node LRU window (without strokes).
 std::string cleanKeyFor(Instance&i,const std::string&identity,const std::array<int,2>&range,int w,int h,int encoding,bool windowed,int time){
  std::ostringstream ck;ck<<i.id<<'|'<<i.generation<<'|'<<identity<<'|'<<range[0]<<'|'<<range[1]<<'|'<<w<<'x'<<h<<"|enc"<<encoding<<(windowed?"|spanish-window":"")<<"|frame"<<time;return ck.str();
 }
-// A painted Spanish frame whose clean is already cached needs only its own
-// frame from the host. Without this Resolve re-renders the 12 frames before
-// it (all nodes upstream) for every stroke edit and on every playback pass.
-bool spanishCleanCached(OfxImageEffectHandle e,int time){
- auto&i=instance(e);if(!i.frameW||frame_cache::shared().capacity()==0)return false;
+// Any frame whose clean is already cached (in this node's LRU window or the
+// shared cache) needs only its own frame from the host. Without this Resolve
+// re-renders upstream nodes on every stroke edit, UI refresh, and stacked pass.
+bool frameCleanCached(OfxImageEffectHandle e,int time,bool windowed){
+ auto&i=instance(e);const int w=i.frameW.load(),h=i.frameH.load();if(!w||!h)return false;
  std::string identity;readControls(i,time,identity);
- const std::string key=cleanKeyFor(i,identity,sourceRange(i),i.frameW,i.frameH,readSettings(i,time).encoding,true,time);
- auto entry=frame_cache::shared().peek(key);if(!entry.first)return false;
+ const std::string key=cleanKeyFor(i,identity,sourceRange(i),w,h,readSettings(i,time).encoding,windowed,time);
+ frame_cache::Cache::Frame frame;uint64_t print=0;
+ {
+  std::lock_guard<std::mutex> g(i.pinLock);
+  auto it=i.recent.find(key);
+  if(it!=i.recent.end()){frame=it->second.frame;print=it->second.print;}
+ }
+ if(!frame&&frame_cache::shared().capacity()>0){
+  auto entry=frame_cache::shared().peek(key);
+  frame=entry.first;print=entry.second;
+ }
+ if(!frame)return false;
  // Keep this exact clean until the render that relies on the [t,t] promise.
- // Promise [t,t] only with a hold in place; with four held already, declare
- // the full window instead of dropping a hold another render relies on.
+ // Bound the hold table at 8 entries (evicting the oldest unrendered hold if
+ // the host queried ahead while scrubbing and abandoned earlier frames).
  std::lock_guard<std::mutex> g(i.pinLock);
- if(i.pins.size()>=4&&!i.pins.count(key))return false;
- i.pins[key]=Instance::Pin{entry.second,entry.first,++i.pinOrder};return true;
+ if(i.pins.size()>=8&&!i.pins.count(key)){
+  auto oldest=i.pins.begin();
+  for(auto it=i.pins.begin();it!=i.pins.end();++it)if(it->second.order<oldest->second.order)oldest=it;
+  i.pins.erase(oldest);
+ }
+ i.pins[key]=Instance::Pin{print,std::move(frame),++i.pinOrder};return true;
 }
 bool untouchedSpanish(OfxImageEffectHandle e,int time){
  auto&i=instance(e);
@@ -1154,12 +1173,10 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
   // engine, except on untouched Spanish frames, which never use it.
   if(!prepared&&!skipCleaning&&key.str()!=i.key){if(std::getenv("ADR_DEBUG")&&!i.key.empty())std::fprintf(stderr,"adr key change instance=%p\n",(void*)&i);i.close();traceWhat="render";}
   if(painted)require(strokes.width==w&&strokes.height==h,"The picture size changed since these strokes were painted ("+std::to_string(strokes.width)+"x"+std::to_string(strokes.height)+", now "+std::to_string(w)+"x"+std::to_string(h)+")");
-  if(!paintOn)i.recentClear();
-  // Shared cleaned-frame cache. The engine's picture never depends on strokes,
-  // so a stroke edit (which makes Resolve re-render every frame)
-  // or a backward seek reuses the exact cleaned frame instead of
-  // restarting the temporal engine. A hit requires this frame's source to be
-  // bit-identical to the one that was cleaned.
+  // Cleaned-frame caches. The engine's picture never depends on strokes,
+  // so a stroke edit, a downstream stacked node, or a scrub reuses the exact
+  // cleaned frame instead of restarting the temporal engine. Every hit requires
+  // this frame's source to be bit-identical to the one that was cleaned.
   std::vector<float> currentSource;bool haveCurrentSource=false;uint64_t currentPrint=0;double tShared=0;bool sharedHit=false;
   auto sourcePrint=[&]{
    if(!haveCurrentSource){auto t0=std::chrono::steady_clock::now();packSource(i,e,source,time,w,h,currentSource,currentFetchMs);currentPrint=frame_cache::fingerprint(currentSource,h,[](int n,auto f){parallelRows(n,f);});haveCurrentSource=true;tShared+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();}
@@ -1174,29 +1191,39 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
     traceWhat="render";adrlog::info(i.label()+" source changed; discarded cached cleaning and motion history");
    }
    i.sourcePrints[time]=print;
-   if(i.cachedFrame!=time&&paintOn&&i.key==key.str()){auto it=i.recent.find(time);if(it!=i.recent.end()){i.cached=it->second;i.cachedFrame=time;traceWhat="cached";}}
   }
   const std::string cleanKey=cleanKeyFor(i,identity,range,w,h,st.encoding,windowed,time);
   // Only nodes with strokes, Spanish nodes or masked nodes re-render whole shots on
   // each edit ("paint" is on by default, so it does not count). Ordinary
-  // playback and renders must not hold extra frames: on long shots that filled
-  // memory and swap (issue #9).
+  // playback and renders must not hold extra frames in the shared cache: on long
+  // shots that filled memory and swap (issue #9). Every node still keeps its own
+  // small bounded LRU window (i.recent) inside the shared process-wide cap.
   const bool paintingNode=!strokes.strokes.empty()||st.maskMode==2||clipConnected(i.mask);
   if(i.sharedReason<0||i.sharedReason!=int(paintingNode)){i.sharedReason=int(paintingNode);adrlog::info(i.label()+(paintingNode?" keeps cleaned frames for painting (paint ":" keeps no cleaned frames (paint ")+std::to_string(paintOn)+", strokes "+std::to_string(strokes.strokes.size())+", mode "+std::to_string(st.maskMode)+", mask input "+std::to_string(int(clipConnected(i.mask)))+")");}
   const bool useShared=paintingNode&&!prepared&&!skipCleaning&&frame_cache::shared().capacity()>0;
-  if(useShared&&i.cachedFrame!=time&&frame_cache::shared().contains(cleanKey)){
-   const uint64_t print=sourcePrint();auto t0=std::chrono::steady_clock::now();
-   if(auto hit=frame_cache::shared().find(cleanKey,print)){i.cached=hit;i.cachedFrame=time;if(i.key.empty())i.key=key.str();traceWhat="cached";sharedHit=true;}
-   tShared+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+  if(!prepared&&!skipCleaning){
+   frame_cache::Cache::Frame localHit,pinned;uint64_t localPrint=0,pinnedPrint=0;
+   {
+    std::lock_guard<std::mutex> g(i.pinLock);
+    if(auto pit=i.pins.find(cleanKey);pit!=i.pins.end()){pinned=std::move(pit->second.frame);pinnedPrint=pit->second.print;i.pins.erase(pit);}
+    if(i.cachedFrame!=time){
+     if(auto rit=i.recent.find(cleanKey);rit!=i.recent.end()){localHit=rit->second.frame;localPrint=rit->second.print;rit->second.used=++i.recentClock;}
+    }
+   }
+   if(i.cachedFrame!=time&&localHit&&localPrint==sourcePrint()){
+    i.cached=std::move(localHit);i.cachedFrame=time;if(i.key.empty())i.key=key.str();traceWhat="cached";
+   }
+   if(useShared&&i.cachedFrame!=time&&frame_cache::shared().contains(cleanKey)){
+    const uint64_t print=sourcePrint();auto t0=std::chrono::steady_clock::now();
+    if(auto hit=frame_cache::shared().find(cleanKey,print)){i.cached=hit;i.cachedFrame=time;if(i.key.empty())i.key=key.str();traceWhat="cached";sharedHit=true;}
+    tShared+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+   }
+   // Frames-needed promised the host that this cached frame needs only itself:
+   // use the clean it held even if both caches evicted it before render ran.
+   if(i.cachedFrame!=time&&pinned&&pinnedPrint==sourcePrint()){
+    i.cached=std::move(pinned);i.cachedFrame=time;if(i.key.empty())i.key=key.str();traceWhat="cached";sharedHit=useShared;
+   }
   }
-  // Frames-needed promised Resolve that this Spanish frame needs only itself:
-  // use the clean it held even if the shared cache has since evicted it.
-  if(useShared&&windowed&&i.cachedFrame!=time&&!sharedHit){
-   frame_cache::Cache::Frame pinned;uint64_t pinnedPrint=0;
-   {std::lock_guard<std::mutex> g(i.pinLock);auto it=i.pins.find(cleanKey);if(it!=i.pins.end()){pinned=std::move(it->second.frame);pinnedPrint=it->second.print;i.pins.erase(it);}}
-   if(pinned&&pinnedPrint==sourcePrint()){i.cached=pinned;i.cachedFrame=time;if(i.key.empty())i.key=key.str();traceWhat="cached";sharedHit=true;}
-  }
-  if(windowed&&sharedHit){std::lock_guard<std::mutex> g(i.pinLock);i.pins.erase(cleanKey);}  // served: the hold is no longer needed
   std::vector<float> working;std::shared_ptr<const std::vector<float>> original,preparedClean;
   if(sourceKind==2){
    require(paint_ui::preparationAvailable(),"Experimental prepared shot is disabled; select Clean this clip");
@@ -1281,32 +1308,47 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
      require(adr_sequence_push(seq.get(),pixels,size_t(w)*12,error,sizeof(error))==0,std::string("Advanced Dirt Removal upload: ")+error,kOfxStatFailed);
     }
    }else{
-   const int live=i.sequence?adr_sequence_next_output(i.sequence):-1;
-   // Recreate on backward seeks, and on forward jumps when a checkpoint is
-   // closer to the target than the live sequence position.
-   const bool jump=live>=0&&live<index&&i.history&&adr_history_resume_frame(i.history,index)>live+1;
-   if(!i.sequence||live<0||live>index||jump){
-    // Seeks resume from the nearest motion-history checkpoint <= index
-    // (exact), instead of replaying from the clip start.
+   const int minSrc=std::max(range[0],time-kWarmupBack);
+   const bool validOrigin=i.history!=nullptr&&i.key==key.str()&&time>=i.first;
+   const int rel=validOrigin?time-i.first:-1;
+   const int live=validOrigin&&i.sequence?adr_sequence_next_output(i.sequence):-1;
+   const int liveNextSrc=validOrigin&&i.sequence?adr_sequence_next_source(i.sequence):-1;
+   const int resume=validOrigin?adr_history_resume_frame(i.history,rel):-1;
+   const bool canResume=validOrigin&&resume>=0&&i.first+std::max(0,resume-2)>=minSrc&&(rel-resume)<=kWarmupBack;
+   const bool betterResume=canResume&&live>=0&&resume>live+1;
+   const bool keepLive=validOrigin&&live>=0&&live<=rel&&(rel-live)<=kWarmupBack&&(liveNextSrc<0||i.first+liveNextSrc>=minSrc)&&!betterResume;
+   if(!keepLive){
+    // Sequential renders from frame 0 keep one continuous sequence with full
+    // motion history. Cold mid-shot jumps and seeks outside recent checkpoints
+    // start a bounded warmup window [max(range[0], time - kWarmupBack) ..] so
+    // stacked Resolve nodes never replay hundreds of upstream frames from 0.
     if(i.key!=key.str())i.close();
     if(i.sequence)adr_sequence_destroy(i.sequence);
     i.sequence=nullptr;
-    if(!i.history)i.history=adr_history_create();
-    i.sequence=adr_sequence_create_resumable(context(),&c,w,h,count,i.history,index,error,sizeof(error));
-    require(i.sequence,std::string("Advanced Dirt Removal sequence: ")+error,kOfxStatFailed);i.key=key.str();i.first=range[0];
+    const int prevFrame=live>=0?i.first+live:-1;
+    if(!canResume){
+     if(i.history)adr_history_destroy(i.history);
+     i.history=adr_history_create();
+     i.first=minSrc;
+    }
+    const int seqCount=range[1]-i.first+1;
+    const int target=time-i.first;
+    i.sequence=adr_sequence_create_resumable(context(),&c,w,h,seqCount,i.history,target,error,sizeof(error));
+    require(i.sequence,std::string("Advanced Dirt Removal sequence: ")+error,kOfxStatFailed);i.key=key.str();
     {double par=1;prop->propGetDouble(source.handle,kOfxImagePropPixelAspectRatio,0,&par);
      auto depth=[](const Image&m){return std::string(m.depth==PixelDepth::Float?"float":m.depth==PixelDepth::Half?"half":"16-bit")+(m.channels==4?" RGBA":" RGB");};
-     std::ostringstream s;s<<i.label()<<(live<0?" sequence start: ":" sequence restart (seek from index "+std::to_string(live)+"): ")<<w<<"x"<<h<<" pixel aspect "<<par
-      <<", frames "<<range[0]<<".."<<range[1]<<" ("<<count<<"), requested frame "<<time<<", resuming at index "<<adr_sequence_next_output(i.sequence)
+     std::ostringstream s;s<<i.label()<<(prevFrame<0?" sequence start: ":" sequence restart (seek from frame "+std::to_string(prevFrame)+"): ")<<w<<"x"<<h<<" pixel aspect "<<par
+      <<", frames "<<range[0]<<".."<<range[1]<<" ("<<count<<"), origin "<<i.first<<", requested frame "<<time<<", resuming at frame "<<(i.first+adr_sequence_next_output(i.sequence))
       <<", source "<<depth(source)<<", output "<<depth(output)<<", window "<<window[0]<<","<<window[1]<<","<<window[2]<<","<<window[3]<<", controls "<<identity;
      adrlog::info(s.str());}
-    if(hashLogDir())hashLog("seq "+std::to_string(w)+"x"+std::to_string(h)+" first="+std::to_string(range[0])+" count="+std::to_string(count)+" resume="+std::to_string(index)+" engine="+engineBackend+" rcpss="+(adr_reciprocal_table()?adr_reciprocal_table():"?")+" key="+i.key);
-    if(std::getenv("ADR_DEBUG"))std::fprintf(stderr,"adr seek instance=%p time=%d resume=%d\n",(void*)&i,time,adr_sequence_next_output(i.sequence));
+    if(hashLogDir())hashLog("seq "+std::to_string(w)+"x"+std::to_string(h)+" first="+std::to_string(i.first)+" count="+std::to_string(seqCount)+" resume="+std::to_string(target)+" engine="+engineBackend+" rcpss="+(adr_reciprocal_table()?adr_reciprocal_table():"?")+" key="+i.key);
+    if(std::getenv("ADR_DEBUG"))std::fprintf(stderr,"adr seek instance=%p time=%d origin=%d resume=%d\n",(void*)&i,time,i.first,adr_sequence_next_output(i.sequence));
    }
+   const int target=time-i.first;
    std::vector<float> rgb;
-   for(int next=adr_sequence_next_output(i.sequence);next>=0&&next<=index;next=adr_sequence_next_output(i.sequence)){
+   for(int next=adr_sequence_next_output(i.sequence);next>=0&&next<=target;next=adr_sequence_next_output(i.sequence)){
     require(!fx->abort(e),"render aborted",kOfxStatFailed);
-    const bool wanted=next==index;
+    const bool wanted=next==target;
     int produced=-1;
     auto te=std::chrono::steady_clock::now();
     if(wanted){
@@ -1315,38 +1357,55 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
      // frame the next request will need: host decode overlaps GPU work.
      const int ahead=adr_sequence_next_source(i.sequence);
      auto job=std::async(std::launch::async,[&]{return adr_sequence_pull(i.sequence,i.scratch.data(),size_t(w)*12,error,sizeof(error));});
-     if(ahead>=0&&ahead<=index+4&&i.prefetchTime!=range[0]+ahead){
-      try{readSource(i,e,range[0]+ahead,w,h,source.b,i.prefetch);i.prefetchTime=range[0]+ahead;i.prefetchKey=i.key;}
+     if(ahead>=0&&i.first+ahead<=std::min(range[1],time+kLookAhead)&&i.prefetchTime!=i.first+ahead){
+      try{readSource(i,e,i.first+ahead,w,h,source.b,i.prefetch);i.prefetchTime=i.first+ahead;i.prefetchKey=i.key;}
       catch(...){job.wait();throw;}
      }
      produced=job.get();
-     if(produced>=0)hashFrame("out",range[0]+produced,i.scratch.data(),i.scratch.size());
+     if(produced>=0)hashFrame("out",i.first+produced,i.scratch.data(),i.scratch.size());
     }
     else produced=adr_sequence_skip(i.sequence,error,sizeof(error));
     require(produced>=-1,std::string("Advanced Dirt Removal render: ")+error,kOfxStatFailed);
     tEngine+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-te).count();
     if(produced>=0)continue;
     const int pending=adr_sequence_next_source(i.sequence);require(pending>=0,"Advanced Dirt Removal sequence stalled",kOfxStatFailed);
+    const int srcTime=i.first+pending;
     auto tf=std::chrono::steady_clock::now();
     const float* pixels=nullptr;
-    if(i.prefetchTime==range[0]+pending&&i.prefetchKey==i.key){pixels=i.prefetch.data();i.prefetchTime=std::numeric_limits<int>::min();}
-    else{readSource(i,e,range[0]+pending,w,h,source.b,rgb);pixels=rgb.data();}
+    if(srcTime==time){sourcePrint();pixels=currentSource.data();if(i.prefetchTime==srcTime)i.prefetchTime=std::numeric_limits<int>::min();}
+    else if(i.prefetchTime==srcTime&&i.prefetchKey==i.key){pixels=i.prefetch.data();i.prefetchTime=std::numeric_limits<int>::min();}
+    else{readSource(i,e,srcTime,w,h,source.b,rgb);pixels=rgb.data();}
     tFetch+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tf).count();
-    hashFrame("in",range[0]+pending,pixels,size_t(w)*h*3);
+    hashFrame("in",srcTime,pixels,size_t(w)*h*3);
     std::vector<float> raw,lin;if(st.encoding){raw.assign(pixels,pixels+size_t(w)*h*3);toLinear(raw,lin);pixels=lin.data();}
     require(adr_sequence_push(i.sequence,pixels,size_t(w)*12,error,sizeof(error))==0,std::string("Advanced Dirt Removal upload: ")+error,kOfxStatFailed);
    }
    }
    i.cached=std::make_shared<const std::vector<float>>(std::move(i.scratch));i.cachedFrame=time;i.sourcePrints[time]=sourcePrint();
    if(useShared){const uint64_t print=sourcePrint();auto t0=std::chrono::steady_clock::now();frame_cache::shared().put(cleanKey,print,i.cached);tShared+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();}
-   // Every node keeps a small window of cleaned frames around the playhead, so
-   // a painting node after it, a seek or a scrub does not clean them again. It
-   // is bounded, so long renders do not grow memory (issue #9).
-   if(paintOn){
-    // Keep nearby frames within 1 GiB; very large frames use only cached above.
+   // Every node keeps a small bounded LRU window of cleaned frames around recent
+   // renders, so a downstream stacked node, a seek, or a scrub does not clean
+   // them again. Both per-node (1 GiB, up to 24 frames) and process-wide budgets
+   // are enforced so long renders never grow memory (issue #9).
+   {
     const size_t bytes=i.cached->size()*sizeof(float),keep=paint::cacheFrames(bytes);
-    if(keep&&!i.recent.count(time)){i.recent[time]=i.cached;i.recentBytes+=bytes;recentTotalBytes+=bytes;}
-    while(!i.recent.empty()&&(i.recent.size()>keep||recentTotalBytes.load()>recentBudget())){auto farthest=i.recent.begin();for(auto it=i.recent.begin();it!=i.recent.end();++it)if(std::abs(it->first-time)>std::abs(farthest->first-time))farthest=it;i.recentBytes-=bytes;recentTotalBytes-=bytes;i.recent.erase(farthest);}
+    if(keep){
+     const uint64_t print=sourcePrint();
+     std::lock_guard<std::mutex> g(i.pinLock);
+     auto& slot=i.recent[cleanKey];
+     if(slot.bytes){i.recentBytes-=slot.bytes;recentTotalBytes-=slot.bytes;}
+     slot=Instance::RecentEntry{print,i.cached,bytes,++i.recentClock};
+     i.recentBytes+=bytes;recentTotalBytes+=bytes;
+     while(i.recent.size()>keep||recentTotalBytes.load()>recentBudget()){
+      auto victim=i.recent.end();
+      for(auto it=i.recent.begin();it!=i.recent.end();++it){
+       if(it->first==cleanKey&&i.recent.size()>1)continue;
+       if(victim==i.recent.end()||it->second.used<victim->second.used)victim=it;
+      }
+      if(victim==i.recent.end())break;
+      i.recentBytes-=victim->second.bytes;recentTotalBytes-=victim->second.bytes;i.recent.erase(victim);
+     }
+    }
    }
   }
   trace(&i,time-range[0],traceLive,traceWhat,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-traceStart).count(),tFetch,tEngine);
@@ -1535,8 +1594,17 @@ ss(p,kOfxPropLabel,ADR_PLUGIN_LABEL);ss(p,kOfxImageEffectPluginPropGrouping,"Fab
   dropCancelledRequest(i);  // a cancelled request no longer declares the whole shot
   double v[2]={double(t),double(t)};
   if(t>=r[0]&&t<=r[1]&&(i.prepareRequested||(paint_ui::getInt(e,"paint_source_kind")==0&&!untouchedSpanish(e,t)))){
-   if(spanishWindow(e,t)){if(!nativeScale(in)||!spanishCleanCached(e,t)){v[0]=std::max(r[0],t-kSpanishBack);v[1]=std::min(r[1],t+kSpanishAhead);}}
-   else{v[0]=r[0];v[1]=i.prepareRequested||i.calculateRequested||i.recoveryState==Instance::Queued||i.recoveryState==Instance::Running?r[1]:std::min(r[1],t+4);}
+   const bool wholeShot=i.prepareRequested||i.calculateRequested||i.recoveryState==Instance::Queued||i.recoveryState==Instance::Running;
+   const bool windowed=spanishWindow(e,t);
+   if(wholeShot){v[0]=r[0];v[1]=r[1];}
+   else if(nativeScale(in)&&frameCleanCached(e,t,windowed)){
+    // A cached automatic frame with Auto Recovery active may still need its
+    // immediate +/-1 neighbours if its probability map is not yet on disk.
+    if(!windowed&&readSettings(i,t).mode!=0){v[0]=std::max(r[0],t-1);v[1]=std::min(r[1],t+1);}
+   }else{
+    v[0]=std::max(r[0],t-(windowed?kSpanishBack:kWarmupBack));
+    v[1]=std::min(r[1],t+(windowed?kSpanishAhead:kLookAhead));
+   }
   }
   {const double now[2]={double(t),double(t)};prop->propSetDoubleN(out,"OfxImageClipPropFrameRange_Original",2,now);}
   return prop->propSetDoubleN(out,"OfxImageClipPropFrameRange_Source",2,v);

@@ -11,9 +11,10 @@
 #include <vector>
 
 namespace paint {
-// Cleaned frames kept around the playhead per node: enough for a Spanish
-// node's window (8 before, 3 after) and short scrubs. Never more than 1 GiB.
-inline size_t cacheFrames(size_t rgbBytes){return rgbBytes?std::min<size_t>(16,(size_t(1)<<30)/rgbBytes):0;}
+// Cleaned frames kept per node in its bounded LRU window: enough for stacked
+// nodes (8 before, 4 after), backward host prefetches and short scrubs.
+// Never more than 1 GiB per node.
+inline size_t cacheFrames(size_t rgbBytes){return rgbBytes?std::min<size_t>(24,(size_t(1)<<30)/rgbBytes):0;}
 
 enum class Shape {Round=0,Square=1,Rectangle=2};
 struct Point { double x=0,y=0,pressure=1; };
