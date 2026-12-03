@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(AdvancedDirtRemovalOFX VERSION 2.1.0 LANGUAGES C CXX)
+project(AdvancedDirtRemovalOFX VERSION 2.1.1 LANGUAGES C CXX)
 if(APPLE)
   enable_language(OBJCXX)
 endif()

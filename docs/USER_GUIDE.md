@@ -164,8 +164,10 @@ The model's weights are under CC BY-NC 4.0, not the MIT licence of the code
   next render (on an Apple M5 Pro, about 1.5 to 3 seconds per 2.4K frame). Without
   the button, any frame that has no map yet is calculated when it renders.
 - While it runs, **Calculation** shows the progress and the button becomes
-  **Cancel calculation**. Maps that are already saved are reused. On Windows a
-  small panel also shows the progress.
+  **Cancel calculation**, which stops a queued or running calculation
+  immediately (including when **Bypass** is on or the node is cached). If
+  Resolve has not started a full render yet, the status says so. Maps that are
+  already saved are reused. On Windows a small panel also shows the progress.
 - Saved mattes are reused automatically while the shot and cleaning settings
   stay the same. Changing **Confidence** updates the result immediately without
   recalculating.
@@ -238,9 +240,12 @@ repair is the same.
   issue reports. `ADR_LOG=off` turns it off.
 - **Review moving shots.** Very fast motion can look like dirt. Raise Motion
   guard, use auto recovery, and paint back what is left.
-- **Memory.** To keep painting and scrubbing responsive, the plugin caches
-  cleaned frames in RAM (automatically capped at up to 20% of system memory).
-  Set `ADR_FRAME_CACHE_MB` to override the cap, or `0` to turn caching off.
+- **Memory and caching.** To keep painting, scrubbing and stacked nodes
+  responsive, each node keeps a small bounded cache of recent cleaned frames in
+  RAM, and painting nodes also share a larger cache (automatically capped at up
+  to 20% of system memory). Mid-shot jumps warm up from a small local window;
+  sequential renders from the start of a shot keep full motion history. Set
+  `ADR_FRAME_CACHE_MB` to override the shared cache cap, or `0` to turn it off.
 - **Spanish works frame by frame.** Each painted frame is cleaned once and
   keeps its repair while its own picture is unchanged, so changes on other
   frames don't affect it.

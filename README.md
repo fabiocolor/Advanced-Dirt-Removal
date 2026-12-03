@@ -1,6 +1,6 @@
 # Advanced Dirt Removal
 
-[![Version](https://img.shields.io/badge/version-2.1.0-blue?style=flat-square)](https://github.com/fabiocolor/Advanced-Dirt-Removal/releases)
+[![Version](https://img.shields.io/badge/version-2.1.1-blue?style=flat-square)](https://github.com/fabiocolor/Advanced-Dirt-Removal/releases)
 [![Code licence](https://img.shields.io/badge/code-MIT-green?style=flat-square)](LICENSE)
 [![Weights licence](https://img.shields.io/badge/model%20weights-CC%20BY--NC%204.0-orange?style=flat-square)](WEIGHTS_LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey?style=flat-square)](#install)
@@ -76,7 +76,9 @@ Sources: [SOURCES.md](assets/documentation/SOURCES.md).
 
 > **New in 2.1.** Paint the original back or clean individual spots directly
 > in the viewer on the DaVinci Resolve Color and Edit pages. Use **Additional
-> source** to paint detail back into an already cleaned clip.
+> source** to paint detail back into an already cleaned clip. 2.1.1 makes
+> stacked nodes and mid-shot scrubbing much faster and fixes **Cancel
+> calculation** when a node is bypassed or cached.
 > [Changelog](CHANGELOG.md) · [What was tested](docs/TESTED.md)
 
 ## Install

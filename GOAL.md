@@ -34,7 +34,8 @@ The final candidate and remaining publication actions are recorded in
 | Viewer painting in Resolve (Fusion, Color and Edit pages) | done on macOS and Windows; Linux and a real pen tablet not tested yet |
 | Premiere Pro / After Effects adapter | planned (the Adobe SDK is a separate download and cannot be redistributed) |
 | 2.0.0 release | published |
-| 2.1.0 release | built and tested; waiting for the owner's approval |
+| 2.1.0 release | published |
+| 2.1.1 release | built and checked; waiting for the owner's approval |
 
 ## Release checklist (2.0.0)
 
