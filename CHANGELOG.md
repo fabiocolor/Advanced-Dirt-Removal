@@ -2,6 +2,19 @@
 
 Longer notes for each release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 2.1.1
+
+Fixed
+- Much faster multi-node pipelines and mid-shot scrubbing: uncached jumps clean
+  only a local window instead of replaying from the start of the shot, cached
+  frames request only themselves from upstream nodes, and every node keeps a
+  small bounded cache of recent cleaned frames (including when **Paint in
+  viewer** is off).
+- Faster node thumbnails in DaVinci Resolve.
+- **Cancel calculation** for **Auto recovery** now always stops a queued or
+  running calculation, including when **Bypass** is on or the node is cached,
+  and explains when Resolve has not started a full render yet.
+
 ## 2.1.0
 
 Added

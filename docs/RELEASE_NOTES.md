@@ -1,5 +1,32 @@
 # Release notes
 
+## 2.1.1
+
+Faster multi-node graphs and scrubbing in DaVinci Resolve, and a more reliable
+Cancel button for **Calculate recovery**.
+
+### Fixed
+
+- **Faster stacked nodes and mid-shot scrubbing.** Jumping into the middle of a
+  shot now warms up from a small local window instead of replaying every frame
+  from the start of the shot. Cached frames ask upstream nodes only for the
+  current frame, and every node keeps a bounded least-recently-used cache of
+  recent cleaned frames (whether **Paint in viewer** is on or off), within the
+  same memory cap introduced in 2.1.0.
+- **Faster thumbnails in DaVinci Resolve.** Node thumbnails clean only a small
+  local window and skip warmup frames instead of repairing from frame 0.
+- **Reliable Cancel for Calculate recovery.** **Cancel calculation** now stops
+  a queued or running job immediately, even when **Bypass** is on or Resolve is
+  serving a cached node. If a calculation stays queued without a full render
+  starting, the status note explains why.
+
+### Unchanged
+
+- Sequential renders from the start of a shot keep full motion history and give
+  the same output as 2.1.0.
+- The auto-recovery model weights are unchanged from 2.1.0 (CC BY-NC 4.0,
+  SHA-256 `1ba9c708…`).
+
 ## 2.1.0
 
 Paint directly in the viewer in DaVinci Resolve, and much lower memory use on
