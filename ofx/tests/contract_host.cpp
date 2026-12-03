@@ -498,15 +498,37 @@ int main(int argc,char**argv){
  for(int f=0;f<count;++f){renderFrame(f);auto before=instance(handle).sequence;verify(plugin->mainEntry(kOfxImageEffectActionEndSequenceRender,handle,ip,nullptr)==0,"end bracket");verify(instance(handle).sequence==before,"end bracket preserves bounded history");}
  verify(messageCalls==messagesBeforeRendering,"normal rendering does not call host logging or UI callbacks");
  verify(frame_cache::shared().stats().frames==0,"ordinary rendering without paint or a mask keeps no shared cleaned frames (issue #9)");
- // A node after this one, a seek or a scrub asks again for nearby frames: they come
- // from this node's bounded window without cleaning again, still exact. Resolve
- // turns painting on by default; this minimal host does not.
- {auto& paintDefault=P(H(e.parameters.at("paint").props)).ints[kOfxParamPropDefault];const auto savedPaint=paintDefault;paintDefault={1};
-  renderFrame(count-2);renderFrame(count-1);const auto renderedBefore=instance(handle).rendered;renderFrame(count-2);renderFrame(count-1);
-  verify(instance(handle).rendered==renderedBefore,"a revisited nearby frame is served from the node's window");
+ // Every node keeps a bounded LRU window of cleaned frames around recent
+ // renders (even with paint editing off), so a downstream stacked node, seek,
+ // or scrub serves them with [t,t] declared and zero neighbor fetches.
+ {
+  const auto renderedBefore=instance(handle).rendered;
+  for(int f:{count-2,count-1}){
+   setDouble(ip,kOfxPropTime,0,100+f);Properties needed;
+   verify(plugin->mainEntry(kOfxImageEffectActionGetFramesNeeded,handle,ip,H(needed))==kOfxStatOK,"cached automatic frames needed");
+   verify(needed.doubles["OfxImageClipPropFrameRange_Source"]==std::vector<double>({100.+f,100.+f}),"cached automatic frame declares only itself even with paint off");
+  }
+  fetched.clear();renderFrame(count-2);renderFrame(count-1);
+  verify(instance(handle).rendered==renderedBefore,"revisited automatic frames are served from the node's LRU window");
+  verify(std::all_of(fetched.begin(),fetched.end(),[&](int t){return t==100+count-2||t==100+count-1;}),"cached automatic frames fetch no neighbours");
+  // Querying more than 8 cached frames without rendering evicts the oldest hold
+  // instead of wedging [t,t] caching.
+  for(int f=0;f<10;++f){
+   setDouble(ip,kOfxPropTime,0,100+f);Properties needed;
+   verify(plugin->mainEntry(kOfxImageEffectActionGetFramesNeeded,handle,ip,H(needed))==kOfxStatOK,"many unrendered queries");
+   verify(needed.doubles["OfxImageClipPropFrameRange_Source"]==std::vector<double>({100.+f,100.+f}),"pin table evicts oldest unrendered hold cleanly");
+  }
+  verify(instance(handle).pins.size()<=8,"pin table stays bounded at 8 holds");
+  // Jumping to frame 0 must not evict hot playhead frames by distance (LRU).
+  renderFrame(0);
+  const auto renderedAfterZero=instance(handle).rendered;
+  fetched.clear();renderFrame(count-1);
+  verify(instance(handle).rendered==renderedAfterZero,"LRU preserves hot playhead frames across a jump to frame 0");
+  verify(std::all_of(fetched.begin(),fetched.end(),[&](int t){return t==100+count-1;}),"hot playhead frame after jump to 0 fetches no neighbours");
   verify(instance(handle).key.find("spanish-window")==std::string::npos,"Recovery cleaning is keyed apart from Spanish cleaning");
   verify(instance(handle).recentBytes>0&&instance(handle).recentBytes<=(size_t(1)<<30)&&recentTotalBytes.load()>=instance(handle).recentBytes,"the window is counted against the process-wide budget");
-  verify(frame_cache::shared().stats().frames==0,"the window does not use the shared cache");paintDefault=savedPaint;}
+  verify(frame_cache::shared().stats().frames==0,"the window does not use the shared cache");
+ }
  verify(plugin->mainEntry(kOfxActionPurgeCaches,handle,nullptr,nullptr)==kOfxStatOK,"purge caches");verify(instance(handle).recentBytes==0,"purge returns the window to the budget");verify(instance(handle).pins.empty(),"purge releases held Spanish cleans");verify(!instance(handle).sequence,"purge releases live sequence");renderFrame(count/2);
  // Paint: a hard rectangle on one frame. Recovery: the source inside, the exact repair outside.
  // Spanish dirt removal: the repair inside only; with nothing painted, the source everywhere.
@@ -534,7 +556,12 @@ int main(int argc,char**argv){
    inst.close();
    paintRender(f,1,"Spanish stroke edit reuses the shared cleaned frame exactly");
    verify(inst.rendered==0&&inst.servedCached==1&&!inst.sequence,"stroke edit serves the cleaned frame without restarting the engine");
-   auto changed=sourcePixels;changed[size_t(f)*w*h*3]+=.25f;e.source.images[f+100]=frameImage(changed,f,w,h,f%2,false);
+   auto changed=sourcePixels;changed[size_t(f)*w*h*3]+=.25f;
+   // Silent upstream pixel mutations with no host InstanceChanged notification:
+   // GetFramesNeeded cannot inspect pixels and sees the prior cache entry as [f,f],
+   // so Render must detect the fingerprint mismatch and fetch neighbors to reclean.
+   const bool savedEnforce=enforceFrameRange;enforceFrameRange=false;
+   e.source.images[f+100]=frameImage(changed,f,w,h,f%2,false);
    inst.close();setDouble(ip,kOfxPropTime,0,f+100);verify(plugin->mainEntry(kOfxImageEffectActionRender,handle,ip,nullptr)==0,"render after an upstream change");
    verify(inst.rendered==1&&inst.servedCached==0,"a changed source frame is never served from the shared cache");
    e.source.images[f+100]=frameImage(sourcePixels,f,w,h,f%2,false);inst.close();
@@ -546,6 +573,7 @@ int main(int argc,char**argv){
    e.source.images[f+100]=frameImage(sourcePixels,f,w,h,f%2,false);
    paintRender(f,1,"restored source invalidates local cache and remains exact");
    verify(inst.generation==beforeGeneration+2,"restoring upstream source also invalidates cached cleaning");
+   enforceFrameRange=savedEnforce;
    data={paint::encode(d)};
    std::cout<<"shared cleaned-frame cache: exact stroke-edit hit, upstream change refused\n";
   }
@@ -592,6 +620,7 @@ int main(int argc,char**argv){
   data={""};paintEnabled={1};paintRender(f+1,0,"empty built-in brush ignores legacy mask while editing");
   verify(maskFetches==0,"built-in recovery never requests an external mask image");
   paintEnabled={0};mode={0};setDouble(ip,kOfxPropTime,0,f+100);
+  {Properties needed;verify(plugin->mainEntry(kOfxImageEffectActionGetFramesNeeded,handle,ip,H(needed))==kOfxStatOK,"legacy mask frames needed");declaredFrameRange[0]=needed.doubles["OfxImageClipPropFrameRange_Source"][0];declaredFrameRange[1]=needed.doubles["OfxImageClipPropFrameRange_Source"][1];}
   verify(plugin->mainEntry(kOfxImageEffectActionRender,handle,ip,nullptr)==kOfxStatOK,"old mask-only project still renders");
   verify(maskFetches==1,"legacy project fetches its original mask");
   {Image result(reinterpret_cast<OfxImageClipHandle>(&e.output),f+100);for(int y=0;y<h;++y)for(int x=0;x<w;++x)for(int c=0;c<3;++c)verify(result.read(x,y,c)==sourcePixels[((size_t(f)*h+y)*w+x)*3+c],"legacy full-white recovery mask retains original output");}
@@ -929,12 +958,13 @@ int main(int argc,char**argv){
  auto pid=instance(handle).sequence;
  setString(ip,kOfxPropType,0,kOfxTypeParameter);setString(ip,kOfxPropName,0,"enabled");setString(ip,kOfxPropChangeReason,0,kOfxChangeUserEdited);
  setInt(H(e.parameters["enabled"].props),kOfxParamPropDefault,0,0);verify(plugin->mainEntry(kOfxActionInstanceChanged,handle,ip,nullptr)==kOfxStatReplyDefault,"parameter edit notification");verify(instance(handle).sequence==pid,"parameter notification retains the sequence for keyed replay");
- setDouble(ip,kOfxPropTime,0,100);verify(plugin->mainEntry(kOfxImageEffectActionRender,handle,ip,nullptr)==0,"disabled parameter edit render");{Image result(reinterpret_cast<OfxImageClipHandle>(&e.output),100);for(int y=0;y<h;++y)for(int x=0;x<w;++x)for(int c=0;c<3;++c)verify(result.read(x,y,c)==sourcePixels[(size_t(y)*w+x)*3+c],"changed controls replay without stale output");}
+ setDouble(ip,kOfxPropTime,0,100);{Properties needed;verify(plugin->mainEntry(kOfxImageEffectActionGetFramesNeeded,handle,ip,H(needed))==kOfxStatOK,"disabled edit frames needed");declaredFrameRange[0]=needed.doubles["OfxImageClipPropFrameRange_Source"][0];declaredFrameRange[1]=needed.doubles["OfxImageClipPropFrameRange_Source"][1];}verify(plugin->mainEntry(kOfxImageEffectActionRender,handle,ip,nullptr)==0,"disabled parameter edit render");{Image result(reinterpret_cast<OfxImageClipHandle>(&e.output),100);for(int y=0;y<h;++y)for(int x=0;x<w;++x)for(int c=0;c<3;++c)verify(result.read(x,y,c)==sourcePixels[(size_t(y)*w+x)*3+c],"changed controls replay without stale output");}
  setInt(H(e.parameters["enabled"].props),kOfxParamPropDefault,0,1);plugin->mainEntry(kOfxActionInstanceChanged,handle,ip,nullptr);renderFrame(0);pid=instance(handle).sequence;setString(ip,kOfxPropType,0,kOfxTypeClip);setString(ip,kOfxPropName,0,"Source");
  setString(ip,kOfxPropChangeReason,0,kOfxChangeTime);verify(plugin->mainEntry(kOfxActionInstanceChanged,handle,ip,nullptr)==kOfxStatReplyDefault,"time notification");verify(instance(handle).sequence==pid,"time notification preserves history");setString(ip,kOfxPropChangeReason,0,kOfxChangeUserEdited);renderFrame(count/2);renderFrame(1);renderFrame(count/2+1);
- setDouble(ip,kOfxPropTime,0,100+count/2);verify(plugin->mainEntry(kOfxImageEffectActionGetFramesNeeded,handle,ip,H(out))==0,"frames needed");verify(P(H(out)).doubles["OfxImageClipPropFrameRange_Source"]==std::vector<double>({100.,double(std::min(100+count-1,104+count/2))}),"declared complete motion history");setDouble(ip,kOfxPropTime,0,99);verify(plugin->mainEntry(kOfxImageEffectActionGetFramesNeeded,handle,ip,H(out))==0&&P(H(out)).doubles["OfxImageClipPropFrameRange_Source"]==std::vector<double>({99.,99.}),"time outside the source needs only itself");
+ setDouble(ip,kOfxPropTime,0,100+count/2);verify(plugin->mainEntry(kOfxImageEffectActionGetFramesNeeded,handle,ip,H(out))==0,"frames needed (cached)");verify(P(H(out)).doubles["OfxImageClipPropFrameRange_Source"]==std::vector<double>({100.+count/2,100.+count/2}),"cached automatic frame declares only itself");
  verify(plugin->mainEntry(kOfxActionInstanceChanged,handle,ip,nullptr)==kOfxStatReplyDefault,"invalidate");verify(!instance(handle).sequence,"edited source releases the sequence");
- auto saved=e.output.images[100]->backing;missing=101;setDouble(ip,kOfxPropTime,0,100);verify(plugin->mainEntry(kOfxImageEffectActionRender,handle,ip,nullptr)!=0,"missing temporal frame fails");verify(e.output.images[100]->backing==saved,"failure publishes no pixels");verify(!instance(handle).sequence,"failed render releases the sequence");missing=-999;
+ verify(plugin->mainEntry(kOfxImageEffectActionGetFramesNeeded,handle,ip,H(out))==0,"frames needed (uncached)");verify(P(H(out)).doubles["OfxImageClipPropFrameRange_Source"]==std::vector<double>({double(std::max(100,100+count/2-kWarmupBack)),double(std::min(100+count-1,100+count/2+kLookAhead))}),"uncached frame declares bounded warmup window");setDouble(ip,kOfxPropTime,0,99);verify(plugin->mainEntry(kOfxImageEffectActionGetFramesNeeded,handle,ip,H(out))==0&&P(H(out)).doubles["OfxImageClipPropFrameRange_Source"]==std::vector<double>({99.,99.}),"time outside the source needs only itself");
+ auto saved=e.output.images[100]->backing;missing=101;setDouble(ip,kOfxPropTime,0,100);{Properties needed;verify(plugin->mainEntry(kOfxImageEffectActionGetFramesNeeded,handle,ip,H(needed))==kOfxStatOK,"missing frame dependencies");declaredFrameRange[0]=needed.doubles["OfxImageClipPropFrameRange_Source"][0];declaredFrameRange[1]=needed.doubles["OfxImageClipPropFrameRange_Source"][1];}verify(plugin->mainEntry(kOfxImageEffectActionRender,handle,ip,nullptr)!=0,"missing temporal frame fails");verify(e.output.images[100]->backing==saved,"failure publishes no pixels");verify(!instance(handle).sequence,"failed render releases the sequence");missing=-999;
  // Missing-image failure left no sequence: cancellation now exercises cold replay.
  auto beforeAbort=e.output.images[count-1+100]->backing;
  setDouble(ip,kOfxPropTime,0,count-1+100);Properties abortNeeded;
@@ -973,7 +1003,13 @@ int main(int argc,char**argv){
   {Image result(reinterpret_cast<OfxImageClipHandle>(&e.output),100);for(int y=0;y<sh;++y)for(int x=0;x<sw;++x)for(int c=0;c<3;++c)
    verify(result.read(x,y,c)==expected[(size_t(y)*sw+x)*3+c],"changed geometry exact direct-engine pixels");}
   verify(instance(handle).key.find("256x256")!=std::string::npos,"sequence uses changed dimensions");
-  e.source.images=std::move(sourceImages);e.output.images=std::move(outputImages);setIntN(ip,kOfxImageEffectPropRenderWindow,4,bounds);renderFrame(0);
+  e.source.images=std::move(sourceImages);e.output.images=std::move(outputImages);setIntN(ip,kOfxImageEffectPropRenderWindow,4,bounds);
+  // Silent 256 -> 512 geometry restoration without InstanceChanged or RoD change:
+  // GetFramesNeeded still sees the 256x256 cache entry until Render inspects the 512x512 image.
+  setDouble(ip,kOfxPropTime,0,100);declaredFrameRange[0]=100;declaredFrameRange[1]=std::min(104,100+count-1);
+  verify(plugin->mainEntry(kOfxImageEffectActionRender,handle,ip,nullptr)==0,"restored geometry renders");
+  {Image result(reinterpret_cast<OfxImageClipHandle>(&e.output),100);for(int y=0;y<h;++y)for(int x=0;x<w;++x)for(int c=0;c<3;++c)
+   verify(result.read(x,y,c)==targetPixels[(size_t(y)*w+x)*3+c],"restored 512x512 geometry exact");}
   std::cout<<"same-instance 512 -> 256 -> 512 geometry exact\n";
  }
  {
