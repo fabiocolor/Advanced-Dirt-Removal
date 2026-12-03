@@ -8,6 +8,37 @@ Anything not listed has not been tried. Please report results from other hosts,
 systems and GPUs in [GitHub Issues](https://github.com/fabiocolor/Advanced-Dirt-Removal/issues),
 with the diagnostic log.
 
+## Version 2.1.1
+
+December 2026. The cleaning engine and auto-recovery weights are unchanged from
+2.1.0: all 58 engine cases give the same hashes on every backend tested below.
+
+The 2.1.1 release builds were tested on these systems:
+
+| System | Checks | Result |
+| --- | --- | --- |
+| macOS 27, Apple M5 Pro | Universal `arm64`/`x86_64` build, engine and OFX contract on Metal, OpenCL and CPU; `.pkg` payload and signature check; Resolve Studio 21.1.1 auto-recovery Cancel checks | Passed. 58/58 hashes and OFX contract on Metal, OpenCL and CPU; queued/running Cancel and Bypass hint verified in Resolve |
+| Windows 11, NVIDIA RTX 3090 / RTX A5000 | MSVC 2022 + CUDA 13 build, engine and OFX contract on CUDA, OpenCL and CPU; Inno Setup installer; Resolve Studio 21.1.2 (RTX A5000) auto-recovery Cancel and 3-node stacked benchmark | Passed. 58/58 hashes and OFX contract on CUDA, OpenCL and CPU; queued/running Cancel and 3-node benchmark verified in Resolve |
+| AlmaLinux 8 container (`manylinux_2_28`, glibc 2.28) + Ubuntu 24.04 | Portable Linux release build with CUDA 13 and OpenCL; 58 engine cases and OFX contract on CPU; glibc requirement confirmed `<= 2.27`; paint unit test on Ubuntu 24.04 | Passed |
+
+**Stacked nodes and mid-shot scrubbing**: three stacked Automatic ADR nodes on a
+240-frame 1920×1080 ProRes clip in DaVinci Resolve Studio 21.1.2 (Windows 11,
+RTX A5000, CUDA). A cold jump to frame 200 dropped from 92.8 s to 5.56 s (16.7×
+faster), upstream host fetches on Node 3 dropped from 51.6 s to 2.63 s, stepping
+forward dropped from ~785 ms to ~435 ms, and total renders across all three
+nodes over the full seek/scrub test dropped from 649 frames to 69 frames, with
+slightly lower peak GPU memory (1250 MiB vs 1302 MiB). Bounded 8-frame warmup
+was also checked byte for byte against full-shot renders from frame 0 on synthetic
+clips and real film footage.
+
+**Auto recovery Cancel**: tested in DaVinci Resolve Studio 21.1.1 (macOS) and
+21.1.2 (Windows, 4K at 150% DPI) for queued Cancel with Bypass on, queued hint
+after a few seconds, and mid-run Cancel, plus contract tests covering frame
+declarations after cancel.
+
+Nuke was not re-run for 2.1.1 (no engine or Nuke-specific code changed; Nuke
+evidence carries over from 2.1.0).
+
 ## Version 2.1.0
 
 November 2026. The cleaning engine is unchanged: the 58 engine cases give the

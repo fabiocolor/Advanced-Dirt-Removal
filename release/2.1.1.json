@@ -1,0 +1,27 @@
+{
+  "version": "2.1.1",
+  "assets": [
+    {
+      "platform": "macos",
+      "filename": "AdvancedDirtRemoval-2.1.1.pkg",
+      "source_revision": "437971612d90a83650825198b62565e3a8ccdd99",
+      "sha256": "9446015132a74a7dde7dd47562094f99deb0b2c9e5bd13407e94fc2b47bf118f",
+      "binary_source_revision": "437971612d90a83650825198b62565e3a8ccdd99"
+    },
+    {
+      "platform": "windows",
+      "filename": "AdvancedDirtRemoval-Setup-2.1.1.exe",
+      "source_revision": "437971612d90a83650825198b62565e3a8ccdd99",
+      "sha256": "5d21de28a1e29582de65392b16f4e04c754ec8d99ce4739e8f41b71a5b2a893b",
+      "binary_source_revision": "437971612d90a83650825198b62565e3a8ccdd99"
+    },
+    {
+      "platform": "linux",
+      "filename": "AdvancedDirtRemoval-2.1.1-linux-x86_64.tar.gz",
+      "source_revision": "437971612d90a83650825198b62565e3a8ccdd99",
+      "sha256": "6cfa4300748391cb5c34ce803ea0e3405cd495aa90ad35fe12e17912d79ae7f7",
+      "binary_source_revision": "437971612d90a83650825198b62565e3a8ccdd99"
+    }
+  ],
+  "weights_sha256": "1ba9c7080cc7dd37ac5fb5406a282f0ee0838df801b9d9e35ecfada4432f7163"
+}

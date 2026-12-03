@@ -1,3 +1,25 @@
+# 2.1.1 release readiness — 3 December 2026
+
+The 2.1.1 installers are built from commit `4379716` across macOS (universal
+`arm64`/`x86_64`), Windows (MSVC 2022 + CUDA 13 + OpenCL, Inno Setup 6.7.4),
+and Linux (`manylinux_2_28` glibc 2.28 container with CUDA 13 + OpenCL). Their
+hashes are recorded in [`release/2.1.1.json`](../release/2.1.1.json) and the
+staged local candidate is in `build/release-candidate-2.1.1/`.
+
+- Passed `tools/check_release.py build` on macOS (Metal, OpenCL, CPU), Windows
+  (CUDA, OpenCL, CPU), and AlmaLinux 8 `manylinux_2_28` (CPU), plus
+  `test_release_tools.py`.
+- Verified live in DaVinci Resolve Studio 21.1.1 (macOS) and 21.1.2 (Windows,
+  RTX A5000) for Auto recovery Cancel and the 3-node stacked seek/scrub
+  benchmark ([TESTED.md](TESTED.md)).
+- Passed `tools/check_release.py scan` on `origin/main..HEAD` history, all three
+  raw installers, and all three expanded payloads with zero new findings.
+- Added the 2.1.1 winget manifest under
+  [`installers/win/winget/2.1.1`](../installers/win/winget/2.1.1).
+
+Publication (git push, `v2.1.1` tag, GitHub release upload, and winget PR) waits
+for Fabio's explicit approval.
+
 # 2.1.0 release readiness — 20 November 2026
 
 The 2.1.0 installers are built from the source in this branch and tested on
