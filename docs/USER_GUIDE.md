@@ -201,13 +201,18 @@ Spanish dirt removal leaves the picture untouched.
 
 ## Views
 
-**View** sits next to Input encoding. It changes only what you see; the
-repair is the same.
+**View** sits next to **Input encoding** and controls what the effect renders,
+including on the Deliver page in DaVinci Resolve.
+
+**Set View to Restored before exporting the cleaned picture.** If you leave a
+difference view or the recovery matte selected, that view is written into the
+exported file. Switch back to **Restored** and render again if you exported one
+of those views by mistake.
 
 | View | Shows |
 | --- | --- |
-| Restored | the result (default) |
-| Red difference | a grey picture with every changed pixel in red |
+| Restored | the cleaned picture (default) |
+| Red difference | the original picture in grey, with repairs marked in red |
 | True difference | the absolute change, multiplied by **Difference gain** |
 | Auto recovery matte | white where auto recovery gives the original back |
 
