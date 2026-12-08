@@ -1,0 +1,259 @@
+# Command-line tool (`adr`)
+
+`adr` runs Advanced Dirt Removal without an OFX host. It reads a DPX or
+OpenEXR sequence, cleans the frames you ask for with the same engine and the
+same controls as the plugin, and writes them to another folder. It is meant
+for scripts, render farms and agents: every run ends with a JSON summary and a
+meaningful exit code.
+
+Its output is identical to the plugin's. On real film scans every delivered
+frame has the same SHA-256 as the plugin's render of the same frame, with the
+same controls; see [How it matches the plugin](#how-it-matches-the-plugin).
+
+## Build
+
+`adr` is built with the plugin:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release [-DADR_WITH_CUDA=ON] [-DADR_WITH_OPENCL=ON]
+cmake --build build --config Release --parallel --target adr
+build/cli/adr version
+```
+
+The engine is linked in statically, so `build/cli/adr` stands alone. The
+auto-recovery model (`recovery-model.bin`) and its licence are copied next to
+it. ZIP-compressed OpenEXR needs zlib at build time (`-DADR_BUILD_CLI=OFF`
+leaves the tool out of the build). The installers do not include the tool yet.
+
+## Quick start
+
+```sh
+# Clean frames 1001-1100 of a shot with the plugin's defaults
+adr clean -i /scans/reel1 -o /out/reel1 --frames 1001-1100
+
+# Cineon log scan, more sensitive, with auto (neural-network) recovery
+adr clean -i '/scans/reel1/reel1.%08d.dpx' -o /out/reel1 \
+    --encoding cineon_log --sensitivity 0.85 --auto-recovery on --json run.json
+
+# Check what would happen, write nothing
+adr clean -i /scans/reel1 -o /out/reel1 --frames 1001-1010 --dry-run
+
+# Spanish dirt removal: repair only inside boxes drawn on two frames
+adr clean -i /scans/reel1 -o /out/reel1 --frames 1004-1006 \
+    --mask-mode spanish --boxes boxes.json
+
+# Review: grey picture with every repair in red
+adr clean -i /scans/reel1 -o /out/review --frames 1001-1010 --view red_difference
+```
+
+`adr help` documents every option. `adr params` lists every control as JSON,
+`adr info -i INPUT` describes an input sequence, and `adr version` lists the
+versions and the backends available on this computer.
+
+## Input
+
+`-i` takes a folder holding one sequence, a pattern (`reel1.%08d.dpx` or
+`reel1.########.exr`), or one file. A single file that belongs to a numbered
+sequence is cleaned with its neighbours as temporal context; `--single` treats
+it as a one-frame clip instead.
+
+- **DPX**: 8, 10 (filled, method A or B), 12 or 16 bit; RGB, RGBA or one
+  channel; either byte order. Values are read as `code / (2^bits − 1)`.
+- **OpenEXR**: scanline, half, float or uint; uncompressed, RLE, ZIPS, ZIP or
+  PIZ. Values are used as stored.
+
+Every frame that will be read is checked before any cleaning starts: same size,
+channels and format across the sequence.
+
+## Frames and temporal context
+
+- `--frames 1001-1100` (or `1005`, or `1001-1010,1050`) chooses the frames to
+  clean and write. By default every frame of the sequence is cleaned.
+- `--clip A-B` is the shot. Temporal context never reaches outside it. By
+  default it is the run of consecutive frames on disk around the requested
+  frames, so give `--clip` when one folder holds several shots.
+- The tool reads neighbouring frames as the plugin does: up to 8 frames before
+  the first requested frame for motion history (`--warmup N`, or `all` to
+  start at the clip's first frame) and 3 after each frame (more with auto
+  recovery). Requested frames further apart than the warmup are cleaned in
+  separate passes, exactly as the plugin does after a seek. Only the requested
+  frames are written.
+
+## Output
+
+- `-o DIR` is the output folder. It is created if needed. It may not be the
+  input folder, and an input file is never overwritten.
+- Files keep the input names unless `--output-pattern clean.%08d.exr` is
+  given. Existing files are only replaced with `--overwrite`.
+- The format, DPX bit depth, OpenEXR sample type and compression default to the
+  input's (`--format`, `--dpx-bits`, `--exr-type`, `--exr-compression`).
+  Same-format output keeps the input header: DPX keeps every header byte
+  (timecode, frame position, film fields), OpenEXR keeps its attributes. PIZ
+  input is written as ZIP.
+- With the plugin switched off (`--enabled off`) a DPX is written back byte
+  for byte identical to its source.
+- DPX values outside 0–1 are clipped. `clipped_samples` counts, per frame,
+  the samples whose code the clipping changed. With Cineon log, repairs in
+  very dark or very bright areas can land outside the 10-bit range; the plugin
+  delivers the same values to its host, which clips them the same way when it
+  writes DPX. Alpha is passed through.
+- Each file is written under a temporary name and renamed when complete, so a
+  failed or interrupted run never leaves a half-written frame.
+
+## Controls
+
+Every plugin control is available with the plugin's name, default, range and
+choices:
+
+```sh
+adr clean ... --sensitivity 0.9 --shot-changes skip --remove-light off
+adr clean ... --set sensitivity=0.9 --set shot_changes=2
+adr clean ... --params settings.json     # {"sensitivity": 0.9, "shot_changes": "skip"}
+```
+
+Booleans take `on`/`off`, `true`/`false` or `1`/`0`. Choices take the label
+(any case, spaces or dashes as underscores) or the index. Out-of-range values
+are refused (exit code 2).
+
+| Group | Controls |
+| --- | --- |
+| Cleaning | `enabled` |
+| Detection | `analyse`, `remove_dark`, `remove_light`, `sensitivity`, `extra_sensitivity`, `analysis_detail`, `limit_spot_size`, `largest_spot`, `extended_range` |
+| Processing | `repair_amount`, `blend_repairs`, `blend_amount` |
+| Safeguards | `motion_guard`, `shot_changes`, `shot_guard`, `flash_guard` |
+| Input | `encoding` (`video`, `cineon_log`) |
+| Recovery | `mask_mode` (`recovery`, `spanish_dirt_removal`), `auto_recovery`, `recovery_confidence` |
+| View | `view` (`restored`, `red_difference`, `true_difference`, `auto_recovery_matte`), `difference_threshold`, `red_intensity`, `red_opacity`, `gray_background`, `difference_gain` |
+
+What each control does is described in the [user guide](USER_GUIDE.md).
+`adr params` prints the full table (type, default, range, choices, help).
+
+## Auto recovery
+
+`--auto-recovery on` gives back repaired spots that the neural network judges
+to be real picture detail, as **Calculate recovery** does in the plugin, with
+`--recovery-confidence` (0.5–0.99, default 0.8). `--recovery-maps DIR` also
+saves each frame's probability map as an 8-bit PGM (0 = not repaired, else
+1 + p × 254), the same values as the plugin's matte folder.
+
+The model is found in this order: `--recovery-model PATH`,
+`$ADR_RECOVERY_MODEL`, `recovery-model.bin` next to the program,
+`../share/advanced-dirt-removal/recovery-model.bin`, then the source tree. The
+JSON summary records its path and SHA-256. The weights are under
+[WEIGHTS_LICENSE](../WEIGHTS_LICENSE) (non-commercial).
+
+The network is fast on a GPU and slow on a CPU. Its time grows with the number
+of repaired spots: on a 6-thread CPU, 960×640 crops with 73 and 299 spots took
+19 and 72 seconds, and a full 2368×1712 frame with 5878 spots took 28 minutes.
+Use a GPU backend for auto recovery on whole shots.
+
+## Manual masks: Recovery and Spanish dirt removal
+
+`--mask-mode recovery` (the default) keeps original detail inside the mask.
+`--mask-mode spanish` repairs only inside the mask, frame by frame, and leaves
+every other pixel and every unmasked frame untouched. Spanish dirt removal
+cannot be combined with auto recovery.
+
+There are three ways to give a mask:
+
+1. **Boxes** (`--boxes boxes.json`): rectangles in pixels, origin top left,
+   per frame. They become the plugin's own painted Rectangle strokes, so the
+   result is what you would get by drawing the same boxes in Resolve.
+
+   ```json
+   {"frames": {
+     "1005": [{"x": 812, "y": 400, "w": 40, "h": 24}],
+     "1006": [{"x": 100, "y": 50, "w": 30, "h": 30, "softness": 0.2, "opacity": 0.8}]
+   }}
+   ```
+
+   A list form is also accepted, with `frame` or a `first`/`last` range per
+   box, and brush strokes as `{"points": [[x, y], ...], "diameter": 12,
+   "shape": "round"}`. `"erase": true` removes coverage.
+   `--export-strokes FILE` saves the result as the plugin's stroke document.
+2. **The plugin's stroke document** (`--paint FILE`), as saved by the plugin in
+   Resolve (`--paint-offset N` when it was painted on different frame numbers).
+3. **A mask sequence** (`--mask SPEC`): DPX, OpenEXR, PGM or PPM, matched by
+   frame number (`--mask-offset N`). Coverage is the alpha of an RGBA mask, or
+   the first channel. In Recovery mode, the red/alpha of an RGBA mask is the
+   stroke colour: white gives the original back, black keeps the repair even
+   where auto recovery would give it back. Frames without a mask file have no
+   mask. A mask of another size is mapped by position.
+
+`--spanish-route` chooses how Spanish frames are cleaned. `window` cleans each
+painted frame on its own, from 8 frames before to 3 after, as the plugin does
+in DaVinci Resolve, and copies frames without strokes unchanged. `sequence`
+cleans one continuous pass, as the plugin does with a Mask input in other
+hosts. The default, `auto`, uses `window` for boxes and stroke documents and
+`sequence` for a mask sequence.
+
+## Backends
+
+`--backend auto|metal|cuda|opencl|cpu[:index]`. `auto` tries the GPUs first,
+then the CPU. `--reciprocal-table host|amd|intel` pins the CPU backend's
+reciprocal table so CPUs of different makes give identical frames. The summary
+records the backend and device used.
+
+## JSON summary
+
+The summary goes to stdout, or to `--json PATH`. Progress goes to stderr
+unless `--quiet`. It holds:
+
+- `tool`, `version`, `engine`, `kernel_source_sha256`, `command`, `dry_run`;
+- `input`: pattern, format, size, channels, bit depth, clip and frames;
+- `controls`: every control with its label, type, default and value;
+  `changed_controls` lists the ones not at their default;
+- `masks`, `output`, `plan` (the passes the frames are cleaned in),
+  `frames_read`, `recovery_model` (path and SHA-256), `backend`;
+- `frames`: one entry per requested frame with `status`, `route`, `source`,
+  `output`, timings in `ms` (`read`, `engine`, `finish`, `write`, `total`)
+  and statistics:
+  - `repaired_pixels`: pixels whose change is above `difference_threshold`
+    (0.1 % by default), the real repairs;
+  - `changed_pixels`, `changed_fraction`: any value differing from the source
+    (cleaning moves untouched pixels by less than one 10-bit code);
+  - `max_change`, `mask_pixels`, `clipped_samples`;
+  - with auto recovery, `spots_scored` and `recovery_matte_pixels`;
+  - `output_sha256`: SHA-256 of the float32 RGB frame before it is written
+    (`--no-hash` skips it);
+- `totals`, `warnings`, `ok`, `exit_code` and, on failure, `error` (`code`,
+  `kind`, `message` and, when it applies, `frame`).
+
+`--dry-run` resolves the input, frames, controls and output names, checks
+every header and the output folder, prints the plan, and stops. Nothing is
+written and no GPU is used.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Every requested frame was written |
+| 1 | A frame failed (cleaning, finishing or writing); the summary says which |
+| 2 | Bad arguments or control values |
+| 3 | Input missing, unreadable or inconsistent |
+| 4 | Output refused (input folder, input file, existing file without `--overwrite`) or not writable |
+| 5 | No usable backend, or the recovery model is missing |
+
+## How it matches the plugin
+
+The tool feeds the engine the same frames in the same order as the plugin
+(including the 8-frame warmup, the restart after a seek and Resolve's painting
+window), converts Cineon log the same way, and finishes each frame with the
+same code the plugin uses (masks, recovery matte, views). The parity test
+`cli/tests/parity.py` renders the same frames with `adr` and with the built
+plugin binary loaded into a minimal OFX host (`adr_plugin_parity`), and
+compares the SHA-256 of every delivered frame. The results are in
+[TESTED.md](TESTED.md#command-line-tool).
+
+```sh
+python3 cli/tests/parity.py --build build --dpx /scans/dpx --exr /scans/exr \
+    --crop /scans/dpx_crop --out /tmp/adr-parity
+```
+
+## Limits
+
+- OpenEXR: scanline single-part files only (no tiled or multi-part). PIZ is
+  read but not written.
+- DPX: filled 10-bit (method A or B), orientation top-to-bottom left-to-right;
+  packed 10-bit (packing 0) is not supported.
+- Built and tested on Linux. macOS and Windows builds have not been tested yet.

@@ -1,4 +1,4 @@
-# Advanced Dirt Removal: engine, OFX plugin and tools.
+# Advanced Dirt Removal: engine, OFX plugin, command-line tool and tools.
 #   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release [-DADR_WITH_CUDA=ON] [-DADR_WITH_OPENCL=ON]
 #   cmake --build build --config Release
 cmake_minimum_required(VERSION 3.21)
@@ -16,3 +16,7 @@ project(AdvancedDirtRemoval VERSION 2.1.1 LANGUAGES C CXX)
 enable_testing()
 add_subdirectory(engine)
 add_subdirectory(ofx)
+option(ADR_BUILD_CLI "Build the adr command-line tool" ON)
+if(ADR_BUILD_CLI)
+  add_subdirectory(cli)
+endif()

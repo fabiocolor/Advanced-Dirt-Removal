@@ -1,0 +1,89 @@
+// The OFX plugin's controls, with the same names, defaults, ranges and choices.
+// Names are the plugin's stable parameter identifiers.
+#pragma once
+#include <string>
+#include <vector>
+
+#include "adr/adr.h"
+
+namespace adrcli {
+
+enum class Kind { Bool, Choice, Int, Double };
+
+struct Control {
+  const char* name;
+  const char* label;
+  Kind kind;
+  double initial, minimum, maximum;
+  std::vector<const char*> choices;
+  const char* group;
+  const char* hint;
+  bool cleaning;  // part of the engine's adr_controls (changing it re-cleans)
+};
+
+inline const std::vector<Control>& controls() {
+  static const std::vector<Control> list = {
+      // Cleaning (engine) controls, in the plugin's order.
+      {"enabled", "Enabled", Kind::Bool, 1, 0, 1, {}, "cleaning", "Off passes the source through unchanged.", true},
+      {"analyse", "Analyse", Kind::Choice, 0, 0, 1, {"Luma", "RGB"}, "detection",
+       "Luma finds spots in brightness; RGB also finds spots that differ only in colour.", true},
+      {"remove_dark", "Remove dark spots", Kind::Bool, 1, 0, 1, {}, "detection",
+       "Repair spots darker than their surroundings (dust on a print, emulsion specks).", true},
+      {"remove_light", "Remove light spots", Kind::Bool, 1, 0, 1, {}, "detection",
+       "Repair spots brighter than their surroundings (dirt on a negative, scratches through to the base).", true},
+      {"sensitivity", "Sensitivity", Kind::Double, .75, 0, 1, {}, "detection",
+       "How readily a temporary change is treated as dirt. Higher finds fainter spots and risks repairing real detail.", true},
+      {"extra_sensitivity", "Extra sensitivity", Kind::Bool, 0, 0, 1, {}, "detection",
+       "For heavily damaged material: drop detail preservation wherever enough neighbouring frames agree. Can remove real detail.", true},
+      {"analysis_detail", "Analysis detail", Kind::Double, .5, 0, 1, {}, "detection",
+       "Balance of fine versus coarse analysis when separating dirt from grain and noise.", true},
+      {"limit_spot_size", "Limit spot size", Kind::Bool, 0, 0, 1, {}, "detection", "Ignore spots larger than Largest spot.", true},
+      {"largest_spot", "Largest spot (px)", Kind::Int, 25, 1, 256, {}, "detection",
+       "Largest spot diameter repaired when Limit spot size is on.", true},
+      {"extended_range", "Extended-range input", Kind::Bool, 0, 0, 1, {}, "detection",
+       "Analyse values below 0 or above 1 (scene-referred or log-to-linear material) instead of the normal display range.", true},
+      {"repair_amount", "Repair amount", Kind::Double, 1, 0, 2, {}, "processing",
+       "How strongly detected spots are replaced from neighbouring frames.", true},
+      {"blend_repairs", "Blend repairs", Kind::Bool, 1, 0, 1, {}, "processing", "Soften the edges of repairs so they blend with grain.", true},
+      {"blend_amount", "Blend amount", Kind::Double, .5, 0, 1, {}, "processing", "How much repair edges are softened.", true},
+      {"motion_guard", "Motion guard", Kind::Double, .25, 0, 1, {}, "safeguards",
+       "Protect moving detail from being mistaken for dirt. Higher protects more and cleans less in motion.", true},
+      {"shot_changes", "Shot changes", Kind::Choice, 1, 0, 2, {"Off", "Guard", "Skip"}, "safeguards",
+       "Frames from another shot are never used for repair. Off: no extra care. Guard: repair frames next to a shot change more "
+       "cautiously. Skip: leave frames next to a shot change unrepaired.", true},
+      {"shot_guard", "Shot-change guard", Kind::Double, .75, 0, 1, {}, "safeguards", "How cautious Guard is next to a shot change.", true},
+      {"flash_guard", "Flash guard", Kind::Bool, 0, 0, 1, {}, "safeguards", "Leave frames detected as single-frame flashes unrepaired.", true},
+      // Input encoding (part of the cleaning: Cineon is cleaned in linear).
+      {"encoding", "Input encoding", Kind::Choice, 0, 0, 1, {"Video", "Cineon log"}, "input",
+       "Video / already converted: values as delivered. Cineon log: Cineon-encoded film scans; cleaning works on linear values "
+       "and the repair is put back in log, so untouched pixels keep their exact values. Cineon also turns Extended-range input on.",
+       true},
+      // Recovery.
+      {"mask_mode", "Mode", Kind::Choice, 0, 0, 1, {"Recovery", "Spanish dirt removal"}, "recovery",
+       "Recovery keeps original detail inside the mask. Spanish dirt removal repairs only inside the mask (manual, frame by frame).", false},
+      {"auto_recovery", "Auto recovery", Kind::Choice, 0, 0, 1, {"Off", "On"}, "recovery",
+       "On: give back repaired spots the model judges to be real picture detail (neural-network recovery).", false},
+      {"recovery_confidence", "Confidence", Kind::Double, .8, .5, .99, {}, "recovery",
+       "Give back only spots the model is at least this sure were real picture detail. Higher gives back less.", false},
+      // View.
+      {"view", "View", Kind::Choice, 0, 0, 3, {"Restored", "Red difference", "True difference", "Auto recovery matte"}, "view",
+       "Restored: the result. Red difference: grey picture with every repair in red. True difference: the change, amplified. "
+       "Auto recovery matte: where auto recovery gives back the original.", false},
+      {"difference_threshold", "Difference threshold (%)", Kind::Double, .1, 0, 100, {}, "view",
+       "Red difference: changes smaller than this are not shown in red.", false},
+      {"red_intensity", "Red difference intensity", Kind::Double, 8, 0, 100, {}, "view", "Brightness of the red highlights.", false},
+      {"red_opacity", "Red highlight opacity", Kind::Double, .85, 0, 1, {}, "view", "Opacity of the red highlights.", false},
+      {"gray_background", "Grayscale background", Kind::Double, 1, 0, 1, {}, "view",
+       "Brightness of the grey picture behind the red highlights (0 = black).", false},
+      {"difference_gain", "Difference gain", Kind::Double, 4, 0, 100, {}, "view", "Gain of the True difference view.", false},
+  };
+  return list;
+}
+
+inline const Control* find_control(const std::string& name) {
+  for (auto& c : controls())
+    if (name == c.name) return &c;
+  return nullptr;
+}
+
+}  // namespace adrcli
