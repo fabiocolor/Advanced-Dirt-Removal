@@ -37,6 +37,16 @@ The final candidate and remaining publication actions are recorded in
 | 2.1.0 release | published |
 | 2.1.1 release | built and checked; waiting for the owner's approval |
 
+## Future ideas
+
+- **Temporal dry clean.** Static dirt that stays for 2 to 5 frames, and footage
+  with repeated frames, escapes a cleaner that compares each frame with its
+  neighbours. The idea is to sandwich the clean between two retimes: speed the
+  clip up by the length of the repeat, clean it, then slow it down by the same
+  factor, so the clean only sees one of the repeated frames. This already works
+  as a manual technique. Prompted by issue #10, where an 18 fps film converted to 24 fps
+  was left half cleaned.
+
 ## Release checklist (2.0.0)
 
 Pass/fail per platform; "not run" says why. Machines: macOS = Apple M5 Pro
