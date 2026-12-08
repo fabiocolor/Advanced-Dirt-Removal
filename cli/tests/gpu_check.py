@@ -133,6 +133,7 @@ def main():
                     s = json.load(open(os.path.join(out, "summary.json")))
                     n = s["totals"]["frames_written"]
                     entry.update(frames=n, frames_per_second=round(n / secs, 3) if secs else None,
+                                 render_frames_per_second=s["totals"].get("frames_per_second"),
                                  stage_ms=stage_means(s), device=s.get("backend", {}).get("device"),
                                  peak_device_mib=s["totals"].get("device_peak_mib"))
                 if p.returncode:
@@ -165,9 +166,9 @@ def main():
                 md.write(f"| {c['case']} | {c['frames']} | {c['result']} | {ref} |\n")
             md.write("\n")
         for b, sp in report["speed"].items():
-            md.write(f"## Speed, {b}\n\n| Run | Frames | Wall s | Frames/s | Stage means (ms) |\n| --- | --- | --- | --- | --- |\n")
+            md.write(f"## Speed, {b}\n\n| Run | Frames | Wall s | Frames/s (wall) | Frames/s (render) | Stage means (ms) |\n| --- | --- | --- | --- | --- | --- |\n")
             for name, e in sp.items():
-                md.write(f"| {name} | {e.get('frames')} | {e.get('wall_seconds')} | {e.get('frames_per_second')} | {json.dumps(e.get('stage_ms', ''))} |\n")
+                md.write(f"| {name} | {e.get('frames')} | {e.get('wall_seconds')} | {e.get('frames_per_second')} | {e.get('render_frames_per_second', '')} | {json.dumps(e.get('stage_ms', ''))} |\n")
             md.write("\n")
         md.write(f"Result: {'passed' if ok else 'FAILED'}\n")
     print(open(os.path.join(a.out, "gpu_check.md")).read())
