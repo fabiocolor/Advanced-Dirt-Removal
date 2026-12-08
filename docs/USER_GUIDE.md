@@ -7,6 +7,7 @@ has ways to give back detail that shouldn't have been repaired (the recovery
 mask and auto recovery), and views to check what changed.
 
 - [Adding the effect](#adding-the-effect)
+  - [Clean at the original frame rate](#clean-at-the-original-frame-rate)
 - [Input encoding](#input-encoding)
 - [Cleaning controls](#cleaning-controls)
 - [Recovery](#recovery)
@@ -37,6 +38,21 @@ first frame, so the first render of a shot takes longer than later ones.
 The effect needs whole frames of 256 to 16,384 pixels per side. It works on the
 RGB values as the host delivers them (float, half or 16-bit) and copies alpha
 through unchanged.
+
+### Clean at the original frame rate
+
+Clean footage at its original frame rate, then convert it to the frame rate
+used for editing. A conversion that repeats frames, such as 18 fps film turned
+into 24 fps, puts an identical copy next to every fourth frame. The effect finds
+dirt by comparing each frame with its neighbours, so a speck that appears in
+both copies looks like part of the picture and is left. Only the frames without
+a copy are cleaned, and on playback the dirt flickers on and off, so the export
+can look as if it was not cleaned at all.
+
+In DaVinci Resolve, clean the clip on a timeline that runs at the clip's own
+frame rate (the scan rate, for example 18 fps for much Super 8 film), render it
+there, and do the frame rate conversion afterwards. If only a converted file is
+available, remove the repeated frames before cleaning.
 
 ## Input encoding
 
