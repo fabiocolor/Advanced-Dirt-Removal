@@ -104,7 +104,9 @@ def main():
         host += ".exe"
         plugin = os.path.join(a.build, "AdvancedDirtRemoval.ofx.bundle", "Contents", "Win64", "AdvancedDirtRemoval.ofx")
     os.makedirs(a.out, exist_ok=True)
-    model = os.path.join(os.path.dirname(__file__), "..", "..", "ofx", "resources", "recovery-model.bin")
+    model = os.environ.get("ADR_RECOVERY_MODEL") or os.path.join(os.path.dirname(__file__), "..", "..", "ofx", "resources", "recovery-model.bin")
+    if not os.path.exists(model):
+        model = os.path.join(a.build, "cli", "recovery-model.bin")
     env = dict(os.environ)
     env.update({
         "ADR_BACKEND": a.backend,

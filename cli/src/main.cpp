@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -26,6 +27,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../../engine/tools/sha256.h"
@@ -674,7 +676,8 @@ RESULTS
   recovery_matte_pixels (auto recovery), clipped_samples (DPX range) and
   output_sha256 (SHA-256 of the float32 RGB frame before it is written, the
   same measure the parity checks compare with the plugin).
-  --no-hash            skip the per-frame SHA-256
+  --no-hash            skip the per-frame SHA-256 (faster: after the cleaning itself it
+                       is the largest per-frame cost)
   --dry-run            resolve inputs, frames, controls and output names, check
                        every header and the output folder, then stop (JSON plan,
                        nothing written, no GPU used)
@@ -844,6 +847,39 @@ std::string hash_to_printf(const std::string& p) {
 }
 
 // ------------------------------------------------------------------ the run
+// How much a delivered frame differs from its source, counted on several threads (the counts and
+// the maximum do not depend on how the frame is split).
+struct ChangeStats {
+  uint64_t repaired = 0, changed = 0;
+  double max_change = 0;
+};
+ChangeStats change_stats(const float* out, const float* src, size_t pixels, float threshold) {
+  const int n = int(std::max<size_t>(1, std::min<size_t>(std::max(1u, std::thread::hardware_concurrency()), pixels / 65536 + 1)));
+  std::vector<ChangeStats> part(static_cast<size_t>(n));
+  auto work = [&](int i) {
+    ChangeStats& c = part[size_t(i)];
+    const size_t a = pixels * size_t(i) / size_t(n), b = pixels * size_t(i + 1) / size_t(n);
+    for (size_t k = a; k < b; ++k) {
+      float d = 0;
+      for (int ch = 0; ch < 3; ++ch) d = std::max(d, std::fabs(out[k * 3 + size_t(ch)] - src[k * 3 + size_t(ch)]));
+      c.changed += d != 0;
+      c.repaired += d > threshold;
+      if (d > c.max_change) c.max_change = d;
+    }
+  };
+  std::vector<std::thread> pool;
+  for (int i = 1; i < n; ++i) pool.emplace_back(work, i);
+  work(0);
+  for (auto& t : pool) t.join();
+  ChangeStats total;
+  for (auto& c : part) {
+    total.repaired += c.repaired;
+    total.changed += c.changed;
+    total.max_change = std::max(total.max_change, c.max_change);
+  }
+  return total;
+}
+
 struct FrameStats {
   int frame = 0;
   std::string status = "pending", route, source, output, error;
@@ -1323,6 +1359,7 @@ int Runner::run(const std::string& exe, bool info_only) {
   }
 
   // ---- render
+  const double t_render = now();
   FrameCache cache(seq.files);
   adr_finish_settings fs_settings;
   adr_finish_settings_default(&fs_settings);
@@ -1340,48 +1377,40 @@ int Runner::run(const std::string& exe, bool info_only) {
     by_frame[t].source = seq.files.at(t);
     if (out_files.count(t)) by_frame[t].output = out_files.at(t);
   }
-  int written = 0;
+  std::atomic<int> written{0};
   const int total = int(targets.size());
-  std::vector<float> lin, finished, enc, coverage, colour;
-  std::vector<uint8_t> probability, matte;
+  std::vector<float> lin;
+  std::mutex progress_mutex;
 
-  // Finishing and writing one frame: source as delivered, cleaned = engine output (linear for Cineon).
-  auto deliver = [&](int t, const FramePtr& src, const float* cleaned, double engine_ms, bool cleaned_frame) {
-    FrameStats& st = by_frame[t];
+  // One frame on its way out: the engine result plus what the main thread already computed.
+  struct DeliverJob {
+    int t = 0;
+    FramePtr src;
+    bool cleaned_frame = false;   // false: the source itself (untouched Spanish frame)
+    std::vector<float> cleaned;   // engine output (linear for Cineon)
+    std::vector<float> enc;       // Cineon: the repair back in log
+    std::vector<uint8_t> matte;   // auto recovery matte
+    bool have_matte = false;
+  };
+
+  // Finishing, statistics, hashing and writing. Runs on a worker thread: it only reads shared
+  // settings and writes this frame's own FrameStats, so frames can finish in parallel.
+  auto complete = [&](DeliverJob& job) {
+    const int t = job.t;
+    const Frame& src = *job.src;
+    FrameStats& st = by_frame.at(t);
     const double t0 = now();
-    st.engine_ms = engine_ms;
-    st.read_ms = src->read_ms;
-    const float* rep = cleaned;
-    if (cineon && cleaned_frame) {
-      enc.resize(samples);
-      adr_cineon_delta(src->rgb.data(), cleaned, enc.data(), samples);
-      rep = enc.data();
+    char err[4096] = {};
+    const float* rep = job.cleaned_frame ? job.cleaned.data() : src.rgb.data();
+    if (cineon && job.cleaned_frame) {
+      if (job.enc.empty()) {
+        job.enc.resize(samples);
+        adr_cineon_delta(src.rgb.data(), job.cleaned.data(), job.enc.data(), samples);
+      }
+      rep = job.enc.data();
     }
     adr_masks mk{};
-    // Auto recovery: the model scores the repaired spots of this frame.
-    if (auto_recovery && cleaned_frame) {
-      const double tr = now();
-      int a, b;
-      adr_recovery_neighbours(t, clip_first, clip_last, &a, &b);
-      const FramePtr prev = cache.get(a), next = cache.get(b);
-      probability.assign(size_t(pixels), 0);
-      const int spots = adr_recovery_frame(recovery.get(), prev->rgb.data(), src->rgb.data(), next->rgb.data(), rep, w, h,
-                                           size_t(w) * 12, ADR_RECOVERY_INPUT_VIDEO, probability.data(), error, sizeof error);
-      if (spots < 0) throw Failure(kProcessing, "recovery", std::string("auto recovery frame ") + std::to_string(t) + ": " + error);
-      matte.resize(size_t(pixels));
-      adr_recovery_matte(probability.data(), size_t(pixels), o.values.d("recovery_confidence"), matte.data());
-      st.spots_scored = spots;
-      st.matte_pixels = uint64_t(std::count(matte.begin(), matte.end(), uint8_t(1)));
-      mk.recovery_matte = matte.data();
-      st.recovery_ms = ms_since(tr);
-      if (o.save_maps) {
-        std::string name = "probability." + std::to_string(t) + ".pgm";
-        std::ofstream pgm((fs::path(o.maps_dir) / name).string(), std::ios::binary);
-        pgm << "P5\n" << w << " " << h << "\n255\n";
-        pgm.write(reinterpret_cast<const char*>(probability.data()), std::streamsize(probability.size()));
-        if (!pgm) throw Failure(kOutput, "output", "cannot write the probability map for frame " + std::to_string(t));
-      }
-    }
+    if (job.have_matte) mk.recovery_matte = job.matte.data();
     // Manual masks: the plugin's painted strokes replace a Mask input.
     std::unique_ptr<paint::Layers> layers;
     if (have_doc && paint::anyOn(doc, t)) {
@@ -1389,6 +1418,7 @@ int Runner::run(const std::string& exe, bool info_only) {
       mk.paint_value = layers->value.data();
       mk.paint_touched = layers->touched.data();
     }
+    std::vector<float> coverage, colour;
     bool have_mask = false;
     if (!o.mask.empty()) {
       if (const std::string* mf = mask_file(t)) {
@@ -1400,8 +1430,8 @@ int Runner::run(const std::string& exe, bool info_only) {
         }
         coverage.resize(size_t(pixels));
         colour.resize(size_t(pixels));
-        if (adr_mask_planes(m.pixels.data(), m.info.width, m.info.height, m.info.channels, w, h, coverage.data(), colour.data(), error, sizeof error))
-          throw Failure(kInput, "input", *mf + ": " + error);
+        if (adr_mask_planes(m.pixels.data(), m.info.width, m.info.height, m.info.channels, w, h, coverage.data(), colour.data(), err, sizeof err))
+          throw Failure(kInput, "input", *mf + ": " + err);
         mk.coverage = coverage.data();
         mk.colour = colour.data();
         have_mask = true;
@@ -1414,56 +1444,126 @@ int Runner::run(const std::string& exe, bool info_only) {
     }
     const bool active = cineon || auto_recovery || have_mask || layers || spanish || fs_settings.view != ADR_VIEW_RESTORED;
     const float* out = rep;
+    std::vector<float> finished;
     if (active) {
       finished.resize(samples);
-      if (adr_finish_frame(&fs_settings, src->rgb.data(), rep, w, h, &mk, finished.data(), error, sizeof error))
-        throw Failure(kProcessing, "finish", std::string("frame ") + std::to_string(t) + ": " + error);
+      if (adr_finish_frame(&fs_settings, src.rgb.data(), rep, w, h, &mk, finished.data(), err, sizeof err))
+        throw Failure(kProcessing, "finish", std::string("frame ") + std::to_string(t) + ": " + err);
       out = finished.data();
     }
-    // Statistics.
-    // changed: any sample differs from the source; repaired: the largest channel change exceeds
-    // the Red difference threshold (default 0.1%), the plugin's measure of a real repair.
-    uint64_t repaired = 0, changed = 0;
-    double max_change = 0;
-    const float threshold = float(o.values.d("difference_threshold") / 100.0);
-    for (size_t k = 0; k < size_t(pixels); ++k) {
-      float d = 0;
-      for (int ch = 0; ch < 3; ++ch) d = std::max(d, std::fabs(out[k * 3 + size_t(ch)] - src->rgb[k * 3 + size_t(ch)]));
-      changed += d != 0;
-      repaired += d > threshold;
-      if (d > max_change) max_change = d;
-    }
-    st.repaired_pixels = repaired;
-    st.changed_pixels = changed;
-    st.max_change = max_change;
+    // Statistics: changed = any sample differs from the source; repaired = the largest channel
+    // change exceeds the Red difference threshold (default 0.1%), the plugin's measure of a repair.
+    const ChangeStats cs = change_stats(out, src.rgb.data(), size_t(pixels), float(o.values.d("difference_threshold") / 100.0));
+    st.repaired_pixels = cs.repaired;
+    st.changed_pixels = cs.changed;
+    st.max_change = cs.max_change;
     if (o.hash) {
       adr_tools::Sha256 sha;
       sha.update(out, samples * sizeof(float));
       st.sha = sha.hex();
     }
-    st.finish_ms = ms_since(t0) - st.recovery_ms;
+    st.finish_ms = ms_since(t0);
     // Write.
     const double tw = now();
     WriteSpec ws = spec;
-    ws.like = &src->info;
+    ws.like = &src.info;
     try {
-      st.clipped_samples = write_image(st.output, ws, w, h, out, src->alpha.empty() ? nullptr : src->alpha.data());
+      st.clipped_samples = write_image(st.output, ws, w, h, out, src.alpha.empty() ? nullptr : src.alpha.data());
     } catch (const std::exception& e) {
       throw Failure(kOutput, "output", e.what());
     }
     st.write_ms = ms_since(tw);
     st.total_ms = st.read_ms + st.engine_ms + st.recovery_ms + st.finish_ms + st.write_ms;
     st.status = "written";
-    ++written;
+    const int done = ++written;
     if (progress) {
       char line[256];
-      std::snprintf(line, sizeof line, "frame %d (%d/%d) %s: %llu pixels changed, %.0f ms", t, written, total,
+      std::snprintf(line, sizeof line, "frame %d (%d/%d) %s: %llu pixels changed, %.0f ms", t, done, total,
                     st.route.c_str(), static_cast<unsigned long long>(st.changed_pixels), st.total_ms);
+      std::lock_guard<std::mutex> g(progress_mutex);
       note(line);
     }
   };
 
+  // Frames finishing in the background, oldest first. A few run at once: each holds a few
+  // frame-sized buffers, and the finishing code is itself multi-threaded.
+  struct Pending {
+    int frame;
+    std::future<void> done;
+  };
+  std::deque<Pending> pending;
+  const size_t max_pending = size_t(std::max(1, std::min(4, int(std::thread::hardware_concurrency()) / 3)));
   int failed_frame = std::numeric_limits<int>::min();
+  auto drain = [&](size_t keep) {
+    while (pending.size() > keep) {
+      Pending p = std::move(pending.front());
+      pending.pop_front();
+      try {
+        p.done.get();
+      } catch (...) {
+        failed_frame = p.frame;
+        throw;
+      }
+    }
+  };
+  // After a failure: let the frames already finishing complete, recording their own errors.
+  auto settle = [&]() {
+    for (auto& p : pending) {
+      try {
+        p.done.get();
+      } catch (const std::exception& e) {
+        FrameStats& s = by_frame.at(p.frame);
+        s.status = "failed";
+        s.error = e.what();
+      }
+    }
+    pending.clear();
+  };
+
+  // Hands one frame over for finishing. Auto recovery runs here, on the main thread, because the
+  // model shares the engine's device context.
+  auto deliver = [&](int t, const FramePtr& src, const float* cleaned, double engine_ms, bool cleaned_frame) {
+    FrameStats& st = by_frame.at(t);
+    st.engine_ms = engine_ms;
+    st.read_ms = src->read_ms;
+    auto job = std::make_shared<DeliverJob>();
+    job->t = t;
+    job->src = src;
+    job->cleaned_frame = cleaned_frame;
+    if (cleaned_frame) job->cleaned.assign(cleaned, cleaned + samples);
+    if (auto_recovery && cleaned_frame) {
+      const double tr = now();
+      const float* rep = job->cleaned.data();
+      if (cineon) {
+        job->enc.resize(samples);
+        adr_cineon_delta(src->rgb.data(), job->cleaned.data(), job->enc.data(), samples);
+        rep = job->enc.data();
+      }
+      int a, b;
+      adr_recovery_neighbours(t, clip_first, clip_last, &a, &b);
+      const FramePtr prev = cache.get(a), next = cache.get(b);
+      std::vector<uint8_t> probability(size_t(pixels), 0);
+      const int spots = adr_recovery_frame(recovery.get(), prev->rgb.data(), src->rgb.data(), next->rgb.data(), rep, w, h,
+                                           size_t(w) * 12, ADR_RECOVERY_INPUT_VIDEO, probability.data(), error, sizeof error);
+      if (spots < 0) throw Failure(kProcessing, "recovery", std::string("auto recovery frame ") + std::to_string(t) + ": " + error);
+      job->matte.resize(size_t(pixels));
+      adr_recovery_matte(probability.data(), size_t(pixels), o.values.d("recovery_confidence"), job->matte.data());
+      job->have_matte = true;
+      st.spots_scored = spots;
+      st.matte_pixels = uint64_t(std::count(job->matte.begin(), job->matte.end(), uint8_t(1)));
+      st.recovery_ms = ms_since(tr);
+      if (o.save_maps) {
+        std::string name = "probability." + std::to_string(t) + ".pgm";
+        std::ofstream pgm((fs::path(o.maps_dir) / name).string(), std::ios::binary);
+        pgm << "P5\n" << w << " " << h << "\n255\n";
+        pgm.write(reinterpret_cast<const char*>(probability.data()), std::streamsize(probability.size()));
+        if (!pgm) throw Failure(kOutput, "output", "cannot write the probability map for frame " + std::to_string(t));
+      }
+    }
+    drain(max_pending - 1);
+    pending.push_back({t, std::async(std::launch::async, [&complete, job] { complete(*job); })});
+  };
+
   int exit_code = kOk;
   try {
     // Untouched Spanish frames: no strokes, nothing to repair: the source unchanged.
@@ -1498,7 +1598,7 @@ int Runner::run(const std::string& exe, bool info_only) {
           const int src_frame = pass.origin + src_index;
           failed_frame = src_frame;
           const FramePtr src = cache.get(src_frame);
-          for (int ahead = 1; ahead <= 2; ++ahead)
+          for (int ahead = 1; ahead <= 3; ++ahead)
             if (src_frame + ahead <= std::min(clip_last, last_output + 3)) cache.prefetch(src_frame + ahead);
           const float* pixels_in = src->rgb.data();
           if (cineon) {
@@ -1524,7 +1624,9 @@ int Runner::run(const std::string& exe, bool info_only) {
       adr_context_trim(context.get());
       if (windowed) cache.evict_below(pass.outputs.back() - 8);
     }
+    drain(0);
   } catch (const Failure& e) {
+    settle();
     exit_code = e.code;
     if (by_frame.count(failed_frame)) {
       by_frame[failed_frame].status = "failed";
@@ -1538,6 +1640,7 @@ int Runner::run(const std::string& exe, bool info_only) {
     summary["error"] = err;
     if (progress) std::cerr << "adr: error: " << e.what() << "\n";
   } catch (const std::exception& e) {
+    settle();
     exit_code = kProcessing;
     if (by_frame.count(failed_frame)) {
       by_frame[failed_frame].status = "failed";
@@ -1558,9 +1661,14 @@ int Runner::run(const std::string& exe, bool info_only) {
   adr_context_memory(context.get(), &allocated, &peak);
   Json totals = Json::object();
   totals["frames_requested"] = total;
-  totals["frames_written"] = written;
-  totals["frames_failed"] = total - written;
+  totals["frames_written"] = written.load();
+  totals["frames_failed"] = total - written.load();
   totals["seconds"] = std::round((now() - t_start) * 1000) / 1000;
+  {
+    const double secs = now() - t_render;
+    totals["render_seconds"] = std::round(secs * 1000) / 1000;
+    totals["frames_per_second"] = secs > 0 ? std::round(written.load() / secs * 1000) / 1000 : 0.0;
+  }
   totals["device_peak_mib"] = std::round(double(peak) / 1048576.0);
   summary["totals"] = totals;
   summary["warnings"] = warnings;

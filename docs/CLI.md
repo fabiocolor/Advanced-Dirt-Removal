@@ -216,12 +216,28 @@ unless `--quiet`. It holds:
   - with auto recovery, `spots_scored` and `recovery_matte_pixels`;
   - `output_sha256`: SHA-256 of the float32 RGB frame before it is written
     (`--no-hash` skips it);
-- `totals`, `warnings`, `ok`, `exit_code` and, on failure, `error` (`code`,
-  `kind`, `message` and, when it applies, `frame`).
+- `totals`: frames requested, written and failed, `seconds`, `render_seconds`,
+  `frames_per_second` and the device's peak memory; then `warnings`, `ok`,
+  `exit_code` and, on failure, `error` (`code`, `kind`, `message` and, when it
+  applies, `frame`).
 
 `--dry-run` resolves the input, frames, controls and output names, checks
 every header and the output folder, prints the plan, and stops. Nothing is
 written and no GPU is used.
+
+## Speed
+
+The engine works on one frame at a time on the GPU (or CPU). Everything else
+overlaps with it: the next frames are read and decoded ahead on worker threads,
+and finished frames are converted, masked, measured, hashed and written on
+other worker threads (up to four frames at once, depending on the CPU), so a
+fast GPU is not held up by file I/O. The order and content of the output do not
+change.
+
+The per-frame SHA-256 (`output_sha256`) is the largest fixed cost after the
+cleaning itself; `--no-hash` skips it. With cleaning switched off, a 6-thread
+CPU delivers 2368×1712 10-bit DPX frames at about 5 frames per second with the
+hash and 10 without it; that is the tool's ceiling around the engine.
 
 ## Exit codes
 
@@ -249,6 +265,12 @@ compares the SHA-256 of every delivered frame. The results are in
 python3 cli/tests/parity.py --build build --dpx /scans/dpx --exr /scans/exr \
     --crop /scans/dpx_crop --out /tmp/adr-parity
 ```
+
+`cli/tests/gpu_check.py` runs the same check on every GPU backend the build can
+open, compares the frames with CPU reference hashes, and measures frames per
+second for `adr` and for the plugin. `cli/tests/gpu_pack.py` packs it with a
+portable Linux build into one ZIP that runs on a GPU computer without the
+source tree.
 
 ## Limits
 
