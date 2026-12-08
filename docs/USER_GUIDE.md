@@ -231,6 +231,7 @@ of those views by mistake.
 | Red difference | the original picture in grey, with repairs marked in red |
 | True difference | the absolute change, multiplied by **Difference gain** |
 | Auto recovery matte | white where auto recovery gives the original back |
+| High frequency | fine detail of the restored picture: (picture − Gaussian blur) × **High frequency gain** + 0.5, per channel. Flat areas are 0.5 grey; leftover specks, smears and soft repairs stand out. Display only: it never changes cleaning or recovery. |
 
 **View options:**
 
@@ -241,6 +242,8 @@ of those views by mistake.
 | Red highlight opacity | 0.85 | Opacity of the red highlights. |
 | Grayscale background | 1 | Brightness of the grey picture behind the highlights (0 = black). |
 | Difference gain | 4 | Gain of the True difference view. |
+| High frequency sigma (px) | 6 | Size of the Gaussian blur the High frequency view subtracts, in full-resolution pixels (0.5 to 50). Smaller shows only the finest detail. |
+| High frequency gain | 4 | Gain of the High frequency view (0 to 20). |
 
 ## Diagnostics, speed and limits
 

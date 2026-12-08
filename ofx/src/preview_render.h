@@ -41,7 +41,7 @@ OfxStatus renderPreview(OfxImageEffectHandle e,OfxPropertySetHandle in,Instance&
  require(std::abs(w-fullW*sx)<=2&&std::abs(h-fullH*sy)<=2,"Preview grid differs from its canonical source");
  require(fullW>=256&&fullW<=16384&&fullH>=256&&fullH<=16384,"Invalid preview canonical dimensions");
  auto working=previewPixels(source),original=working,clean=working;
- std::string identity;auto controls=readControls(i,time,identity);const auto settings=readSettings(i,time);
+ std::string identity;auto controls=readControls(i,time,identity);auto settings=readSettings(i,time);settings.renderScale=std::sqrt(sx*sy);
  const int kind=paint_ui::getInt(e,"paint_source_kind");
  auto strokes=frameStrokes(i,time);const bool painted=paint::anyOn(strokes,time);
  int paintOn=0;params->paramGetValueAtTime(i.parameters.at("paint"),time,&paintOn);

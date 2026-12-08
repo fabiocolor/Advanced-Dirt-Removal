@@ -2,6 +2,13 @@
 
 Longer notes for each release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased
+
+Added
+- **High frequency** view: the restored picture minus a Gaussian blur, amplified
+  around 0.5 grey, for checking repairs. New **High frequency sigma** and
+  **High frequency gain** view options. Display only.
+
 ## 2.1.1
 
 Fixed

@@ -153,7 +153,7 @@ on the left and the plugin controls on the right
 | Paint (Resolve) | Method (Recovery / Spanish dirt removal), Paint in viewer, Show strokes, Tool, Brush, Size, Softness, Undo paint, Redo paint, Strokes, Brush options, Source setup |
 | Recovery | Method (Mode in other hosts), Calculate recovery, Auto recovery, Confidence, Matte folder |
 | Cleaning defaults (Resolve) | Save as my default, Load my default, Use factory settings |
-| View options | Difference threshold, Red difference intensity, Red highlight opacity, Grayscale background, Difference gain |
+| View options | Difference threshold, Red difference intensity, Red highlight opacity, Grayscale background, Difference gain, High frequency sigma, High frequency gain |
 
 ## Limits
 
