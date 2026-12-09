@@ -215,15 +215,14 @@ auto recovery pauses while Spanish is selected and returns when you switch back
 to Recovery; in other hosts, turn Auto recovery off first. With nothing painted,
 Spanish dirt removal leaves the picture untouched.
 
-**Figue brushes in Resolve.** Under **Paint**, select **Spanish dirt removal**
-and **Clean this clip**. Open **Figue brushes**, choose the shot's
-`.adrpaint.txt` file exported by Figue, and click **Import Figue brushes**.
-Figue finds candidate dirt and ADR turns the exported detections into editable
-rectangles on their individual frames. Use **Frame offset** if the export's
-frame numbering differs from ADR's source frame numbering. ADR keeps existing
-strokes and **Undo paint** reverses the import in one step. Use **Show strokes**
-and **Next stroke** to check, resize, disable or delete individual brushes.
-The project saves the brushes so it can render without the import file.
+**Figue brushes in Resolve.** In **Paint**, use **Spanish dirt removal** with
+**Clean this clip**. Open **Figue brushes** and click **Generate Figue brushes**
+on the frame you want to check. A build with the Figue model analyzes that
+frame and its neighbours on your machine. Click **Add generated brushes**
+after the viewer updates. The proposed rectangles become ordinary paint
+strokes on that frame. **Show strokes** and **Next stroke** let you review,
+resize, disable or delete them. **Undo paint** reverses the addition in one
+step. The project saves the brushes with the rest of the node.
 
 Use **High frequency** while you paint or review Figue brushes. It makes fine
 detail and residual dirt easier to see. Switch to **Restored** to check the

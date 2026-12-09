@@ -106,3 +106,35 @@ KERNEL void nn_head(GLOBAL const float* in, GLOBAL const float* weight, GLOBAL f
   }
   logit_out[b] = logit + p.bias;
 }
+
+
+/* U-Net downsample, 2 x 2 stride 2 with no padding. */
+KERNEL void nn_pool2(GLOBAL const float* in, GLOBAL float* out, PARAMS(NnPoolParams) KARGS) {
+  const int i = GID_X, plane = p.ho * p.wo;
+  if (i >= p.c * plane) return;
+  const int y = (i % plane) / p.wo * 2, x = (i % p.wo) * 2;
+  const int a = ((i / plane) * p.hi + y) * p.wi + x;
+  const float top = in[a] > in[a + 1] ? in[a] : in[a + 1];
+  const float bottom = in[a + p.wi] > in[a + p.wi + 1] ? in[a + p.wi] : in[a + p.wi + 1];
+  out[i] = top > bottom ? top : bottom;
+}
+
+/* Bilinear x2 with align_corners=false, followed by the same-size skip tensor. */
+KERNEL void nn_up_skip(GLOBAL const float* low, GLOBAL const float* skip, GLOBAL float* out,
+                       PARAMS(NnUpParams) KARGS) {
+  const int i = GID_X, h = p.hi * 2, w = p.wi * 2, plane = h * w;
+  if (i >= (p.low_channels + p.skip_channels) * plane) return;
+  const int c = i / plane;
+  if (c >= p.low_channels) {
+    out[i] = skip[i - p.low_channels * plane];
+    return;
+  }
+  const int y = (i % plane) / w, x = i % w;
+  const int iy = y / 2, ix = x / 2;
+  const int ny = adr_clampi(iy + ((y & 1) ? 1 : -1), 0, p.hi - 1);
+  const int nx = adr_clampi(ix + ((x & 1) ? 1 : -1), 0, p.wi - 1);
+  const int a = (c * p.hi + iy) * p.wi, b = (c * p.hi + ny) * p.wi;
+  const float line0 = low[a + ix] * .75f + low[a + nx] * .25f;
+  const float line1 = low[b + ix] * .75f + low[b + nx] * .25f;
+  out[i] = line0 * .75f + line1 * .25f;
+}

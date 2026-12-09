@@ -9,8 +9,8 @@ Added
   around 0.5 grey, for checking repairs. New **High frequency sigma** and
   **High frequency gain** view options for reviewing manual cleanup in Spanish dirt removal.
   Display only.
-- **Figue brushes** in Resolve import candidate repairs as editable strokes in
-  Spanish dirt removal.
+- **Figue brushes** generate editable Spanish dirt removal strokes from the
+  current frame and its neighbours locally in Resolve.
 
 Changed
 - The bundled recovery model is identified as **Ringo** in the controls and

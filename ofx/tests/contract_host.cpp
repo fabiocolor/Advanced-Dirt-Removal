@@ -154,7 +154,7 @@ int main(int argc,char**argv){
  verify(rejectedMetalSupport>=2,"CPU-only host rejects optional GPU extensions without preventing discovery");
 #endif
  rejectMetalSupport=false;verify(plugin->mainEntry(kOfxActionDescribe,handle,nullptr,nullptr)==kOfxStatOK,"GPU-capable descriptor also accepted");
- verify(plugin->mainEntry(kOfxImageEffectActionDescribeInContext,handle,ip,nullptr)==0,"context");verify(e.parameters.size()==85,"all controls, groups and pages exposed");verify(e.parameters.count("page_paint")==0&&e.parameters["paint"].props.ints[kOfxParamPropSecret]==std::vector<int>{1}&&e.parameters["paint_tool"].props.ints[kOfxParamPropSecret]==std::vector<int>{1},"viewer painting hidden outside Resolve");verify(e.props.pointers.count(kOfxImageEffectPluginPropOverlayInteractV1)==0,"no viewer overlay outside Resolve");for(auto pg:{"page_cleaning","page_recovery","page_view"})verify(e.parameters.count(pg)==1,"inspector page defined");for(auto g:{"detection","processing","safeguards"})verify(e.parameters.count(g)==1,"control group defined");verify(e.parameters["sensitivity"].props.strings[kOfxParamPropParent]==std::vector<std::string>{"detection"},"controls are grouped");verify(plugin->mainEntry(kOfxActionCreateInstance,handle,nullptr,nullptr)==0,"create");
+ verify(plugin->mainEntry(kOfxImageEffectActionDescribeInContext,handle,ip,nullptr)==0,"context");verify(e.parameters.size()==88,"all controls, groups and pages exposed");verify(e.parameters.count("page_paint")==0&&e.parameters["paint"].props.ints[kOfxParamPropSecret]==std::vector<int>{1}&&e.parameters["paint_tool"].props.ints[kOfxParamPropSecret]==std::vector<int>{1},"viewer painting hidden outside Resolve");verify(e.props.pointers.count(kOfxImageEffectPluginPropOverlayInteractV1)==0,"no viewer overlay outside Resolve");for(auto pg:{"page_cleaning","page_recovery","page_view"})verify(e.parameters.count(pg)==1,"inspector page defined");for(auto g:{"detection","processing","safeguards"})verify(e.parameters.count(g)==1,"control group defined");verify(e.parameters["sensitivity"].props.strings[kOfxParamPropParent]==std::vector<std::string>{"detection"},"controls are grouped");verify(plugin->mainEntry(kOfxActionCreateInstance,handle,nullptr,nullptr)==0,"create");
  // Compact Resolve presentation preserves every existing value/type/range/choice.
  // The normal-host descriptor is an independent ordering of the same controls.
  {
@@ -610,12 +610,12 @@ int main(int argc,char**argv){
 
   paint_ui::setInt(handle,"mask_mode",0);
   paint_ui::refresh(handle);
-  verify(e.parameters.at("paint_figue_import").props.ints.at(kOfxParamPropEnabled)==std::vector<int>{0},"Figue is disabled in Recovery");
+  verify(e.parameters.at("paint_figue_generate").props.ints.at(kOfxParamPropEnabled)==std::vector<int>{0},"Figue is disabled in Recovery");
   clickImport();
   verify(paint_ui::getText(handle,"paint_data")==before,"Figue import in Recovery keeps existing paint");
   paint_ui::setInt(handle,"mask_mode",1);
   paint_ui::refresh(handle);
-  verify(e.parameters.at("paint_figue_import").props.ints.at(kOfxParamPropEnabled)==std::vector<int>{1},"Figue is enabled for Spanish cleanup");
+  verify(e.parameters.at("paint_figue_generate").props.ints.at(kOfxParamPropEnabled)==std::vector<int>{1},"Figue is enabled for Spanish cleanup");
   clickImport();
   const auto after=paint_ui::getText(handle,"paint_data");
   const auto merged=paint::decode(after);
@@ -642,6 +642,37 @@ int main(int argc,char**argv){
   verify(paint_ui::getText(handle,"paint_data")==after&&paint_ui::getText(handle,"paint_figue_status").find("different picture sizes")!=std::string::npos,
          "Figue rejects a picture size mismatch without changing paint");
 
+  // Generation itself runs in Render, while adding the results is a host edit.
+  // Exercise those boundaries without relying on an installed model resource.
+  setString(H(changed),kOfxPropName,0,"paint_figue_generate");
+  setDouble(H(changed),kOfxPropTime,0,105);
+  clickImport();
+  verify(figueQueued(instance(handle),105),"Figue queues the current source frame");
+  Properties metadata;
+  setDouble(ip,kOfxPropTime,0,105);
+  verify(plugin->mainEntry(kOfxImageEffectActionIsIdentity,handle,ip,H(metadata))==kOfxStatReplyDefault,
+         "Figue prevents identity bypass while analysis is queued");
+  verify(plugin->mainEntry(kOfxImageEffectActionGetFramesNeeded,handle,ip,H(metadata))==kOfxStatOK,
+         "Figue declares its input frames");
+  verify(metadata.doubles.at("OfxImageClipPropFrameRange_Source")==std::vector<double>({104.,106.}),
+         "Figue requests both neighbours before any Spanish brushes exist on that frame");
+  clickImport();
+  verify(!figueQueued(instance(handle),105),"second press cancels queued Figue analysis");
+  auto& local=instance(handle).figue;
+  imported.width=w;
+  imported.strokes.front().first=imported.strokes.front().last=105;
+  local.result=imported;
+  local.state=decltype(instance(handle).figue)::Ready;
+  setString(H(changed),kOfxPropName,0,"paint_figue_apply");
+  clickImport();
+  const auto generated=paint_ui::document(handle);
+  verify(generated.strokes.size()==3&&generated.strokes.back().first==105,
+         "local Figue results become ordinary editable strokes without a file");
+  inPaintCallback=true;
+  verify(paint_ui::restorePaint(handle,false)&&paint_ui::getText(handle,"paint_data")==after,
+         "undo only removes the locally generated brushes");
+  inPaintCallback=false;
+  setDouble(ip,kOfxPropTime,0,100);
   paint_ui::setText(handle,"paint_data","");
   paint_ui::setText(handle,"paint_figue_file","");
   paint_ui::setInt(handle,"paint_figue_offset",0);

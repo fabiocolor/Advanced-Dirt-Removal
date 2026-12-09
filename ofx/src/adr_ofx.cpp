@@ -412,6 +412,15 @@ struct Instance {
  std::shared_ptr<recovery_feedback::State> recoveryFeedback;
  std::shared_ptr<recovery_feedback::State> prepareFeedback;
  std::atomic<bool> prepareRequested{false};
+ // Release this mutex before calling any host suite or the Figue engine.
+ struct {
+  std::mutex mutex;
+  enum State { Idle, Queued, Running, Ready, Failed } state=Idle;
+  unsigned revision=0;
+  int frame=0;
+  paint::Document result;
+  std::string error;
+ } figue;
  CleaningProfileUI cleaningProfile;  // UI callbacks only; saved values live in host parameters
  // Diagnostic log: instance number and the live sequence's statistics.
  int id=0;
@@ -692,7 +701,7 @@ void definePages(OfxParamSetHandle ps,bool paintHost){
  const std::vector<std::string> paintPage={
   "mask_mode","paint","paint_outlines","paint_tool","paint_shape","paint_size","paint_softness","paint_undo","paint_redo",
   "paint_stroke_info","paint_previous","paint_next","paint_delete","paint_resume","paint_hold","paint_stroke_on","paint_rect_width","paint_rect_height",
-  "paint_figue_file","paint_figue_offset","paint_figue_import","paint_figue_status",
+  "paint_figue_generate","paint_figue_apply","paint_figue_status",
   "paint_opacity","paint_smoothing","paint_pressure","paint_keys",
   "paint_source_kind","paint_source_folder","paint_source_offset","prepare_shot","prepare_folder"
  };
@@ -901,11 +910,73 @@ std::string defaultRecoveryFolder(){
  const char*x=std::getenv("XDG_DATA_HOME");const char*h=std::getenv("HOME");return x&&*x?std::string(x)+"/fabiocolor/advanced-dirt-removal/recovery":h?std::string(h)+"/.local/share/fabiocolor/advanced-dirt-removal/recovery":"";
 #endif
 }
-std::string recoveryModelPath(){
- if(const char*m=std::getenv("ADR_RECOVERY_MODEL"))return m;
+std::string modelResourcePath(const char* filename){
  std::string bin=adrlog::pluginPath();  // <bundle>/Contents/<arch>/AdvancedDirtRemoval.ofx
  for(int up=0;up<2;++up){auto k=bin.find_last_of("/\\");if(k==std::string::npos)return "";bin.resize(k);}
- return bin+"/Resources/recovery-model.bin";
+ return bin+"/Resources/"+filename;
+}
+std::string recoveryModelPath(){
+ if(const char*m=std::getenv("ADR_RECOVERY_MODEL"))return m;
+ return modelResourcePath("recovery-model.bin");
+}
+std::string figueModelPath(){
+ if(const char*m=std::getenv("ADR_FIGUE_MODEL"))return m;
+ return modelResourcePath("figue-model.bin");
+}
+bool figueQueued(Instance& i,int frame){
+ std::lock_guard<std::mutex> guard(i.figue.mutex);
+ return i.figue.state==decltype(i.figue)::Queued&&i.figue.frame==frame;
+}
+void calculateFigue(OfxImageEffectHandle e,Instance& i,Image& source,int time,int w,int h){
+ unsigned revision=0;
+ {
+  std::lock_guard<std::mutex> guard(i.figue.mutex);
+  if(i.figue.state!=decltype(i.figue)::Queued||i.figue.frame!=time)return;
+  revision=i.figue.revision;
+  i.figue.state=decltype(i.figue)::Running;
+ }
+ paint::Document result;
+ std::string error;
+ try{
+  char diagnostic[1024]{};
+  const auto path=figueModelPath();
+  std::unique_ptr<adr_figue,decltype(&adr_figue_destroy)> model(
+      adr_figue_create(context(),path.c_str(),diagnostic,sizeof diagnostic),adr_figue_destroy);
+  require(bool(model),diagnostic);
+  Image before(i.source,time-1,e,"Figue previous"),after(i.source,time+1,e,"Figue next");
+  require(before.b==source.b&&after.b==source.b,"Figue needs neighbours of the same picture size");
+  // Pack the host's original pixels, before any ADR processing or display view.
+  auto rgb=[&](Image& frame){
+   std::vector<float> out(size_t(w)*h*3);
+   for(int y=0;y<h;++y)for(int x=0;x<w;++x)for(int c=0;c<3;++c)
+    out[(size_t(y)*w+x)*3+c]=frame.read(x,y,c);
+   return out;
+  };
+  const auto previous=rgb(before),current=rgb(source),next=rgb(after);
+  std::array<adr_figue_box,ADR_FIGUE_MAX_BOXES> boxes{};
+  const int count=adr_figue_frame(model.get(),previous.data(),current.data(),next.data(),w,h,
+                                 boxes.data(),diagnostic,sizeof diagnostic);
+  require(count>=0,diagnostic);
+  result.width=w;result.height=h;
+  for(int n=0;n<count;++n){
+   const auto& box=boxes[n];
+   paint::Stroke stroke;
+   stroke.id=result.nextId++;stroke.first=stroke.last=time;stroke.shape=paint::Shape::Rectangle;
+   stroke.softness=0;stroke.diameter=std::max(box.x1-box.x0,box.y1-box.y0);
+   stroke.points={{double(box.x0)/w,1.-double(box.y0)/h,1},{double(box.x1)/w,1.-double(box.y1)/h,1}};
+   result.strokes.push_back(std::move(stroke));
+  }
+  paint::validate(result);
+  adrlog::info(i.label()+" Figue frame "+std::to_string(time)+": "+std::to_string(count)+" brush proposals");
+ }catch(const std::exception& ex){
+  error=ex.what();
+  adrlog::error(i.label()+" Figue: "+error);
+ }
+ std::lock_guard<std::mutex> guard(i.figue.mutex);
+ if(i.figue.revision==revision){
+  i.figue.result=std::move(result);i.figue.error=std::move(error);
+  i.figue.state=i.figue.error.empty()?decltype(i.figue)::Ready:decltype(i.figue)::Failed;
+ }
 }
 // Weight files are immutable during a host session; install updates with the
 // host closed. Hash once per path, before looking up any saved probability map.
@@ -1181,6 +1252,7 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
   auto window=renderWindow(e,in,source.b);
   std::string identity;adr_controls c=readControls(i,time,identity);const Settings st=readSettings(i,time);if(st.encoding)c.extended_range=1;
   if(i.prepareRequested)prepareShot(e,i);
+  if(time>range[0]&&time<range[1])calculateFigue(e,i,source,time,w,h);
   // Windowed Spanish output is kept apart from full-shot output in the shared cache.
   const bool windowed=spanishWindow(e,time);i.frameW=w;i.frameH=h;
   std::ostringstream key;key<<identity<<'|'<<range[0]<<'|'<<range[1]<<'|'<<w<<'x'<<h<<'|'<<i.generation<<"|enc"<<st.encoding<<(windowed?"|spanish-window":"");
@@ -1609,12 +1681,13 @@ ss(p,kOfxPropLabel,ADR_PLUGIN_LABEL);ss(p,kOfxImageEffectPluginPropGrouping,"Fab
  return kOfxStatOK;}
  if(!std::strcmp(action,kOfxActionCreateInstance)){auto i=std::make_unique<Instance>();check(fx->clipGetHandle(e,"Source",&i->source,nullptr),"source clip");check(fx->clipGetHandle(e,"Output",&i->output,nullptr),"output clip");OfxParamSetHandle ps;check(fx->getParamSet(e,&ps),"parameters");for(auto&c:controls)check(params->paramGetHandle(ps,c.name,&i->parameters[c.name],nullptr),"control handle");check(params->paramGetHandle(ps,"encoding",&i->parameters["encoding"],nullptr),"encoding handle");for(auto&x:extras)check(params->paramGetHandle(ps,x.name,&i->parameters[x.name],nullptr),"extra handle");for(auto n:{"paint","paint_data","paint_source_kind","paint_source_folder","paint_source_offset","prepare_folder","prepare_request"})check(params->paramGetHandle(ps,n,&i->parameters[n],nullptr),"paint handle");if(fx->clipGetHandle(e,"Mask",&i->mask,nullptr)!=kOfxStatOK)i->mask=nullptr;if(fx->clipGetHandle(e,"Original",&i->original,nullptr)!=kOfxStatOK)i->original=nullptr;check(prop->propSetPointer(properties(e),kOfxPropInstanceData,0,i.get()),"instance data");static int created=0;i->id=++created;trackInstance(e);adrlog::info(i->label()+" created");i.release();lock.unlock();/* Host parameter writes can synchronously reenter the adapter. */try{cleaning_ui::initialize(e);}catch(...){}try{updateRecoveryEnabled(instance(e));}catch(...){}try{paint_ui::initializePainting(e);paint_ui::refresh(e);}catch(...){}return kOfxStatOK;}
  if(!std::strcmp(action,kOfxActionDestroyInstance)){auto&i=instance(e);i.close();frame_cache::shared().erasePrefix(std::to_string(i.id)+"|");i.clearPins();adrlog::info(i.label()+" destroyed");untrackInstance(e);paint_ui::changeBatches.erase(e);paint_ui::histories.erase(e);paint_ui::cursorTimes.erase(e);delete &i;check(prop->propSetPointer(properties(e),kOfxPropInstanceData,0,nullptr),"clear instance");return kOfxStatOK;}
- if(!std::strcmp(action,kOfxActionInstanceChanged)){auto&i=instance(e);if(invalidatesHistory(in)){++i.generation;frame_cache::shared().erasePrefix(std::to_string(i.id)+'|');  // this effect's cleaned frames only; other nodes are unaffected
+ if(!std::strcmp(action,kOfxActionInstanceChanged)){auto&i=instance(e);if(invalidatesHistory(in)){
+ {std::lock_guard<std::mutex> guard(i.figue.mutex);++i.figue.revision;i.figue.state=decltype(i.figue)::Idle;}++i.generation;frame_cache::shared().erasePrefix(std::to_string(i.id)+'|');  // this effect's cleaned frames only; other nodes are unaffected
  if(i.sequence){char*type=nullptr;char*name=nullptr;char*why=nullptr;if(in){prop->propGetString(in,kOfxPropType,0,&type);prop->propGetString(in,kOfxPropName,0,&name);prop->propGetString(in,kOfxPropChangeReason,0,&why);}adrlog::info(i.label()+" history reset: host reported a change ("+(type?type:"?")+" "+(name?name:"?")+", "+(why?why:"?")+")");}i.close();}return kOfxStatReplyDefault;}
  if(!std::strcmp(action,kOfxActionPurgeCaches)){auto&i=instance(e);adrlog::info(i.label()+" host asked to purge caches");i.purge();frame_cache::shared().clear();return kOfxStatOK;}
  if(!std::strcmp(action,kOfxImageEffectActionIsIdentity)){
   const int t=frameTime(in);const auto range=sourceRange(instance(e));
-  if(t>=range[0]&&t<=range[1]&&untouchedSpanish(e,t)&&readSettings(instance(e),t).view==0){
+  if(t>=range[0]&&t<=range[1]&&!figueQueued(instance(e),t)&&untouchedSpanish(e,t)&&readSettings(instance(e),t).view==0){
    ss(out,kOfxPropName,"Source");check(prop->propSetDouble(out,kOfxPropTime,0,t),"identity time");return kOfxStatOK;
   }
   return kOfxStatReplyDefault;
@@ -1635,6 +1708,9 @@ ss(p,kOfxPropLabel,ADR_PLUGIN_LABEL);ss(p,kOfxImageEffectPluginPropGrouping,"Fab
     v[0]=std::max(r[0],t-(windowed?kSpanishBack:kWarmupBack));
     v[1]=std::min(r[1],t+(windowed?kSpanishAhead:kLookAhead));
    }
+  }
+  if(figueQueued(i,t)&&t>r[0]&&t<r[1]){
+   v[0]=std::min(v[0],double(t-1));v[1]=std::max(v[1],double(t+1));
   }
   {const double now[2]={double(t),double(t)};prop->propSetDoubleN(out,"OfxImageClipPropFrameRange_Original",2,now);}
   return prop->propSetDoubleN(out,"OfxImageClipPropFrameRange_Source",2,v);

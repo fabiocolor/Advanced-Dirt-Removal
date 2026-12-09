@@ -10,6 +10,7 @@
 #include "adr/adr.h"
 #include "kernels/kernel_source.h"
 #include "stages/nn_recovery.h"
+#include "stages/nn_figue.h"
 #include "rcpss.h"
 #include "tensor.h"
 #if ADR_HAVE_SEQUENCE
@@ -301,3 +302,39 @@ ADR_API int adr_recovery_classify(adr_recovery* recovery, const unsigned char* c
 }
 
 }  // extern "C"
+
+struct adr_figue {
+  adr_context* context;
+  std::shared_ptr<adr::FigueModel> model;
+};
+
+extern "C" {
+ADR_API adr_figue* adr_figue_create(adr_context* context,const char* path,char* error,int error_bytes) {
+  try {
+    adr::require(context&&path,"Figue requires a device and a model resource");
+    std::lock_guard<std::mutex> lock(context->mutex);
+    return new adr_figue{context,adr::load_figue_model(*context->device,path)};
+  } catch(const std::exception& e) {
+    set_error(error,error_bytes,e.what());
+    return nullptr;
+  }
+}
+ADR_API void adr_figue_destroy(adr_figue* model) {
+  if(!model)return;
+  std::lock_guard<std::mutex> lock(model->context->mutex);
+  delete model;
+}
+ADR_API int adr_figue_frame(adr_figue* model,const float* prev,const float* current,const float* next,
+                            int w,int h,adr_figue_box* out,char* error,int error_bytes) {
+  try {
+    adr::require(model&&prev&&current&&next&&out&&w>0&&h>0&&w<=16384&&h<=16384,"Invalid Figue source frames");
+    std::lock_guard<std::mutex> lock(model->context->mutex);
+    const auto boxes=adr::figue_frame(*model->context->device,*model->model,prev,current,next,w,h);
+    std::copy(boxes.begin(),boxes.end(),out);
+    return int(boxes.size());
+  } catch(const std::exception& e) {
+    set_error(error,error_bytes,e.what());
+    return -1;
+  }
+}
+} // extern "C"
