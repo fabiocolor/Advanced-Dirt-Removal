@@ -145,6 +145,7 @@ JSON summary records its path and SHA-256. The weights are under
 The network is fast on a GPU and slow on a CPU. Its time grows with the number
 of repaired spots: on a 6-thread CPU, 960×640 crops with 73 and 299 spots took
 19 and 72 seconds, and a full 2368×1712 frame with 5878 spots took 28 minutes.
+On an NVIDIA RTX A4000 (CUDA or OpenCL) a full frame takes about 3.5 seconds.
 Use a GPU backend for auto recovery on whole shots.
 
 ## Manual masks: Recovery and Spanish dirt removal
@@ -238,6 +239,21 @@ The per-frame SHA-256 (`output_sha256`) is the largest fixed cost after the
 cleaning itself; `--no-hash` skips it. With cleaning switched off, a 6-thread
 CPU delivers 2368×1712 10-bit DPX frames at about 5 frames per second with the
 hash and 10 without it; that is the tool's ceiling around the engine.
+
+With cleaning on, on an NVIDIA RTX A4000 and a 16-thread CPU (2368×1712, files
+read and written):
+
+| Run | Frames per second | Plugin, one frame at a time |
+| --- | --- | --- |
+| DPX, defaults | 9.4 (12.5 with `--no-hash`) | 3.2 |
+| DPX, Cineon | 5.3 | 2.1 |
+| OpenEXR, defaults | 8.2 | |
+| DPX, Cineon, auto recovery | 0.27 | |
+
+OpenCL on the same card is within 5 %. The engine takes about 45 ms of each
+frame; Cineon conversion and hashing are the largest costs around it, and
+auto recovery (about 3.5 s a frame) outweighs everything else.
+`cli/tests/gpu_check.py` measures this on any machine.
 
 ## Exit codes
 

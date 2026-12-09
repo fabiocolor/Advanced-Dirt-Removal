@@ -70,9 +70,33 @@ Also checked:
   does not link it and keeps its own.
 
 The release check (`tools/check_release.py build --backends cpu`: 58 engine
-cases and the OFX contract test) passes with the tool in the build. Not tested
-yet: the tool on GPU backends (Metal, CUDA, OpenCL), and macOS and Windows
-builds of the tool.
+cases and the OFX contract test) passes with the tool in the build.
+
+**GPU backends.** The same 17 cases were run on CUDA and OpenCL with
+`cli/tests/gpu_check.py`, from a portable Linux build (manylinux_2_28, CUDA and
+OpenCL loaded at run time): on an NVIDIA RTX A4000 (driver 615.78, 16 CPU
+threads) all 17 cases, and on an NVIDIA RTX 3090 (driver 595.84) the four crop
+auto-recovery cases. On both backends and both GPUs, `adr` and the plugin give
+**identical** frames, and the hashes equal the CPU results above.
+
+Speed on the RTX A4000, 2368×1712 frames (frames per second for the whole run,
+reading and writing included; the plugin figure is the same frames through the
+minimal OFX host, one frame at a time):
+
+| Run | CUDA | OpenCL | Plugin, CUDA |
+| --- | --- | --- | --- |
+| DPX defaults | 9.4 | 9.1 | 3.2 |
+| DPX defaults, `--no-hash` | 12.5 | 12.4 | |
+| DPX Cineon | 5.3 | 5.1 | 2.1 |
+| DPX Cineon, auto recovery | 0.27 | 0.25 | |
+| EXR defaults | 8.2 | 7.9 | |
+
+The engine takes about 45 ms per frame; the rest is reading, Cineon
+conversion, hashing and writing, which overlap on worker threads. Auto
+recovery takes about 3.5 s per full frame on the GPU (28 minutes on the CPU).
+Peak GPU memory: 1.1 GB, 1.6 GB with auto recovery.
+
+Not tested yet: the tool on Metal, and macOS and Windows builds of the tool.
 
 ## Version 2.1.1
 
