@@ -105,6 +105,12 @@ set_property(TARGET AdvancedDirtRemoval APPEND PROPERTY LINK_DEPENDS "${OFX_CONT
 configure_file(../WEIGHTS_LICENSE "${OFX_CONTENTS}/Resources/WEIGHTS_LICENSE.txt" COPYONLY)
 configure_file(resources/recovery-model.bin "${OFX_CONTENTS}/Resources/recovery-model.bin" COPYONLY)
 configure_file(resources/recovery-model.json "${OFX_CONTENTS}/Resources/recovery-model.json" COPYONLY)
+set(ADR_FIGUE_MODEL_FILE "" CACHE FILEPATH "Packed on-device Figue detector and filter resource")
+if(ADR_FIGUE_MODEL_FILE)
+  configure_file("${ADR_FIGUE_MODEL_FILE}" "${OFX_CONTENTS}/Resources/figue-model.bin" COPYONLY)
+  set_property(TARGET AdvancedDirtRemoval APPEND PROPERTY LINK_DEPENDS "${OFX_CONTENTS}/Resources/figue-model.bin")
+endif()
+
 if(APPLE)
   # Ad-hoc sign the whole bundle (both architectures); hosts on Apple silicon
   # refuse unsigned code. Pass a Developer ID identity for distribution.

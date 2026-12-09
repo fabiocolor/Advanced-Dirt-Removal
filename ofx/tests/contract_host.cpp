@@ -154,7 +154,7 @@ int main(int argc,char**argv){
  verify(rejectedMetalSupport>=2,"CPU-only host rejects optional GPU extensions without preventing discovery");
 #endif
  rejectMetalSupport=false;verify(plugin->mainEntry(kOfxActionDescribe,handle,nullptr,nullptr)==kOfxStatOK,"GPU-capable descriptor also accepted");
- verify(plugin->mainEntry(kOfxImageEffectActionDescribeInContext,handle,ip,nullptr)==0,"context");verify(e.parameters.size()==78,"all controls, groups and pages exposed");verify(e.parameters.count("page_paint")==0&&e.parameters["paint"].props.ints[kOfxParamPropSecret]==std::vector<int>{1}&&e.parameters["paint_tool"].props.ints[kOfxParamPropSecret]==std::vector<int>{1},"viewer painting hidden outside Resolve");verify(e.props.pointers.count(kOfxImageEffectPluginPropOverlayInteractV1)==0,"no viewer overlay outside Resolve");for(auto pg:{"page_cleaning","page_recovery","page_view"})verify(e.parameters.count(pg)==1,"inspector page defined");for(auto g:{"detection","processing","safeguards"})verify(e.parameters.count(g)==1,"control group defined");verify(e.parameters["sensitivity"].props.strings[kOfxParamPropParent]==std::vector<std::string>{"detection"},"controls are grouped");verify(plugin->mainEntry(kOfxActionCreateInstance,handle,nullptr,nullptr)==0,"create");
+ verify(plugin->mainEntry(kOfxImageEffectActionDescribeInContext,handle,ip,nullptr)==0,"context");verify(e.parameters.size()==86,"all controls, groups and pages exposed");verify(e.parameters.count("page_paint")==0&&e.parameters["paint"].props.ints[kOfxParamPropSecret]==std::vector<int>{1}&&e.parameters["paint_tool"].props.ints[kOfxParamPropSecret]==std::vector<int>{1},"viewer painting hidden outside Resolve");verify(e.props.pointers.count(kOfxImageEffectPluginPropOverlayInteractV1)==0,"no viewer overlay outside Resolve");for(auto pg:{"page_cleaning","page_recovery","page_view"})verify(e.parameters.count(pg)==1,"inspector page defined");for(auto g:{"detection","processing","safeguards"})verify(e.parameters.count(g)==1,"control group defined");verify(e.parameters["sensitivity"].props.strings[kOfxParamPropParent]==std::vector<std::string>{"detection"},"controls are grouped");verify(plugin->mainEntry(kOfxActionCreateInstance,handle,nullptr,nullptr)==0,"create");
  // Compact Resolve presentation preserves every existing value/type/range/choice.
  // The normal-host descriptor is an independent ordering of the same controls.
  {
@@ -498,6 +498,29 @@ int main(int argc,char**argv){
  for(int f=0;f<count;++f){renderFrame(f);auto before=instance(handle).sequence;verify(plugin->mainEntry(kOfxImageEffectActionEndSequenceRender,handle,ip,nullptr)==0,"end bracket");verify(instance(handle).sequence==before,"end bracket preserves bounded history");}
  verify(messageCalls==messagesBeforeRendering,"normal rendering does not call host logging or UI callbacks");
  verify(frame_cache::shared().stats().frames==0,"ordinary rendering without paint or a mask keeps no shared cleaned frames (issue #9)");
+ // High frequency view is display only: its controls never change the cleaning key
+ // or the engine picture, and the view is computed from the exact restored result.
+ {
+  auto&inst=instance(handle);const std::string keyBefore=inst.key;const int renderedBefore=inst.rendered;
+  auto&sigma=e.parameters.at("hf_sigma").props.doubles[kOfxParamPropDefault];auto&gain=e.parameters.at("hf_gain").props.doubles[kOfxParamPropDefault];
+  auto&view=e.parameters.at("view").props.ints[kOfxParamPropDefault];
+  verify(sigma==std::vector<double>{6}&&gain==std::vector<double>{4}&&view==std::vector<int>{0},"high frequency defaults; default view stays Restored");
+  const int f=count-1;renderFrame(f);
+  std::vector<float> plain(size_t(w)*h*3);{Image r(reinterpret_cast<OfxImageClipHandle>(&e.output),f+100);for(int y=0;y<h;++y)for(int x=0;x<w;++x)for(int c=0;c<3;++c)plain[(size_t(y)*w+x)*3+c]=r.read(x,y,c);}
+  sigma={23.5};gain={17};renderFrame(f);
+  {Image r(reinterpret_cast<OfxImageClipHandle>(&e.output),f+100);for(int y=0;y<h;++y)for(int x=0;x<w;++x)for(int c=0;c<3;++c){const float v=r.read(x,y,c);verify(std::memcmp(&plain[(size_t(y)*w+x)*3+c],&v,4)==0,"restored output bit-identical with and without high frequency controls");}}
+  verify(inst.key==keyBefore&&inst.rendered==renderedBefore,"high frequency controls do not restart or re-run cleaning");
+  view={4};setDouble(ip,kOfxPropTime,0,f+100);
+  {auto status=plugin->mainEntry(kOfxImageEffectActionRender,handle,ip,nullptr);if(status)std::cerr<<lastHostMessage<<'\n';verify(status==0,"high frequency view renders");}
+  verify(inst.key==keyBefore&&inst.rendered==renderedBefore,"high frequency view reuses the cleaned frame");
+  std::vector<float> expected(targetPixels.begin()+size_t(f)*w*h*3,targetPixels.begin()+size_t(f+1)*w*h*3);highFrequency(expected,w,h,23.5,17);
+  {Image r(reinterpret_cast<OfxImageClipHandle>(&e.output),f+100);Image o(reinterpret_cast<OfxImageClipHandle>(&e.source),f+100);bool varied=false;
+   for(int y=0;y<h;++y)for(int x=0;x<w;++x){for(int c=0;c<3;++c){const float v=r.read(x,y,c);verify(v==expected[(size_t(y)*w+x)*3+c],"high frequency view is (result - Gaussian) * gain + 0.5");varied|=v!=.5f;}verify(r.read(x,y,3)==o.read(x,y,3),"high frequency view preserves alpha");}
+   verify(varied,"high frequency view shows detail on the fixture");}
+  view={0};sigma={6};gain={4};renderFrame(f);
+  verify(inst.key==keyBefore&&inst.rendered==renderedBefore,"returning to Restored keeps the cleaned frame");
+  std::cout<<"high frequency view: display only, exact, engine untouched\n";
+ }
  // Every node keeps a bounded LRU window of cleaned frames around recent
  // renders (even with paint editing off), so a downstream stacked node, seek,
  // or scrub serves them with [t,t] declared and zero neighbor fetches.
@@ -530,6 +553,130 @@ int main(int argc,char**argv){
   verify(frame_cache::shared().stats().frames==0,"the window does not use the shared cache");
  }
  verify(plugin->mainEntry(kOfxActionPurgeCaches,handle,nullptr,nullptr)==kOfxStatOK,"purge caches");verify(instance(handle).recentBytes==0,"purge returns the window to the budget");verify(instance(handle).pins.empty(),"purge releases held Spanish cleans");verify(!instance(handle).sequence,"purge releases live sequence");renderFrame(count/2);
+
+ // Import the R2 format exported by Figue through the same button Resolve calls.
+ {
+  const auto savedHost=hostProperties;
+  auto* savedInteracts=interacts;
+  OfxInteractSuiteV1 suite{};
+  interacts=&suite;
+  setString(H(hostProperties),kOfxPropName,0,"DaVinciResolve");
+  const auto savedSuite=pas;
+  pas.paramSetValue=paintSetValue;
+  pas.paramEditBegin=paintEditBegin;
+  pas.paramEditEnd=paintEditEnd;
+  pas.paramGetPropertySet=paintParameterProperties;
+  const auto previousRod=testRod;
+  testRod={-7,11,double(w)-7,double(h)+11};
+
+  paint::Document manual;
+  manual.width=w;
+  manual.height=h;
+  manual.nextId=2;
+  paint::Stroke original;
+  original.id=1;
+  original.first=original.last=100;
+  original.points={{.1,.2,1}};
+  manual.strokes.push_back(original);
+  const auto before=paint::encode(manual);
+  paint_ui::setText(handle,"paint_data",before);
+
+  auto imported=manual;
+  imported.strokes.front().first=imported.strokes.front().last=3;
+  imported.strokes.front().shape=paint::Shape::Rectangle;
+  imported.strokes.front().softness=0;
+  imported.strokes.front().points={{.25,.75,1},{.5,.25,1}};
+  const auto strokeFolder=logFolder/"figue-import";
+  std::filesystem::create_directories(strokeFolder);
+  const auto strokePath=strokeFolder/"figue.adrpaint.txt";
+  auto writeFile=[&](const std::string& data){
+   std::ofstream file(strokePath,std::ios::binary);
+   file<<data;
+   verify(bool(file),"write Figue stroke fixture");
+  };
+  writeFile(paint::encode(imported));
+  paint_ui::setText(handle,"paint_figue_file",strokePath.u8string());
+  paint_ui::setInt(handle,"paint_figue_offset",100);
+  Properties changed;
+  setString(H(changed),kOfxPropType,0,kOfxTypeParameter);
+  setString(H(changed),kOfxPropName,0,"paint_figue_import");
+  setString(H(changed),kOfxPropChangeReason,0,kOfxChangeUserEdited);
+  setDouble(H(changed),kOfxPropTime,0,100);
+  auto clickImport=[&]{
+   inPaintCallback=true;
+   verify(plugin->mainEntry(kOfxActionInstanceChanged,handle,H(changed),nullptr)==kOfxStatOK,"Figue import action");
+   inPaintCallback=false;
+  };
+
+  paint_ui::setInt(handle,"mask_mode",0);
+  paint_ui::refresh(handle);
+  verify(e.parameters.at("paint_figue_generate").props.ints.at(kOfxParamPropEnabled)==std::vector<int>{0},"Figue is disabled in Recovery");
+  clickImport();
+  verify(paint_ui::getText(handle,"paint_data")==before,"Figue import in Recovery keeps existing paint");
+  paint_ui::setInt(handle,"mask_mode",1);
+  paint_ui::refresh(handle);
+  verify(e.parameters.at("paint_figue_generate").props.ints.at(kOfxParamPropEnabled)==std::vector<int>{1},"Figue is enabled for Spanish cleanup");
+  clickImport();
+  const auto after=paint_ui::getText(handle,"paint_data");
+  const auto merged=paint::decode(after);
+  verify(merged.strokes.size()==2&&merged.strokes[0].points.front().y==.2,"Figue adds to existing hand paint");
+  const auto& added=merged.strokes.back();
+  verify(added.id==2&&added.first==103&&added.last==103&&added.shape==paint::Shape::Rectangle&&
+         added.points.front().y==.75&&added.points.back().y==.25,"Figue keeps frame offset and rectangle orientation");
+  clickImport();
+  verify(paint_ui::getText(handle,"paint_data")==after,"repeat Figue import keeps one copy of each brush");
+  inPaintCallback=true;
+  verify(paint_ui::restorePaint(handle,false)&&paint_ui::getText(handle,"paint_data")==before,"undo restores existing hand paint");
+  verify(paint_ui::restorePaint(handle,true)&&paint_ui::getText(handle,"paint_data")==after,"redo restores Figue brushes");
+  inPaintCallback=false;
+
+  imported.strokes.front().first=imported.strokes.front().last=count;
+  writeFile(paint::encode(imported));
+  clickImport();
+  verify(paint_ui::getText(handle,"paint_data")==after&&paint_ui::getText(handle,"paint_figue_status").find("outside the source")!=std::string::npos,
+         "Figue rejects an unmapped frame without changing paint");
+  imported.strokes.front().first=imported.strokes.front().last=4;
+  ++imported.width;
+  writeFile(paint::encode(imported));
+  clickImport();
+  verify(paint_ui::getText(handle,"paint_data")==after&&paint_ui::getText(handle,"paint_figue_status").find("different picture sizes")!=std::string::npos,
+         "Figue rejects a picture size mismatch without changing paint");
+
+  // A single button may reenter metadata while fetching source frames.
+  setString(H(changed),kOfxPropName,0,"paint_figue_generate");
+  setDouble(H(changed),kOfxPropTime,0,105);
+  const auto previousMissing=missing;
+  const bool wasEnforcingFrameRange=enforceFrameRange;
+  enforceFrameRange=false;  // The analysis is an edit, outside Render.
+  missing=106;
+  const auto firstFetch=fetched.size();
+  duringImage=[&]{
+   Properties query,metadata;
+   setDouble(H(query),kOfxPropTime,0,105);
+   setDoubleN(H(query),kOfxImageEffectPropRenderScale,2,scale);
+   verify(plugin->mainEntry(kOfxImageEffectActionGetRegionOfDefinition,handle,H(query),H(metadata))==kOfxStatOK,
+          "Figue can reenter metadata during the button action");
+  };
+  clickImport();
+  enforceFrameRange=wasEnforcingFrameRange;
+  missing=previousMissing;
+  verify(std::vector<int>(fetched.begin()+firstFetch,fetched.end())==std::vector<int>({105,104,106}),
+         "one Figue button action fetches the current and adjacent frames");
+  verify(paint_ui::getText(handle,"paint_data")==after&&
+         paint_ui::getText(handle,"paint_figue_status").find("Figue next frame 106")!=std::string::npos,
+         "a missing Figue neighbour leaves all existing strokes intact");
+  paint_ui::setText(handle,"paint_data","");
+  paint_ui::setText(handle,"paint_figue_file","");
+  paint_ui::setInt(handle,"paint_figue_offset",0);
+  paint_ui::setInt(handle,"mask_mode",0);
+  paint_ui::histories.erase(handle);
+  paint_ui::cursorTimes.erase(handle);
+  testRod=previousRod;
+  pas=savedSuite;
+  interacts=savedInteracts;
+  hostProperties=savedHost;
+  std::cout<<"Figue brush import: frame mapping, editable rectangles, undo, deduplication and validation passed\n";
+ }
  // Paint: a hard rectangle on one frame. Recovery: the source inside, the exact repair outside.
  // Spanish dirt removal: the repair inside only; with nothing painted, the source everywhere.
  {
@@ -700,6 +847,20 @@ int main(int argc,char**argv){
   std::vector<uint8_t> matte(4,1);paint::Layers brush;brush.value={1,0,0,0};brush.touched={1,1,.5f,0};
   finish(settings,0,4,1,original,repair.data(),matte,false,{}, {},&brush,out);
   for(int x=0;x<4;++x)for(int c=0;c<3;++c)verify(out[x*3+c]==(x==1?.75f:x==2?.5f:.25f),"manual paint/erase and automatic matte compose once");
+ }
+
+ // High frequency view: a flat frame is exactly 0.5 grey for any sigma and gain,
+ // including blurs wider than the frame; an isolated speck stands out.
+ {
+  const int fw=37,fh=29;
+  for(double sigma:{.5,6.,50.})for(double gain:{0.,4.,20.}){
+   Settings settings;settings.view=8;settings.hfSigma=sigma;settings.hfGain=gain;std::vector<float> original(size_t(fw)*fh*3,.25f),repair(size_t(fw)*fh*3,.6180339f),out;
+   finish(settings,0,fw,fh,original,repair.data(),{},false,{},{},nullptr,out);
+   verify(out.size()==size_t(fw)*fh*3,"high frequency size");for(float v:out)verify(v==.5f,"high frequency view of a flat frame is exactly 0.5");
+   repair[(size_t(14)*fw+18)*3+1]=1.f;finish(settings,0,fw,fh,original,repair.data(),{},false,{},{},nullptr,out);
+   if(gain>0)verify(out[(size_t(14)*fw+18)*3+1]>.5f&&out[(size_t(14)*fw+18)*3]==.5f,"high frequency view shows a speck in its own channel only");
+  }
+  std::cout<<"high frequency view: flat frame is 0.5 grey\n";
  }
 
  // A finished processed input recovers a separately prepared original. No temporal

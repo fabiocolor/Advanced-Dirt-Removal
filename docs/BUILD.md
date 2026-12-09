@@ -102,6 +102,15 @@ Auto Recovery matte folders include the weights SHA-256, so a checkpoint
 change keeps the earlier model's saved mattes in their original folders.
 Close the host before changing model files, then restart it.
 
+## Bundling the Figue model
+
+On-device Figue analysis loads a model resource from the OFX bundle.
+Pack the promoted detector and filter with `tools/convert_figue_models.py`
+on the build machine, then point CMake at the result using
+`-DADR_FIGUE_MODEL_FILE=/path/to/figue-model.bin`. The build copies the
+packed resource into the bundle. Resolve runs the models through ADR's
+existing compute backend. Python and PyTorch are only used for conversion.
+
 ## Determinism
 
 Every backend gives byte-identical output for the same input and controls.

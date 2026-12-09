@@ -168,8 +168,8 @@ has no alpha), so a Mask Paint, Magic Mask, roto shape or plain alpha all work.
 
 ### Auto recovery
 
-A small neural network looks at every spot the effect repaired and gives it a
-probability of being real picture detail. Spots at or above **Confidence** are
+Ringo is the model behind **Ringo auto recovery**. It looks at every spot the
+effect repaired and estimates the probability that it is real picture detail. Spots at or above **Confidence** are
 given back. It gets a lot right, but only up to a point: some real detail stays
 repaired and some dirt comes back. Check the matte and paint over the mistakes.
 The model's weights are under CC BY-NC 4.0, not the MIT licence of the code
@@ -215,6 +215,18 @@ auto recovery pauses while Spanish is selected and returns when you switch back
 to Recovery; in other hosts, turn Auto recovery off first. With nothing painted,
 Spanish dirt removal leaves the picture untouched.
 
+**Figue brushes in Resolve.** In **Paint**, use **Spanish dirt removal** with
+**Clean this clip**. Open **Figue brushes** and click **Generate Figue brushes**
+on the frame you want to check. A build with the Figue model analyzes that
+frame and its neighbours on your machine and adds the resulting rectangles
+as ordinary paint strokes on that frame. **Show strokes** and **Next stroke**
+let you review, resize, disable or delete them. **Undo paint** reverses the
+addition in one step. The project saves the brushes with the rest of the node.
+
+Use **High frequency** while you paint or review Figue brushes. It makes fine
+detail and residual dirt easier to see. Switch to **Restored** to check the
+cleaned image and before exporting.
+
 ## Views
 
 **View** sits next to **Input encoding** and controls what the effect renders,
@@ -231,6 +243,7 @@ of those views by mistake.
 | Red difference | the original picture in grey, with repairs marked in red |
 | True difference | the absolute change, multiplied by **Difference gain** |
 | Auto recovery matte | white where auto recovery gives the original back |
+| High frequency | fine detail of the restored picture: (picture − Gaussian blur) × **High frequency gain** + 0.5, per channel. Flat areas are 0.5 grey; leftover specks, smears and soft repairs stand out. Display only: it never changes cleaning or recovery. |
 
 **View options:**
 
@@ -241,6 +254,8 @@ of those views by mistake.
 | Red highlight opacity | 0.85 | Opacity of the red highlights. |
 | Grayscale background | 1 | Brightness of the grey picture behind the highlights (0 = black). |
 | Difference gain | 4 | Gain of the True difference view. |
+| High frequency sigma (px) | 6 | Size of the Gaussian blur the High frequency view subtracts, in full-resolution pixels (0.5 to 50). Smaller shows only the finest detail. |
+| High frequency gain | 4 | Gain of the High frequency view (0 to 20). |
 
 ## Diagnostics, speed and limits
 

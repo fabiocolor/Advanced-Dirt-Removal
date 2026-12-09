@@ -2,6 +2,20 @@
 
 Longer notes for each release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased
+
+Added
+- **High frequency** view: the restored picture minus a Gaussian blur, amplified
+  around 0.5 grey, for checking repairs. New **High frequency sigma** and
+  **High frequency gain** view options for reviewing manual cleanup in Spanish dirt removal.
+  Display only.
+- **Figue brushes** generate editable Spanish dirt removal strokes from the
+  current frame and its neighbours locally in Resolve.
+
+Changed
+- The bundled recovery model is identified as **Ringo** in the controls and
+  model metadata.
+
 ## 2.1.1
 
 Fixed

@@ -104,6 +104,7 @@ ADR_API int adr_sequence_pull(adr_sequence* sequence, float* rgb, size_t row_byt
  * whether it was picture detail to give back.
  * model_path: the recovery model file (weights under WEIGHTS_LICENSE). */
 typedef struct adr_recovery adr_recovery;
+typedef struct adr_figue adr_figue;
 ADR_API adr_recovery* adr_recovery_create(adr_context* context, const char* model_path, char* error, int error_bytes);
 ADR_API void adr_recovery_destroy(adr_recovery* recovery);
 /* Input encoding of the RGB values. */
@@ -135,6 +136,16 @@ ADR_API int adr_debug_stage(adr_context* context, const char* stage, const adr_a
                           int* output_count, char* error, int error_bytes);
 ADR_API void adr_array_free(adr_array* array);
 ADR_API int adr_debug_stage_names(char* buffer, int buffer_bytes);
+
+/* On-device Figue brush proposals, in top-down pixel coordinates with an
+ * exclusive right and bottom. Each source is tightly packed RGB float32.
+ * adr_figue_frame returns the proposal count, or -1 on error. */
+typedef struct { int x0, y0, x1, y1; } adr_figue_box;
+#define ADR_FIGUE_MAX_BOXES 6
+ADR_API adr_figue* adr_figue_create(adr_context* context, const char* model_path, char* error, int error_bytes);
+ADR_API void adr_figue_destroy(adr_figue* model);
+ADR_API int adr_figue_frame(adr_figue* model, const float* prev, const float* current, const float* next,
+                           int width, int height, adr_figue_box* boxes, char* error, int error_bytes);
 
 #ifdef __cplusplus
 }

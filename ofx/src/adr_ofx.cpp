@@ -21,6 +21,7 @@
 #include <limits>
 #include <map>
 #include <tuple>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iterator>
@@ -201,11 +202,11 @@ struct Image {
 #elif ADR_HOST_GPU_TRANSPORT
  std::unique_ptr<adr_host::GpuImage> gpuImage;
 #endif
- Image(OfxImageClipHandle clip,int t,OfxImageEffectHandle=nullptr,const char*role="probe",bool preview=false){
+ Image(OfxImageClipHandle clip,int t,OfxImageEffectHandle=nullptr,const char*role="probe",bool preview=false,const OfxRectD* region=nullptr){
 #if ADR_HOST_GPU_TRANSPORT
   adr_host::HostContextScope hostContext;
 #endif
-  if(auto status=fx->clipGetImage(clip,t,nullptr,&handle);status!=kOfxStatOK)throw Error(status,std::string("host failed to provide required in-range image: ")+role+" frame "+std::to_string(t)+" (OFX status="+std::to_string(status)+")");
+  if(auto status=fx->clipGetImage(clip,t,region,&handle);status!=kOfxStatOK)throw Error(status,std::string("host failed to provide required in-range image: ")+role+" frame "+std::to_string(t)+" (OFX status="+std::to_string(status)+")");
   try {
    require(handle,"null host image");
    auto token=str(handle,kOfxImageEffectPropPixelDepth);require(token==kOfxBitDepthFloat||token==kOfxBitDepthHalf||token==kOfxBitDepthShort,"Float, Half or unsigned Short RGB/RGBA required");depth=token==kOfxBitDepthFloat?PixelDepth::Float:token==kOfxBitDepthHalf?PixelDepth::Half:PixelDepth::Short;sampleBytes=depth==PixelDepth::Float?4:2;
@@ -447,6 +448,7 @@ void updateRecoveryEnabled(Instance&);
 void refreshRecoveryUI(OfxImageEffectHandle);
 bool paintHost();
 std::array<int,2> sourceRange(Instance&);
+paint::Document calculateFigue(Instance&,int);
 #include "paint_ui.h"
 #include "cleaning_profiles.h"
 #include "user_defaults.h"
@@ -610,9 +612,10 @@ const char*const spanishRecoveryError="Auto recovery cannot be used with Spanish
 const char*const encodingChoices[]={"Video","Cineon log"};
 const char*const recoveryModeChoices[]={"Off","On"};
 const char*const maskModeChoices[]={"Recovery","Spanish dirt removal"};
-const char*const viewChoices[]={"Restored","Red difference","True difference","Auto recovery matte"};
-// View choice -> internal view (0 restored, 1 original, 2 wipe, 3 true difference, 4 red, 5 eligibility, 6 changed, 7 matte).
-const int viewOfChoice[]={0,4,3,7};
+const char*const viewChoices[]={"Restored","Red difference","True difference","Auto recovery matte","High frequency"};
+// View choice -> internal view (0 restored, 1 original, 2 wipe, 3 true difference, 4 red, 5 eligibility, 6 changed, 7 matte, 8 high frequency).
+const int viewOfChoice[]={0,4,3,7,8};
+constexpr int kViewChoices=int(sizeof viewOfChoice/sizeof*viewOfChoice);
 struct Extra{const char*name;const char*label;const char*hint;const char*group;int kind;double initial,minimum,maximum;const char*const*choices=nullptr;int count=0;};
 enum{ExtraChoice,ExtraBool,ExtraDouble,ExtraInt,ExtraString,ExtraButton};
 const Extra extras[]={
@@ -620,7 +623,7 @@ const Extra extras[]={
  {"recovery_calculate","Calculate recovery","Calculate the auto-recovery matte for the whole shot. Progress is shown during calculation; click again to cancel. Valid saved mattes are reused.","auto_recovery_group",ExtraButton,0,0,0},
  {"recovery_status","Calculation","Status and timing of this instance's whole-shot recovery calculation.","auto_recovery_group",ExtraString,0,0,0},
  {"recovery_request","Recovery request","Internal: changed by Calculate recovery so the host renders again.","auto_recovery_group",ExtraInt,0,0,1000000},
- {"auto_recovery","Auto recovery","On: give back repaired spots the model judges to be real picture detail. The matte is calculated once per shot and cleaning settings, and recalculated automatically when Input encoding or any cleaning control changes (Calculate recovery does the whole shot at once).","auto_recovery_group",ExtraChoice,0,0,1,recoveryModeChoices,2},
+ {"auto_recovery","Ringo auto recovery","On: use Ringo to give back repaired spots the model judges to be real picture detail. The matte is calculated once per shot and cleaning settings, and recalculated automatically when Input encoding or any cleaning control changes (Calculate recovery does the whole shot at once).","auto_recovery_group",ExtraChoice,0,0,1,recoveryModeChoices,2},
  {"recovery_confidence","Confidence","Give back only spots the model is at least this sure were real picture detail. Higher gives back less.","auto_recovery_group",ExtraDouble,.8,.5,.99},
  {"recovery_folder","Matte folder","Where calculated mattes are stored. Empty: the user's application data folder.","auto_recovery_group",ExtraString,0,0,0},
  {"cleaning_profiles","Saved cleaning configurations","Internal: independent Automatic/Recovery and Spanish cleaning settings.","auto_recovery_group",ExtraString,0,0,0},
@@ -628,12 +631,14 @@ const Extra extras[]={
  {"cleaning_default_load","Load my default","Load this user's saved cleaning settings for the selected method into this node. Other mode settings and shared controls are kept.","cleaning_defaults_group",ExtraButton,0,0,0},
  {"cleaning_default_factory","Use factory settings","Restore the selected method's factory cleaning settings in this node. Saved user defaults are kept; use Save as my default to replace them.","cleaning_defaults_group",ExtraButton,0,0,0},
  {"cleaning_default_status","Defaults","Feedback for the selected method's user defaults.","cleaning_defaults_group",ExtraString,0,0,0},
- {"view","View","Restored: the result. Red difference: grey picture with every repair in red. True difference: the change, amplified. Auto recovery matte: where auto recovery gives back the original.",nullptr,ExtraChoice,0,0,3,viewChoices,4},
+ {"view","View","Restored: the result. Red difference: grey picture with every repair in red. True difference: the change, amplified. Auto recovery matte: where auto recovery gives back the original. High frequency: check fine detail and residual dirt while painting in Spanish dirt removal. Shows the result minus a Gaussian blur around 0.5 grey.",nullptr,ExtraChoice,0,0,kViewChoices-1,viewChoices,kViewChoices},
  {"difference_threshold","Difference threshold (%)","Red difference: changes smaller than this are not shown in red. The engine moves unrepaired pixels by less than one 10-bit code, so 0.1% shows only real repairs.","view_group",ExtraDouble,.1,0,100},
  {"red_intensity","Red difference intensity","Brightness of the red highlights.","view_group",ExtraDouble,8,0,100},
  {"red_opacity","Red highlight opacity","Opacity of the red highlights.","view_group",ExtraDouble,.85,0,1},
  {"gray_background","Grayscale background","Brightness of the grey picture behind the red highlights (0 = black).","view_group",ExtraDouble,1,0,1},
  {"difference_gain","Difference gain","Gain of the True difference view.","view_group",ExtraDouble,4,0,100},
+ {"hf_sigma","High frequency sigma (px)","High frequency view: size of the Gaussian blur subtracted from the picture, in full-resolution pixels. Display only.","view_group",ExtraDouble,6,.5,50},
+ {"hf_gain","High frequency gain","High frequency view: gain of the detail around 0.5 grey. Display only.","view_group",ExtraDouble,4,0,20},
 };
 bool isExtraParam(const char*name){if(!std::strcmp(name,"encoding")||paint_ui::isParam(name))return true;for(auto&x:extras)if(!std::strcmp(x.name,name))return true;return false;}
 void defineEncodingParam(OfxParamSetHandle ps,const char*parent=nullptr){
@@ -664,7 +669,7 @@ void defineExtraParam(OfxParamSetHandle ps,const Extra&x,const char*parent,const
   }
 }
 void defineExtraParams(OfxParamSetHandle ps,const char*group){
- if(group){OfxPropertySetHandle p;check(params->paramDefine(ps,kOfxParamTypeGroup,group,&p),"define group");ss(p,kOfxPropLabel,!std::strcmp(group,"auto_recovery_group")?"Recovery":"View options");si(p,kOfxParamPropGroupOpen,!std::strcmp(group,"auto_recovery_group"));}
+ if(group){OfxPropertySetHandle p;check(params->paramDefine(ps,kOfxParamTypeGroup,group,&p),"define group");ss(p,kOfxPropLabel,!std::strcmp(group,"auto_recovery_group")?"Ringo auto recovery":"View options");si(p,kOfxParamPropGroupOpen,!std::strcmp(group,"auto_recovery_group"));}
  for(auto&x:extras){const bool top=!x.group;if(group?(top||std::strcmp(x.group,group)):!top)continue;defineExtraParam(ps,x,x.group);}
 }
 void defineUserDefaults(OfxParamSetHandle ps,const char*parent=nullptr){
@@ -683,11 +688,12 @@ void definePages(OfxParamSetHandle ps,bool paintHost){
  if(paintHost)for(auto&x:extras)if(x.group&&!std::strcmp(x.group,"cleaning_defaults_group"))cleaning.push_back(x.name);
  std::vector<std::string> recovery={"recovery_calculate","recovery_status","auto_recovery","recovery_confidence","recovery_folder"};
  if(!paintHost)recovery.insert(recovery.begin(),"mask_mode");
- const std::vector<std::string> view={"difference_threshold","red_intensity","red_opacity","gray_background","difference_gain"};
+ const std::vector<std::string> view={"difference_threshold","red_intensity","red_opacity","gray_background","difference_gain","hf_sigma","hf_gain"};
  struct Page{const char*name;const char*label;const std::vector<std::string>*kids;};
  const std::vector<std::string> paintPage={
   "mask_mode","paint","paint_outlines","paint_tool","paint_shape","paint_size","paint_softness","paint_undo","paint_redo",
   "paint_stroke_info","paint_previous","paint_next","paint_delete","paint_resume","paint_hold","paint_stroke_on","paint_rect_width","paint_rect_height",
+  "paint_figue_generate","paint_figue_status",
   "paint_opacity","paint_smoothing","paint_pressure","paint_keys",
   "paint_source_kind","paint_source_folder","paint_source_offset","prepare_shot","prepare_folder"
  };
@@ -726,7 +732,7 @@ void defineControlPresentation(OfxParamSetHandle ps){
   if(c.group&&definedGroups.insert(c.group).second)for(auto&g:groups)if(!std::strcmp(g.name,c.group))group(g.name,g.label,!std::strcmp(g.name,"detection"),cleaningGroup);
   defineCleaningControl(ps,c,c.group);
  }
- group("auto_recovery_group","Auto recovery",false,cleaningGroup);
+ group("auto_recovery_group","Ringo auto recovery",false,cleaningGroup);
  for(auto name:{"auto_recovery","recovery_confidence","recovery_calculate","recovery_status","recovery_request","recovery_folder","cleaning_profiles"})extra(name,"auto_recovery_group");
  defineUserDefaults(ps,cleaningGroup);
  group("paint_group","Paint",true);
@@ -748,6 +754,8 @@ void updateRecoveryEnabled(Instance&i){
 struct Settings{
  int encoding=0,mode=0,maskMode=1,view=0,first=0,last=0;bool rect=false,frames=false;
  double confidence=.8,amount=1,ax=.5,ay=.5,aw=.25,ah=.25,feather=.01,threshold=.1,redIntensity=8,redOpacity=.85,gray=1,gain=4,wipe=.5;std::string folder;
+ // High frequency view: sigma in full-resolution pixels, scaled by renderScale for previews.
+ double hfSigma=6,hfGain=4,renderScale=1;
 };
 Settings readSettings(Instance&i,double time){
  Settings s;auto I=[&](const char*n,int&v){int x;if(params->paramGetValueAtTime(i.parameters.at(n),time,&x)==kOfxStatOK)v=x;};
@@ -755,14 +763,14 @@ Settings readSettings(Instance&i,double time){
  I("encoding",s.encoding);I("auto_recovery",s.mode);int choice=0;I("view",choice);
  int maskChoice=0;I("mask_mode",maskChoice);const bool spanish=maskChoice==1;
  D("recovery_confidence",s.confidence);
- D("difference_threshold",s.threshold);D("red_intensity",s.redIntensity);D("red_opacity",s.redOpacity);D("gray_background",s.gray);D("difference_gain",s.gain);
- s.maskMode=spanish?2:1;s.view=viewOfChoice[std::max(0,std::min(3,choice))];
+ D("difference_threshold",s.threshold);D("red_intensity",s.redIntensity);D("red_opacity",s.redOpacity);D("gray_background",s.gray);D("difference_gain",s.gain);D("hf_sigma",s.hfSigma);D("hf_gain",s.hfGain);
+ s.maskMode=spanish?2:1;s.view=viewOfChoice[std::max(0,std::min(kViewChoices-1,choice))];
  // Spanish painting and prepared exports own their finishing route. Keep the
  // saved automatic-recovery setting for when ordinary recovery is resumed.
  int prepared=0;I("paint_source_kind",prepared);
  if(paintHost()&&(spanish||prepared))s.mode=0;
  char*str=nullptr;if(params->paramGetValueAtTime(i.parameters.at("recovery_folder"),time,&str)==kOfxStatOK&&str)s.folder=str;
- s.encoding=s.encoding==1;s.mode=s.mode>0?1:0;s.view=std::max(0,std::min(7,s.view));s.confidence=std::max(.5,std::min(.99,s.confidence));
+ s.encoding=s.encoding==1;s.mode=s.mode>0?1:0;s.view=std::max(0,std::min(8,s.view));s.hfSigma=std::max(.5,std::min(50.,s.hfSigma));s.hfGain=std::max(0.,std::min(20.,s.hfGain));s.confidence=std::max(.5,std::min(.99,s.confidence));
  return s;
 }
 // A request cancelled from its panel before any render started ends here, from
@@ -894,11 +902,78 @@ std::string defaultRecoveryFolder(){
  const char*x=std::getenv("XDG_DATA_HOME");const char*h=std::getenv("HOME");return x&&*x?std::string(x)+"/fabiocolor/advanced-dirt-removal/recovery":h?std::string(h)+"/.local/share/fabiocolor/advanced-dirt-removal/recovery":"";
 #endif
 }
-std::string recoveryModelPath(){
- if(const char*m=std::getenv("ADR_RECOVERY_MODEL"))return m;
+std::string modelResourcePath(const char* filename){
  std::string bin=adrlog::pluginPath();  // <bundle>/Contents/<arch>/AdvancedDirtRemoval.ofx
  for(int up=0;up<2;++up){auto k=bin.find_last_of("/\\");if(k==std::string::npos)return "";bin.resize(k);}
- return bin+"/Resources/recovery-model.bin";
+ return bin+"/Resources/"+filename;
+}
+std::string recoveryModelPath(){
+ if(const char*m=std::getenv("ADR_RECOVERY_MODEL"))return m;
+ return modelResourcePath("recovery-model.bin");
+}
+std::string figueModelPath(){
+ if(const char*m=std::getenv("ADR_FIGUE_MODEL"))return m;
+ return modelResourcePath("figue-model.bin");
+}
+// Called from the button's InstanceChanged action. Fetch the source frames
+// without holding an adapter or engine lock: the host may reenter OFX here.
+paint::Document calculateFigue(Instance& i,int time) {
+ OfxRectD region{};
+ check(fx->clipGetRegionOfDefinition(i.source,time,&region),"Figue source region");
+ OfxPropertySetHandle clipProps=nullptr;
+ check(fx->clipGetPropertySet(i.source,&clipProps),"Figue source properties");
+ double par=1;
+ prop->propGetDouble(clipProps,kOfxImagePropPixelAspectRatio,0,&par);
+ require(std::isfinite(par)&&par>0,"Invalid Figue source pixel aspect ratio");
+ const double width=(region.x2-region.x1)/par,height=region.y2-region.y1;
+ require(width>=1&&width<=16384&&height>=1&&height<=16384,"Invalid Figue source picture size");
+ paint::Document result;
+ result.width=int(std::lround(width));result.height=int(std::lround(height));
+
+ int w=0,h=0;
+ std::array<int,4> bounds{};
+ std::array<double,2> scale{};
+ auto pixels=[&](int frame,const char* role) {
+  Image image(i.source,frame,nullptr,role,true,&region);
+  const std::array<double,2> imageScale{number(image.handle,kOfxImageEffectPropRenderScale,0),
+                                        number(image.handle,kOfxImageEffectPropRenderScale,1)};
+  if(frame==time){
+   w=image.width();h=image.height();bounds=image.b;scale=imageScale;
+   require(std::abs(w-width*scale[0])<=2&&std::abs(h-height*scale[1])<=2,
+           "Figue needs the full source picture");
+  }else require(image.b==bounds&&imageScale==scale,"Figue needs neighbours at the same picture size");
+  std::vector<float> out(size_t(w)*h*3);
+  parallelRows(h,[&](int first,int end){
+   for(int y=first;y<end;++y)for(int x=0;x<w;++x)for(int c=0;c<3;++c)
+    out[(size_t(y)*w+x)*3+c]=image.read(x,y,c);
+  });
+  return out;
+ };
+ const auto current=pixels(time,"Figue current");
+ const auto previous=pixels(time-1,"Figue previous");
+ const auto next=pixels(time+1,"Figue next");
+
+ char diagnostic[1024]{};
+ const auto path=figueModelPath();
+ std::unique_ptr<adr_figue,decltype(&adr_figue_destroy)> model(
+     adr_figue_create(context(),path.c_str(),diagnostic,sizeof diagnostic),adr_figue_destroy);
+ require(bool(model),diagnostic);
+ std::array<adr_figue_box,ADR_FIGUE_MAX_BOXES> boxes{};
+ const int count=adr_figue_frame(model.get(),previous.data(),current.data(),next.data(),w,h,
+                                boxes.data(),diagnostic,sizeof diagnostic);
+ require(count>=0,diagnostic);
+ for(int n=0;n<count;++n){
+  const auto& box=boxes[n];
+  paint::Stroke stroke;
+  stroke.id=result.nextId++;stroke.first=stroke.last=time;stroke.shape=paint::Shape::Rectangle;
+  stroke.softness=0;
+  stroke.diameter=std::max(double(box.x1-box.x0)*result.width/w,double(box.y1-box.y0)*result.height/h);
+  stroke.points={{double(box.x0)/w,1.-double(box.y0)/h,1},{double(box.x1)/w,1.-double(box.y1)/h,1}};
+  result.strokes.push_back(std::move(stroke));
+ }
+ paint::validate(result);
+ adrlog::info(i.label()+" Figue frame "+std::to_string(time)+": "+std::to_string(count)+" brush proposals");
+ return result;
 }
 // Weight files are immutable during a host session; install updates with the
 // host closed. Hash once per path, before looking up any saved probability map.
@@ -1079,6 +1154,27 @@ bool readMask(Instance&i,int time,int w,int h,const std::array<int,4>&bounds,std
    a=std::min(1.f,std::max(0.f,a));const size_t k=size_t(y)*w+x;m[k]=a;s[k]=a>1e-6f?std::min(1.f,std::max(0.f,r/a)):1.f;}}});
  return true;
 }
+// High frequency view (display only): per channel, (picture - Gaussian(picture, sigma)) * gain + 0.5.
+// Separable Gaussian, edges clamped. Both passes accumulate weighted differences
+// from the centre pixel, so a flat area is exactly 0.5.
+void highFrequency(std::vector<float>&rgb,int w,int h,double sigma,double gain){
+ sigma=std::max(sigma,1e-3);const int r=std::max(1,int(std::ceil(3*sigma)));
+ std::vector<float> wt(size_t(r)+1);double sum=0;for(int t=0;t<=r;++t){wt[t]=float(std::exp(-.5*t*t/(sigma*sigma)));sum+=t?2*wt[t]:wt[t];}
+ for(auto&v:wt)v=float(v/sum);
+ // Horizontal: hd = Gh*x - x. Vertical: Gv*(hd + x) - x, i.e. blur - x.
+ std::vector<float> hd(rgb.size());
+ parallelRows(h,[&](int y0,int y1){for(int y=y0;y<y1;++y){const float*row=&rgb[size_t(y)*w*3];float*dst=&hd[size_t(y)*w*3];
+  for(int x=0;x<w;++x)for(int c=0;c<3;++c){const float centre=row[x*3+c];float acc=0;
+   for(int t=1;t<=r;++t){const int a=std::max(0,x-t),b=std::min(w-1,x+t);acc+=wt[t]*((row[a*3+c]-centre)+(row[b*3+c]-centre));}
+   dst[x*3+c]=acc;}}});
+ std::vector<float> out(rgb.size());const float g=float(gain);const size_t n=size_t(w)*3;
+ parallelRows(h,[&](int y0,int y1){std::vector<float> acc(n);for(int y=y0;y<y1;++y){const float*xr=&rgb[size_t(y)*n];const float*hr=&hd[size_t(y)*n];
+  for(size_t k=0;k<n;++k)acc[k]=wt[0]*hr[k];
+  for(int t=1;t<=r;++t){const float*ha=&hd[size_t(std::max(0,y-t))*n],*hb=&hd[size_t(std::min(h-1,y+t))*n],*xa=&rgb[size_t(std::max(0,y-t))*n],*xb=&rgb[size_t(std::min(h-1,y+t))*n];const float q=wt[t];
+   for(size_t k=0;k<n;++k)acc[k]+=q*((ha[k]+(xa[k]-xr[k]))+(hb[k]+(xb[k]-xr[k])));}
+  float*o=&out[size_t(y)*n];for(size_t k=0;k<n;++k)o[k]=.5f-acc[k]*g;}});
+ rgb.swap(out);
+}
 // Final picture: recovery gate (auto matte, mask, limits), blend, then the chosen view. Exactly the
 // repair wherever the gate is 1 and the applied amount is 1, exactly the source where it is 0.
 // Paint (strokes painted in the viewer) sits over the Mask input: paint value P
@@ -1112,9 +1208,11 @@ void finish(const Settings&s,int time,int w,int h,const std::vector<float>&src,c
     const float lum=(0.2126f*sv[0]+0.7152f*sv[1]+0.0722f*sv[2])*float(s.gray);o[0]=lum*(1-op)+op;o[1]=lum*(1-op);o[2]=lum*(1-op);break;}
    case 5:o[0]=o[1]=o[2]=g;break;
    case 6:o[0]=o[1]=o[2]=std::min(d*float(s.redIntensity),1.f);break;
+   case 8:o[0]=res[0];o[1]=res[1];o[2]=res[2];break; // filtered below
    default:o[0]=o[1]=o[2]=A;break;
   }
  }});
+ if(s.view==8)highFrequency(out,w,h,s.hfSigma*s.renderScale,s.hfGain);
 }
 #include "prepare_shot.h"
 #include "preview_render.h"
