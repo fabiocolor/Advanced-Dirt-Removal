@@ -16,6 +16,9 @@ Added
   Display only.
 - **Figue brushes** generate editable Spanish dirt removal strokes from the
   current frame and its neighbours locally in Resolve.
+- **Figue check** in Ringo auto recovery: Figue looks at the restored picture and
+  its neighbours and keeps the repair on spots it recognises as dirt, so auto
+  recovery cannot give them back. Needs a build with the Figue model.
 
 Changed
 - The bundled recovery model is identified as **Ringo** in the controls and

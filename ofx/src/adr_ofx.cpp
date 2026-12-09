@@ -22,6 +22,7 @@
 #include <map>
 #include <tuple>
 #include <filesystem>
+#include <deque>
 #include <fstream>
 #include <iomanip>
 #include <iterator>
@@ -635,6 +636,7 @@ const Extra extras[]={
  {"recovery_status","Calculation","Status and timing of this instance's whole-shot recovery calculation.","auto_recovery_group",ExtraString,0,0,0},
  {"recovery_request","Recovery request","Internal: changed by Calculate recovery so the host renders again.","auto_recovery_group",ExtraInt,0,0,1000000},
  {"auto_recovery","Ringo auto recovery","On: use Ringo to give back repaired spots the model judges to be real picture detail. The matte is calculated once per shot and cleaning settings, and recalculated automatically when Input encoding or any cleaning control changes (Calculate recovery does the whole shot at once).","auto_recovery_group",ExtraChoice,0,0,1,recoveryModeChoices,2},
+ {"figue_check","Figue check","On: after Ringo has given detail back, Figue (the dirt detection model) looks at the result with its neighbouring frames and keeps the repair on the spots it recognises as dirt. Needs a build that includes the Figue model. The matte is then calculated for the whole shot at once.","auto_recovery_group",ExtraChoice,0,0,1,recoveryModeChoices,2},
  {"recovery_confidence","Confidence","Give back only spots the model is at least this sure were real picture detail. Higher gives back less.","auto_recovery_group",ExtraDouble,.8,.5,.99},
  {"recovery_folder","Matte folder","Where calculated mattes are stored. Empty: the user's application data folder.","auto_recovery_group",ExtraString,0,0,0},
  {"cleaning_profiles","Saved cleaning configurations","Internal: independent Automatic/Recovery and Spanish cleaning settings.","auto_recovery_group",ExtraString,0,0,0},
@@ -702,7 +704,7 @@ void definePages(OfxParamSetHandle ps,bool paintHost){
  std::vector<std::string> cleaning={"encoding","view","repeat_mode","repeat_count","repeat_phase","repeat_tolerance"};
  for(auto&c:controls)if(std::strcmp(c.name,"enabled"))cleaning.push_back(c.name);
  if(paintHost)for(auto&x:extras)if(x.group&&!std::strcmp(x.group,"cleaning_defaults_group"))cleaning.push_back(x.name);
- std::vector<std::string> recovery={"recovery_calculate","recovery_status","auto_recovery","recovery_confidence","recovery_folder"};
+ std::vector<std::string> recovery={"recovery_calculate","recovery_status","auto_recovery","figue_check","recovery_confidence","recovery_folder"};
  if(!paintHost)recovery.insert(recovery.begin(),"mask_mode");
  const std::vector<std::string> view={"difference_threshold","red_intensity","red_opacity","gray_background","difference_gain","hf_sigma","hf_gain"};
  struct Page{const char*name;const char*label;const std::vector<std::string>*kids;};
@@ -749,7 +751,7 @@ void defineControlPresentation(OfxParamSetHandle ps){
   defineCleaningControl(ps,c,c.group);
  }
  group("auto_recovery_group","Ringo auto recovery",false,cleaningGroup);
- for(auto name:{"auto_recovery","recovery_confidence","recovery_calculate","recovery_status","recovery_request","recovery_folder","cleaning_profiles"})extra(name,"auto_recovery_group");
+ for(auto name:{"auto_recovery","figue_check","recovery_confidence","recovery_calculate","recovery_status","recovery_request","recovery_folder","cleaning_profiles"})extra(name,"auto_recovery_group");
  defineUserDefaults(ps,cleaningGroup);
  group("paint_group","Paint",true);
  extra("mask_mode","paint_group");
@@ -764,7 +766,7 @@ void updateRecoveryEnabled(Instance&i){
  }
  if(!params->paramGetPropertySet)return;
  for(auto&c:controls){OfxPropertySetHandle ph=nullptr;if(params->paramGetPropertySet(i.parameters.at(c.name),&ph)==kOfxStatOK&&ph)prop->propSetInt(ph,kOfxParamPropEnabled,0,prepared?0:1);}
- for(auto n:{"auto_recovery","recovery_calculate","recovery_confidence","recovery_folder"}){if(!std::strcmp(n,"auto_recovery")&&!paintHost())continue;OfxPropertySetHandle ph=nullptr;
+ for(auto n:{"auto_recovery","figue_check","recovery_calculate","recovery_confidence","recovery_folder"}){if(!std::strcmp(n,"auto_recovery")&&!paintHost())continue;OfxPropertySetHandle ph=nullptr;
   if(params->paramGetPropertySet(i.parameters.at(n),&ph)==kOfxStatOK&&ph)prop->propSetInt(ph,kOfxParamPropEnabled,0,(spanish||prepared)?0:1);}
 }
 struct Settings{
@@ -773,13 +775,14 @@ struct Settings{
  // High frequency view: sigma in full-resolution pixels, scaled by renderScale for previews.
  double hfSigma=6,hfGain=4,renderScale=1;
  int repeatMode=0,repeatCount=2,repeatPhase=0;double repeatTolerance=0;  // repeated frames (cadence.h)
+ int figue=0;  // Figue check after auto recovery
 };
 Settings readSettings(Instance&i,double time){
  Settings s;auto I=[&](const char*n,int&v){int x;if(params->paramGetValueAtTime(i.parameters.at(n),time,&x)==kOfxStatOK)v=x;};
  auto D=[&](const char*n,double&v){double x;if(params->paramGetValueAtTime(i.parameters.at(n),time,&x)==kOfxStatOK&&std::isfinite(x))v=x;};
  I("encoding",s.encoding);I("auto_recovery",s.mode);int choice=0;I("view",choice);
  int maskChoice=0;I("mask_mode",maskChoice);const bool spanish=maskChoice==1;
- D("recovery_confidence",s.confidence);
+ D("recovery_confidence",s.confidence);I("figue_check",s.figue);s.figue=s.figue>0?1:0;
  I("repeat_mode",s.repeatMode);I("repeat_count",s.repeatCount);I("repeat_phase",s.repeatPhase);D("repeat_tolerance",s.repeatTolerance);
  s.repeatMode=std::max(0,std::min(2,s.repeatMode));s.repeatCount=std::max(2,std::min(8,s.repeatCount));s.repeatPhase=std::max(0,std::min(7,s.repeatPhase))%s.repeatCount;s.repeatTolerance=std::max(0.,std::min(5.,s.repeatTolerance));
  D("difference_threshold",s.threshold);D("red_intensity",s.redIntensity);D("red_opacity",s.redOpacity);D("gray_background",s.gray);D("difference_gain",s.gain);D("hf_sigma",s.hfSigma);D("hf_gain",s.hfGain);
@@ -1045,15 +1048,45 @@ paint::Document calculateFigue(Instance& i,int time) {
 }
 // Weight files are immutable during a host session; install updates with the
 // host closed. Hash once per path, before looking up any saved probability map.
-std::string recoveryModelIdentity(){
+std::string modelIdentity(const std::string&path,const char*what){
  static std::mutex lock;static std::map<std::string,std::string> identities;
- const auto path=recoveryModelPath();std::lock_guard<std::mutex> guard(lock);
+ std::lock_guard<std::mutex> guard(lock);
  auto known=identities.find(path);if(known!=identities.end())return known->second;
- std::ifstream file(path,std::ios::binary);require(bool(file),"auto recovery model unavailable: "+path,kOfxStatFailed);
+ std::ifstream file(path,std::ios::binary);require(bool(file),std::string(what)+" unavailable: "+path,kOfxStatFailed);
  adr_tools::Sha256 hash;std::array<char,65536> buffer{};
  while(file){file.read(buffer.data(),buffer.size());hash.update(buffer.data(),size_t(file.gcount()));}
- require(file.eof(),"auto recovery model read failed: "+path,kOfxStatFailed);
+ require(file.eof(),std::string(what)+" read failed: "+path,kOfxStatFailed);
  const auto digest=hash.hex();identities.emplace(path,digest);return digest;
+}
+std::string recoveryModelIdentity(){return modelIdentity(recoveryModelPath(),"auto recovery model");}
+std::string figueModelIdentity(){return modelIdentity(figueModelPath(),"Figue model (this build has none; turn Figue check off)");}
+std::mutex figueMutex;adr_figue* figueEngine=nullptr;
+adr_figue* figueModel(){
+ std::lock_guard<std::mutex> g(figueMutex);
+ if(!figueEngine){char error[1024]={};const auto path=figueModelPath();figueEngine=adr_figue_create(context(),path.c_str(),error,sizeof error);
+  require(figueEngine,std::string("Figue check: the Figue model is unavailable (")+path+"): "+error+". Use a build that includes the Figue model, or turn Figue check off.",kOfxStatFailed);
+  adrlog::info("Figue model loaded: "+path+", sha256 "+figueModelIdentity());}
+ return figueEngine;
+}
+// Figue check: Figue looks at the picture auto recovery produced (this frame
+// and its neighbours, as restored) and every spot it recognises as dirt keeps
+// its repair: inside its boxes, repaired pixels get probability 0. Returns the
+// number of boxes.
+int figueCheck(const float*prev,const float*cur,const float*next,int w,int h,std::vector<uint8_t>&p,int&vetoed){
+ std::array<adr_figue_box,ADR_FIGUE_MAX_BOXES> boxes{};char error[1024]={};
+ const int count=adr_figue_frame(figueModel(),prev,cur,next,w,h,boxes.data(),error,sizeof error);
+ require(count>=0,std::string("Figue check: ")+error,kOfxStatFailed);
+ vetoed=0;
+ for(int n=0;n<count;++n){const auto&b=boxes[size_t(n)];
+  for(int y=std::max(0,b.y0);y<std::min(h,b.y1);++y)for(int x=std::max(0,b.x0);x<std::min(w,b.x1);++x){
+   auto&v=p[size_t(y)*w+x];if(v>1){v=1;++vetoed;}}}
+ return count;
+}
+// The picture auto recovery gives at this confidence: the original where the
+// matte gives it back, the repair elsewhere (input encoding).
+void restoredPicture(const std::vector<float>&src,const float*cleaned,const std::vector<uint8_t>&p,double confidence,std::vector<float>&out){
+ const uint8_t cut=uint8_t(1+std::nearbyint(confidence*254));out.resize(src.size());
+ for(size_t k=0;k<p.size();++k)for(int c=0;c<3;++c)out[k*3+c]=p[k]>=cut?src[k*3+c]:cleaned[k*3+c];
 }
 std::mutex recoveryMutex;adr_recovery* recoveryEngine=nullptr;
 adr_recovery* recoveryModel(){
@@ -1076,6 +1109,8 @@ bool makeDirs(const std::string&path){
 // frame range, geometry and first source frame pixels. Old folders stay intact.
 std::string recoveryShotFolder(Instance&i,OfxImageEffectHandle e,const Settings&s,const std::string&identity,const std::array<int,2>&range,int w,int h,const std::array<int,4>&bounds){
  std::ostringstream id;id<<identity<<'|'<<range[0]<<'|'<<range[1]<<'|'<<w<<'x'<<h<<"|enc"<<s.encoding<<"|model-sha256:"<<recoveryModelIdentity();
+ // Figue check looks at the picture restored at this confidence.
+ if(s.figue)id<<"|figue-sha256:"<<figueModelIdentity()<<"|confidence:"<<float(s.confidence);
  if(i.recoveryIdFor!=id.str()){
   std::vector<float> first;readSource(i,e,range[0],w,h,bounds,first);
   adr_tools::Sha256 sh;sh.update(id.str().data(),id.str().size());sh.update(first.data(),first.size()*sizeof(float));
@@ -1156,6 +1191,8 @@ void calculateShot(OfxImageEffectHandle e,Instance&i){
  RecoveryProgress progress(e,i,count);progress.update(0);
  std::vector<bool> cached(size_t(count),false);std::vector<uint8_t> p;int done=0;
  for(int k=0;k<count;++k){cached[k]=loadProbability(dir,cad.toHost(range[0]+k),w,h,p);if(cached[k])++done;progress.update(done);}
+ // Figue check needs every frame's restored picture: an incomplete shot is calculated again in full.
+ if(s.figue&&done<count){std::fill(cached.begin(),cached.end(),false);done=0;progress.update(0);}
  if(done==count){
   i.restoreAutoOnCancel=false;i.recoveryState=Instance::Complete;
   adrlog::info(i.label()+" auto recovery: reused all "+std::to_string(count)+" saved mattes; no cleaning or classification");return;
@@ -1163,6 +1200,16 @@ void calculateShot(OfxImageEffectHandle e,Instance&i){
  char error[2048]={};adr_sequence* seq=adr_sequence_create(context(),&c,w,h,count,error,sizeof error);require(seq,std::string("auto recovery: ")+error,kOfxStatFailed);
  std::map<int,std::vector<float>> src;auto get=[&](int t)->const std::vector<float>&{auto&v=src[t];if(v.empty())readSource(i,e,t,w,h,bounds,v);return v;};
  std::vector<float> out(size_t(w)*h*3),lin,enc;p.resize(size_t(w)*h);
+ // Figue check: each frame waits for its next neighbour's restored picture,
+ // then Figue checks it (prev, frame, next; mirrored at the shot ends) and the
+ // matte is saved. At most three restored frames are held.
+ struct Restored{int time;std::vector<float> picture;std::vector<uint8_t> p;};
+ std::deque<Restored> pending;int figueBoxes=0,figueVetoed=0;
+ auto check=[&](size_t k){
+  auto&cur=pending[k];const auto&prev=k>0?pending[k-1]:pending.size()>k+1?pending[k+1]:cur;const auto&next=pending.size()>k+1?pending[k+1]:k>0?pending[k-1]:cur;
+  int vetoed=0;figueBoxes+=figueCheck(prev.picture.data(),cur.picture.data(),next.picture.data(),w,h,cur.p,vetoed);figueVetoed+=vetoed;
+  saveProbability(dir,cur.time,w,h,cur.p);
+ };
  try{
   while(adr_sequence_next_output(seq)>=0){
    progress.update(done);
@@ -1175,15 +1222,22 @@ void calculateShot(OfxImageEffectHandle e,Instance&i){
    if(!reuse){
     const float*cleaned=out.data();if(s.encoding){cineonDelta(get(time),out,enc);cleaned=enc.data();}
     const int spots=adr_recovery_frame(recoveryModel(),get(nb[0]).data(),get(time).data(),get(nb[1]).data(),cleaned,w,h,size_t(w)*12,ADR_RECOVERY_INPUT_VIDEO,p.data(),error,sizeof error);
-    require(spots>=0,std::string("auto recovery: ")+error,kOfxStatFailed);saveProbability(dir,time,w,h,p);++done;
+    require(spots>=0,std::string("auto recovery: ")+error,kOfxStatFailed);
+    if(s.figue){
+     pending.push_back({time,{},p});restoredPicture(get(time),cleaned,p,s.confidence,pending.back().picture);
+     if(pending.size()>=2){check(pending.size()-2);if(pending.size()>2)pending.pop_front();}
+    }else saveProbability(dir,time,w,h,p);
+    ++done;
    }
    const int keepFrom=cad.toHost(std::max(range[0],range[0]+f-2));
    for(auto it=src.begin();it!=src.end();)if(it->first<keepFrom)it=src.erase(it);else ++it;
    progress.update(done);
    if(!reuse&&done%10==0)adrlog::info(i.label()+" auto recovery: "+std::to_string(done)+"/"+std::to_string(count)+" frames");
   }
+ if(s.figue&&!pending.empty())check(pending.size()-1);  // the last frame
  }catch(...){adr_sequence_destroy(seq);adr_context_trim(context());throw;}
  adr_sequence_destroy(seq);adr_context_trim(context());  // the whole-shot pass's buffers
+ if(s.figue)adrlog::info(i.label()+" Figue check: "+std::to_string(figueBoxes)+" dirt boxes over "+std::to_string(count)+" frames; "+std::to_string(figueVetoed)+" pixels kept repaired that auto recovery would have given back or left eligible");
  const double secs=std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
  i.recoverySeconds=secs;i.restoreAutoOnCancel=false;i.recoveryState=Instance::Complete;
  char line[200];std::snprintf(line,sizeof line," auto recovery: %d frames calculated in %.0f s (%.2f s/frame)",done,secs,secs/std::max(1,done));adrlog::info(i.label()+line);
@@ -1617,6 +1671,10 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
     if(st.mode&&st.maskMode!=2){  // Spanish dirt removal repairs only inside the mask: nothing to give back
      const std::string dir=recoveryShotFolder(i,e,st,identity,range,w,h,source.b);
      std::vector<uint8_t> prob;bool have=loadProbability(dir,time,w,h,prob);
+     if(!have&&st.figue){
+      // Figue check needs the neighbours' restored pictures: calculate the whole shot once.
+      calculateShot(e,i);have=loadProbability(dir,time,w,h,prob);require(have,"auto recovery: Figue check could not save its matte",kOfxStatFailed);
+     }
      if(!have){computeProbability(i,e,time,cad,w,h,source.b,src,rep,prob);saveProbability(dir,time,w,h,prob);have=true;}
      if(have){const uint8_t cut=uint8_t(1+std::nearbyint(st.confidence*254));matte.resize(prob.size());for(size_t k=0;k<prob.size();++k)matte[k]=prob[k]>=cut;}
     }
