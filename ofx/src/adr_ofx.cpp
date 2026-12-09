@@ -36,6 +36,7 @@
 #include "paint_navigation.h"
 #include "recovery_feedback.h"
 #include "frame_cache.h"
+#include "cadence.h"
 #include "paint_cache.h"
 #ifdef _WIN32
 #include <process.h>
@@ -399,6 +400,10 @@ struct Instance {
  std::string prefetchKey;
  std::mutex lock;            // serializes this instance's actions
  std::string recoveryId,recoveryIdFor; // auto-recovery shot folder and what it was computed for
+ // Repeated frames: the shot's grouping (cadence.h) and the settings it was
+ // made for. Frames-needed reads it without the render lock: swapped atomically.
+ struct CadenceEntry{std::string key;cadence::Map map;};
+ std::shared_ptr<const CadenceEntry> cadenceCache;
  // UI callbacks must never wait for the render lock: fetching an image can
  // itself need the UI thread. Analysis requests/status cross that boundary
  // through atomics; host parameter writes stay in UI/interact callbacks.
@@ -469,6 +474,11 @@ adr_controls readControls(Instance&i,double time,std::string&identity){
    if(n=="repair_amount")c.repair_amount=f;else if(n=="analysis_detail")c.analysis_detail=f;else if(n=="sensitivity")c.sensitivity=f;
    else if(n=="motion_guard")c.motion_guard=f;else if(n=="shot_guard")c.shot_guard=f;else if(n=="blend_amount")c.blend_amount=f;}
  }
+ // Repeated frames change which frames the engine compares; with them off the
+ // identity (and every saved auto-recovery folder) stays as before.
+ {int mode=0,n=2,phase=0;double tolerance=0;auto get=[&](const char*k,auto&v){auto it=i.parameters.find(k);if(it!=i.parameters.end())params->paramGetValueAtTime(it->second,time,&v);};
+  get("repeat_mode",mode);if(mode==1){get("repeat_count",n);get("repeat_phase",phase);out<<"repeat=every"<<n<<"+"<<phase<<';';}
+  else if(mode==2){get("repeat_tolerance",tolerance);out<<"repeat=detect"<<float(tolerance)<<';';}}
  identity=out.str();return c;
 }
 // Packs a fetched source frame as top-down float RGB and validates it.
@@ -610,6 +620,7 @@ const char*const spanishRecoveryError="Auto recovery cannot be used with Spanish
 const char*const encodingChoices[]={"Video","Cineon log"};
 const char*const recoveryModeChoices[]={"Off","On"};
 const char*const maskModeChoices[]={"Recovery","Spanish dirt removal"};
+const char*const repeatModeChoices[]={"Off","Every N frames","Detect"};
 const char*const viewChoices[]={"Restored","Red difference","True difference","Auto recovery matte"};
 // View choice -> internal view (0 restored, 1 original, 2 wipe, 3 true difference, 4 red, 5 eligibility, 6 changed, 7 matte).
 const int viewOfChoice[]={0,4,3,7};
@@ -634,6 +645,11 @@ const Extra extras[]={
  {"red_opacity","Red highlight opacity","Opacity of the red highlights.","view_group",ExtraDouble,.85,0,1},
  {"gray_background","Grayscale background","Brightness of the grey picture behind the red highlights (0 = black).","view_group",ExtraDouble,1,0,1},
  {"difference_gain","Difference gain","Gain of the True difference view.","view_group",ExtraDouble,4,0,100},
+ // Repeated frames: clean each film frame once when the shot repeats frames (16 or 18 fps film on a 24 fps timeline).
+ {"repeat_mode","Repeated frames","Off: every frame is a different picture. Every N frames: each film frame appears N times (12 fps on 24). Detect: finds the copies by comparing neighbouring frames, for uneven patterns such as 16 or 18 fps on 24. The effect cleans each film frame once, from the other film frames, and gives every copy exactly the same cleaned picture.","repeat_group",ExtraChoice,0,0,2,repeatModeChoices,3},
+ {"repeat_count","Copies per frame","Every N frames: how many times each film frame appears in a row.","repeat_group",ExtraInt,2,2,8},
+ {"repeat_phase","First new frame","Every N frames: the frame of the shot (counting from 0) where the first complete group of copies starts. 0 when the shot starts on a new film frame.","repeat_group",ExtraInt,0,0,7},
+ {"repeat_tolerance","Copy tolerance (%)","Detect: largest average difference between a frame and the one before it for the two to count as copies. 0 finds it automatically. Raise it for compressed footage whose copies differ slightly.","repeat_group",ExtraDouble,0,0,5},
 };
 bool isExtraParam(const char*name){if(!std::strcmp(name,"encoding")||paint_ui::isParam(name))return true;for(auto&x:extras)if(!std::strcmp(x.name,name))return true;return false;}
 void defineEncodingParam(OfxParamSetHandle ps,const char*parent=nullptr){
@@ -664,7 +680,7 @@ void defineExtraParam(OfxParamSetHandle ps,const Extra&x,const char*parent,const
   }
 }
 void defineExtraParams(OfxParamSetHandle ps,const char*group){
- if(group){OfxPropertySetHandle p;check(params->paramDefine(ps,kOfxParamTypeGroup,group,&p),"define group");ss(p,kOfxPropLabel,!std::strcmp(group,"auto_recovery_group")?"Recovery":"View options");si(p,kOfxParamPropGroupOpen,!std::strcmp(group,"auto_recovery_group"));}
+ if(group){OfxPropertySetHandle p;check(params->paramDefine(ps,kOfxParamTypeGroup,group,&p),"define group");ss(p,kOfxPropLabel,!std::strcmp(group,"auto_recovery_group")?"Recovery":!std::strcmp(group,"repeat_group")?"Repeated frames":"View options");si(p,kOfxParamPropGroupOpen,!std::strcmp(group,"auto_recovery_group"));}
  for(auto&x:extras){const bool top=!x.group;if(group?(top||std::strcmp(x.group,group)):!top)continue;defineExtraParam(ps,x,x.group);}
 }
 void defineUserDefaults(OfxParamSetHandle ps,const char*parent=nullptr){
@@ -678,7 +694,7 @@ void defineUserDefaults(OfxParamSetHandle ps,const char*parent=nullptr){
 }
 // Inspector tabs (OFX pages). Children are listed in display order.
 void definePages(OfxParamSetHandle ps,bool paintHost){
- std::vector<std::string> cleaning={"encoding","view"};
+ std::vector<std::string> cleaning={"encoding","view","repeat_mode","repeat_count","repeat_phase","repeat_tolerance"};
  for(auto&c:controls)if(std::strcmp(c.name,"enabled"))cleaning.push_back(c.name);
  if(paintHost)for(auto&x:extras)if(x.group&&!std::strcmp(x.group,"cleaning_defaults_group"))cleaning.push_back(x.name);
  std::vector<std::string> recovery={"recovery_calculate","recovery_status","auto_recovery","recovery_confidence","recovery_folder"};
@@ -704,7 +720,7 @@ void defineCleaningControl(OfxParamSetHandle ps,const Control&c,const char*paren
 }
 void defineControlPresentation(OfxParamSetHandle ps){
  if(!paintHost()){
-  defineEncodingParam(ps);std::set<std::string> definedGroups;
+  defineEncodingParam(ps);defineExtraParams(ps,"repeat_group");std::set<std::string> definedGroups;
   for(auto&c:controls){
    if(c.group&&!definedGroups.count("top")){definedGroups.insert("top");defineExtraParams(ps,nullptr);defineExtraParams(ps,"auto_recovery_group");paint_ui::define(ps,false);}
    if(c.group&&definedGroups.insert(c.group).second)for(auto&g:groups)if(!std::strcmp(g.name,c.group)){OfxPropertySetHandle p;check(params->paramDefine(ps,kOfxParamTypeGroup,g.name,&p),"define group");ss(p,kOfxPropLabel,g.label);si(p,kOfxParamPropGroupOpen,!std::strcmp(g.name,"detection"));}
@@ -717,7 +733,7 @@ void defineControlPresentation(OfxParamSetHandle ps){
   ss(p,kOfxPropLabel,label);si(p,kOfxParamPropGroupOpen,open);if(parent)ss(p,kOfxParamPropParent,parent);
  };
  auto extra=[&](const char*name,const char*parent){for(auto&x:extras)if(!std::strcmp(name,x.name)){defineExtraParam(ps,x,parent,!std::strcmp(name,"mask_mode")?"Method":nullptr);return;}require(false,"missing display extra");};
- defineEncodingParam(ps);extra("view",nullptr);defineExtraParams(ps,"view_group");
+ defineEncodingParam(ps);extra("view",nullptr);defineExtraParams(ps,"view_group");defineExtraParams(ps,"repeat_group");
  const char*cleaningGroup="automatic_cleaning_group";
  group(cleaningGroup,"Automatic cleaning",false);
  // Preserve the original order inside the automatic cleaning section.
@@ -748,6 +764,7 @@ void updateRecoveryEnabled(Instance&i){
 struct Settings{
  int encoding=0,mode=0,maskMode=1,view=0,first=0,last=0;bool rect=false,frames=false;
  double confidence=.8,amount=1,ax=.5,ay=.5,aw=.25,ah=.25,feather=.01,threshold=.1,redIntensity=8,redOpacity=.85,gray=1,gain=4,wipe=.5;std::string folder;
+ int repeatMode=0,repeatCount=2,repeatPhase=0;double repeatTolerance=0;  // repeated frames (cadence.h)
 };
 Settings readSettings(Instance&i,double time){
  Settings s;auto I=[&](const char*n,int&v){int x;if(params->paramGetValueAtTime(i.parameters.at(n),time,&x)==kOfxStatOK)v=x;};
@@ -755,6 +772,8 @@ Settings readSettings(Instance&i,double time){
  I("encoding",s.encoding);I("auto_recovery",s.mode);int choice=0;I("view",choice);
  int maskChoice=0;I("mask_mode",maskChoice);const bool spanish=maskChoice==1;
  D("recovery_confidence",s.confidence);
+ I("repeat_mode",s.repeatMode);I("repeat_count",s.repeatCount);I("repeat_phase",s.repeatPhase);D("repeat_tolerance",s.repeatTolerance);
+ s.repeatMode=std::max(0,std::min(2,s.repeatMode));s.repeatCount=std::max(2,std::min(8,s.repeatCount));s.repeatPhase=std::max(0,std::min(7,s.repeatPhase))%s.repeatCount;s.repeatTolerance=std::max(0.,std::min(5.,s.repeatTolerance));
  D("difference_threshold",s.threshold);D("red_intensity",s.redIntensity);D("red_opacity",s.redOpacity);D("gray_background",s.gray);D("difference_gain",s.gain);
  s.maskMode=spanish?2:1;s.view=viewOfChoice[std::max(0,std::min(3,choice))];
  // Spanish painting and prepared exports own their finishing route. Keep the
@@ -764,6 +783,53 @@ Settings readSettings(Instance&i,double time){
  char*str=nullptr;if(params->paramGetValueAtTime(i.parameters.at("recovery_folder"),time,&str)==kOfxStatOK&&str)s.folder=str;
  s.encoding=s.encoding==1;s.mode=s.mode>0?1:0;s.view=std::max(0,std::min(7,s.view));s.confidence=std::max(.5,std::min(.99,s.confidence));
  return s;
+}
+// The shot's repeated-frame grouping. Off: every frame stands alone. Every N
+// frames: from the count and phase. Detect: one pass over the shot comparing
+// each frame with the one before it (each frame fetched once), kept until the
+// shot range, the tolerance or the source changes. With scan false (metadata
+// actions, which must not fetch images) an undetected shot returns null.
+std::shared_ptr<const Instance::CadenceEntry> shotCadence(Instance&i,OfxImageEffectHandle e,const Settings&s,const std::array<int,2>&range,bool scan){
+ std::ostringstream k;k<<s.repeatMode<<'|'<<range[0]<<'|'<<range[1];
+ if(s.repeatMode==1)k<<'|'<<s.repeatCount<<'|'<<s.repeatPhase;
+ if(s.repeatMode==2)k<<'|'<<float(s.repeatTolerance)<<'|'<<i.generation.load();
+ auto cached=std::atomic_load(&i.cadenceCache);
+ if(cached&&cached->key==k.str())return cached;
+ if(s.repeatMode==2&&!scan)return nullptr;
+ auto entry=std::make_shared<Instance::CadenceEntry>();entry->key=k.str();
+ if(s.repeatMode==0)entry->map=cadence::identity(range[0],range[1]);
+ else if(s.repeatMode==1){
+  entry->map=cadence::fixed(range[0],range[1],s.repeatCount,s.repeatPhase);
+  adrlog::info(i.label()+" repeated frames, every "+std::to_string(s.repeatCount)+" frames from frame "+std::to_string(s.repeatPhase)+": "+entry->map.summary());
+ }else{
+  const auto t0=std::chrono::steady_clock::now();
+  std::array<int,4> bounds;int w,h;{Image first(i.source,range[0],e,"repeat detection");bounds=first.b;w=first.width();h=first.height();}
+  require(w>=256&&w<=16384&&h>=256&&h<=16384,"Advanced Dirt Removal needs full frames of 256 to 16384 pixels per side");
+  adrlog::info(i.label()+" repeated frames: comparing frames "+std::to_string(range[0])+".."+std::to_string(range[1])+" to find the copies");
+  std::vector<double> diffs(size_t(range[1]-range[0]+1),0.);std::vector<float> previous,current;
+  for(int t=range[0];t<=range[1];++t){
+   require(!fx->abort(e),"render aborted",kOfxStatFailed);
+   readSource(i,e,t,w,h,bounds,current);
+   if(t>range[0])diffs[size_t(t-range[0])]=cadence::difference(previous.data(),current.data(),w,h);
+   previous.swap(current);
+  }
+  double used=0;entry->map=cadence::detect(range[0],range[1],diffs,s.repeatTolerance/100.,&used);
+  char line[200];std::snprintf(line,sizeof line," repeated frames detected in %.1f s (copy threshold %.3g%%%s): ",std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count(),used<0?0.:used*100,s.repeatTolerance>0?", set by Copy tolerance":", automatic");
+  adrlog::info(i.label()+line+entry->map.summary());
+ }
+ std::shared_ptr<const Instance::CadenceEntry> result=entry;
+ std::atomic_store(&i.cadenceCache,result);
+ return result;
+}
+// A stroke drawn on any copy applies to the whole group: the cleaned picture is
+// rendered once, for the group's first frame, and copied to the others.
+paint::Document groupStrokes(paint::Document d,const cadence::Map&m){
+ if(m.identity())return d;
+ for(auto&s:d.strokes){
+  const int a=std::max(s.first,m.first),b=std::min(s.last,m.last);if(a>b)continue;
+  s.first=m.representative(a);s.last=m.hostSpan(m.toVirtual(b),m.toVirtual(b))[1];
+ }
+ return d;
 }
 // A request cancelled from its panel before any render started ends here, from
 // any action, without needing the full render the host may never make (for
@@ -844,6 +910,7 @@ std::string cleanKeyFor(Instance&i,const std::string&identity,const std::array<i
 // re-renders upstream nodes on every stroke edit, UI refresh, and stacked pass.
 bool frameCleanCached(OfxImageEffectHandle e,int time,bool windowed){
  auto&i=instance(e);const int w=i.frameW.load(),h=i.frameH.load();if(!w||!h)return false;
+ {const auto entry=shotCadence(i,e,readSettings(i,time),sourceRange(i),false);if(!entry)return false;time=entry->map.representative(time);}
  std::string identity;readControls(i,time,identity);
  const std::string key=cleanKeyFor(i,identity,sourceRange(i),w,h,readSettings(i,time).encoding,windowed,time);
  frame_cache::Cache::Frame frame;uint64_t print=0;
@@ -870,6 +937,7 @@ bool frameCleanCached(OfxImageEffectHandle e,int time,bool windowed){
 }
 bool untouchedSpanish(OfxImageEffectHandle e,int time){
  auto&i=instance(e);
+ if(readSettings(i,time).repeatMode)return false;  // a copy shows its group's first frame, never its own source
  if(!paintHost()||(paint_ui::getInt(e,"paint_source_kind")!=0||i.prepareRequested)||readSettings(i,time).maskMode!=2)return false;
  int on=0;params->paramGetValueAtTime(i.parameters.at("paint"),time,&on);
  const auto doc=frameStrokes(i,time);
@@ -966,8 +1034,12 @@ std::array<int,2> recoveryNeighbours(int f,int first,int last){
  return {p,n};
 }
 // Scores one frame. cleaned is in the input encoding (after the Cineon delta), like the sources.
-void computeProbability(Instance&i,OfxImageEffectHandle e,int time,const std::array<int,2>&range,int w,int h,const std::array<int,4>&bounds,const std::vector<float>&cur,const float*cleaned,std::vector<uint8_t>&p){
- const auto nb=recoveryNeighbours(time,range[0],range[1]);
+// With repeated frames the neighbours are the neighbouring distinct film frames.
+std::array<int,2> recoveryNeighbours(int f,const cadence::Map&m){
+ const auto v=m.virtualRange();const auto nb=recoveryNeighbours(m.toVirtual(f),v[0],v[1]);return {m.toHost(nb[0]),m.toHost(nb[1])};
+}
+void computeProbability(Instance&i,OfxImageEffectHandle e,int time,const cadence::Map&cad,int w,int h,const std::array<int,4>&bounds,const std::vector<float>&cur,const float*cleaned,std::vector<uint8_t>&p){
+ const auto nb=recoveryNeighbours(time,cad);
  std::vector<float> prev,next;readSource(i,e,nb[0],w,h,bounds,prev);readSource(i,e,nb[1],w,h,bounds,next);
  p.assign(size_t(w)*h,0);char error[2048]={};const auto t0=std::chrono::steady_clock::now();
  const int spots=adr_recovery_frame(recoveryModel(),prev.data(),cur.data(),next.data(),cleaned,w,h,size_t(w)*12,ADR_RECOVERY_INPUT_VIDEO,p.data(),error,sizeof error);
@@ -998,15 +1070,17 @@ struct RecoveryProgress {
 // callback. Existing valid mattes avoid both classification and repair work.
 void calculateShot(OfxImageEffectHandle e,Instance&i){
  const auto t0=std::chrono::steady_clock::now();
- auto range=sourceRange(i);const int count=range[1]-range[0]+1;
+ auto range=sourceRange(i);
  std::array<int,4> bounds;int w,h;{Image first(i.source,range[0],e,"auto recovery");bounds=first.b;w=first.width();h=first.height();}
  require(w>=256&&w<=16384&&h>=256&&h<=16384,"Advanced Dirt Removal needs full frames of 256 to 16384 pixels per side");
  std::string identity;adr_controls c=readControls(i,range[0],identity);const Settings s=readSettings(i,range[0]);if(s.encoding)c.extended_range=1;
+ // Repeated frames: one matte per distinct film frame, saved under its first frame.
+ const auto cadenceEntry=shotCadence(i,e,s,range,true);const cadence::Map&cad=cadenceEntry->map;const int count=cad.count();
  const std::string dir=recoveryShotFolder(i,e,s,identity,range,w,h,bounds);
  adrlog::info(i.label()+" auto recovery: calculating frames "+std::to_string(range[0])+".."+std::to_string(range[1])+" into "+dir);
  RecoveryProgress progress(e,i,count);progress.update(0);
  std::vector<bool> cached(size_t(count),false);std::vector<uint8_t> p;int done=0;
- for(int k=0;k<count;++k){cached[k]=loadProbability(dir,range[0]+k,w,h,p);if(cached[k])++done;progress.update(done);}
+ for(int k=0;k<count;++k){cached[k]=loadProbability(dir,cad.toHost(range[0]+k),w,h,p);if(cached[k])++done;progress.update(done);}
  if(done==count){
   i.restoreAutoOnCancel=false;i.recoveryState=Instance::Complete;
   adrlog::info(i.label()+" auto recovery: reused all "+std::to_string(count)+" saved mattes; no cleaning or classification");return;
@@ -1020,15 +1094,16 @@ void calculateShot(OfxImageEffectHandle e,Instance&i){
    const bool reuse=cached[size_t(adr_sequence_next_output(seq))];
    const int f=reuse?adr_sequence_skip(seq,error,sizeof error):adr_sequence_pull(seq,out.data(),size_t(w)*12,error,sizeof error);require(f>=-1,std::string("auto recovery: ")+error,kOfxStatFailed);
    if(f==-1){const int sidx=adr_sequence_next_source(seq);require(sidx>=0,"auto recovery: sequence stalled",kOfxStatFailed);
-    const auto&raw=get(range[0]+sidx);const float*push=raw.data();if(s.encoding){toLinear(raw,lin);push=lin.data();}
+    const auto&raw=get(cad.toHost(range[0]+sidx));const float*push=raw.data();if(s.encoding){toLinear(raw,lin);push=lin.data();}
     require(adr_sequence_push(seq,push,size_t(w)*12,error,sizeof error)==0,std::string("auto recovery: ")+error,kOfxStatFailed);continue;}
-   const int time=range[0]+f;const auto nb=recoveryNeighbours(time,range[0],range[1]);
+   const int time=cad.toHost(range[0]+f);const auto nb=recoveryNeighbours(time,cad);
    if(!reuse){
     const float*cleaned=out.data();if(s.encoding){cineonDelta(get(time),out,enc);cleaned=enc.data();}
     const int spots=adr_recovery_frame(recoveryModel(),get(nb[0]).data(),get(time).data(),get(nb[1]).data(),cleaned,w,h,size_t(w)*12,ADR_RECOVERY_INPUT_VIDEO,p.data(),error,sizeof error);
     require(spots>=0,std::string("auto recovery: ")+error,kOfxStatFailed);saveProbability(dir,time,w,h,p);++done;
    }
-   for(auto it=src.begin();it!=src.end();)if(it->first<time-2)it=src.erase(it);else ++it;
+   const int keepFrom=cad.toHost(std::max(range[0],range[0]+f-2));
+   for(auto it=src.begin();it!=src.end();)if(it->first<keepFrom)it=src.erase(it);else ++it;
    progress.update(done);
    if(!reuse&&done%10==0)adrlog::info(i.label()+" auto recovery: "+std::to_string(done)+"/"+std::to_string(count)+" frames");
   }
@@ -1143,19 +1218,27 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
 #endif
   if(persistentMessages)persistentMessages->clearPersistentMessage(e);
   int time=frameTime(in);auto range=sourceRange(i);require(time>=range[0]&&time<=range[1],"time outside source");
+  // Repeated frames: every copy is rendered as the first frame of its group
+  // (same source, strokes, mask and matte), so all copies get identical
+  // pixels; the engine sees each distinct film frame once (virtual times).
+  const int hostTime=time;
+  const auto cadenceEntry=shotCadence(i,e,readSettings(i,time),range,true);const cadence::Map&cad=cadenceEntry->map;
+  time=cad.representative(hostTime);
+  const int vtime=cad.toVirtual(time);const auto vrange=cad.virtualRange();
   const auto fetchStart=std::chrono::steady_clock::now();
   Image source(i.source,time,e,"current");
   const double currentFetchMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-fetchStart).count();
-  Image output(i.output,time,e,"output");int w=source.width(),h=source.height();
+  Image output(i.output,hostTime,e,"output");int w=source.width(),h=source.height();
   require(w>=256&&w<=16384&&h>=256&&h<=16384,"Advanced Dirt Removal needs full frames of 256 to 16384 pixels per side");require(source.b==output.b&&source.channels==output.channels,"output geometry/components differ");
   auto window=renderWindow(e,in,source.b);
   std::string identity;adr_controls c=readControls(i,time,identity);const Settings st=readSettings(i,time);if(st.encoding)c.extended_range=1;
   if(i.prepareRequested)prepareShot(e,i);
   // Windowed Spanish output is kept apart from full-shot output in the shared cache.
   const bool windowed=spanishWindow(e,time);i.frameW=w;i.frameH=h;
-  std::ostringstream key;key<<identity<<'|'<<range[0]<<'|'<<range[1]<<'|'<<w<<'x'<<h<<'|'<<i.generation<<"|enc"<<st.encoding<<(windowed?"|spanish-window":"");
+  std::ostringstream key;key<<identity<<'|'<<range[0]<<'|'<<range[1]<<'|'<<w<<'x'<<h<<'|'<<i.generation<<"|enc"<<st.encoding<<(windowed?"|spanish-window":"")<<"|cadence"<<cad.signature();
   const int sourceKind=paint_ui::getInt(e,"paint_source_kind");
   const bool prepared=sourceKind!=0;
+  require(!prepared||cad.identity(),"Repeated frames work with Clean this clip only. Set Repeated frames to Off to use an additional or prepared source.");
   if(!prepared&&st.mode&&st.maskMode!=2&&!dropCancelledRequest(i)&&i.calculateRequested.exchange(false)){
    try{calculateShot(e,i);}catch(const Error&ex){i.recoveryState=std::strstr(ex.what(),"render aborted")?Instance::Cancelled:Instance::Failed;syncRecoveryFeedback(i);throw;}catch(...){i.recoveryState=Instance::Failed;syncRecoveryFeedback(i);throw;}
   }
@@ -1165,7 +1248,7 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
   const char* traceWhat=i.cachedFrame==time?"cached":"render";
   // Paint: strokes on this frame, and the recent-frames cache while painting.
   int paintOn=0;params->paramGetValueAtTime(i.parameters.at("paint"),time,&paintOn);
-  const auto strokes=frameStrokes(i,time);
+  const auto strokes=groupStrokes(frameStrokes(i,time),cad);
   const bool painted=paint::anyOn(strokes,time);
   const bool builtInBrush=paintHost()&&(paintOn||!strokes.strokes.empty());
   const bool skipCleaning=!prepared&&st.maskMode==2&&builtInBrush&&!painted;
@@ -1187,7 +1270,7 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
     // Hosts may omit a Source-change notification. A changed current source
     // invalidates motion history and every local/shared frame for this instance.
     i.close();++i.generation;key.str("");key.clear();
-    key<<identity<<'|'<<range[0]<<'|'<<range[1]<<'|'<<w<<'x'<<h<<'|'<<i.generation<<"|enc"<<st.encoding<<(windowed?"|spanish-window":"");
+    key<<identity<<'|'<<range[0]<<'|'<<range[1]<<'|'<<w<<'x'<<h<<'|'<<i.generation<<"|enc"<<st.encoding<<(windowed?"|spanish-window":"")<<"|cadence"<<cad.signature();
     traceWhat="render";adrlog::info(i.label()+" source changed; discarded cached cleaning and motion history");
    }
    i.sourcePrints[time]=print;
@@ -1282,7 +1365,7 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
     // A fresh sequence over this frame's window only; no motion history.
     if(i.sequence)adr_sequence_destroy(i.sequence);i.sequence=nullptr;
     if(i.history)adr_history_destroy(i.history);i.history=nullptr;
-    const int first=std::max(range[0],time-kSpanishBack),last=std::min(range[1],time+kSpanishAhead),target=time-first;
+    const int first=std::max(vrange[0],vtime-kSpanishBack),last=std::min(vrange[1],vtime+kSpanishAhead),target=vtime-first;
     std::unique_ptr<adr_sequence,void(*)(adr_sequence*)> seq(adr_sequence_create(context(),&c,w,h,last-first+1,error,sizeof(error)),adr_sequence_destroy);
     require(seq!=nullptr,std::string("Advanced Dirt Removal sequence: ")+error,kOfxStatFailed);
     i.key=key.str();i.first=range[0];
@@ -1300,17 +1383,19 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
      // The current frame is the one fingerprinted above, so cached results
      // always describe the pixels that were cleaned.
      const float* pixels=nullptr;
-     if(first+pending==time){sourcePrint();pixels=currentSource.data();}
-     else{readSource(i,e,first+pending,w,h,source.b,rgb);pixels=rgb.data();}
+     if(first+pending==vtime){sourcePrint();pixels=currentSource.data();}
+     else{readSource(i,e,cad.toHost(first+pending),w,h,source.b,rgb);pixels=rgb.data();}
      tFetch+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tf).count();
-     hashFrame("in",first+pending,pixels,size_t(w)*h*3);
+     hashFrame("in",cad.toHost(first+pending),pixels,size_t(w)*h*3);
      if(st.encoding){raw.assign(pixels,pixels+size_t(w)*h*3);toLinear(raw,lin);pixels=lin.data();}
      require(adr_sequence_push(seq.get(),pixels,size_t(w)*12,error,sizeof(error))==0,std::string("Advanced Dirt Removal upload: ")+error,kOfxStatFailed);
     }
    }else{
-   const int minSrc=std::max(range[0],time-kWarmupBack);
-   const bool validOrigin=i.history!=nullptr&&i.key==key.str()&&time>=i.first;
-   const int rel=validOrigin?time-i.first:-1;
+   // Sequence indices count distinct frames (virtual times); identical to
+   // shot frames when nothing repeats.
+   const int minSrc=std::max(vrange[0],vtime-kWarmupBack);
+   const bool validOrigin=i.history!=nullptr&&i.key==key.str()&&vtime>=i.first;
+   const int rel=validOrigin?vtime-i.first:-1;
    const int live=validOrigin&&i.sequence?adr_sequence_next_output(i.sequence):-1;
    const int liveNextSrc=validOrigin&&i.sequence?adr_sequence_next_source(i.sequence):-1;
    const int resume=validOrigin?adr_history_resume_frame(i.history,rel):-1;
@@ -1331,20 +1416,20 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
      i.history=adr_history_create();
      i.first=minSrc;
     }
-    const int seqCount=range[1]-i.first+1;
-    const int target=time-i.first;
+    const int seqCount=vrange[1]-i.first+1;
+    const int target=vtime-i.first;
     i.sequence=adr_sequence_create_resumable(context(),&c,w,h,seqCount,i.history,target,error,sizeof(error));
     require(i.sequence,std::string("Advanced Dirt Removal sequence: ")+error,kOfxStatFailed);i.key=key.str();
     {double par=1;prop->propGetDouble(source.handle,kOfxImagePropPixelAspectRatio,0,&par);
      auto depth=[](const Image&m){return std::string(m.depth==PixelDepth::Float?"float":m.depth==PixelDepth::Half?"half":"16-bit")+(m.channels==4?" RGBA":" RGB");};
      std::ostringstream s;s<<i.label()<<(prevFrame<0?" sequence start: ":" sequence restart (seek from frame "+std::to_string(prevFrame)+"): ")<<w<<"x"<<h<<" pixel aspect "<<par
-      <<", frames "<<range[0]<<".."<<range[1]<<" ("<<count<<"), origin "<<i.first<<", requested frame "<<time<<", resuming at frame "<<(i.first+adr_sequence_next_output(i.sequence))
+      <<", frames "<<range[0]<<".."<<range[1]<<" ("<<count<<(cad.identity()?"":", "+std::to_string(cad.count())+" distinct")<<"), origin "<<cad.toHost(i.first)<<", requested frame "<<time<<", resuming at frame "<<cad.toHost(i.first+adr_sequence_next_output(i.sequence))
       <<", source "<<depth(source)<<", output "<<depth(output)<<", window "<<window[0]<<","<<window[1]<<","<<window[2]<<","<<window[3]<<", controls "<<identity;
      adrlog::info(s.str());}
     if(hashLogDir())hashLog("seq "+std::to_string(w)+"x"+std::to_string(h)+" first="+std::to_string(i.first)+" count="+std::to_string(seqCount)+" resume="+std::to_string(target)+" engine="+engineBackend+" rcpss="+(adr_reciprocal_table()?adr_reciprocal_table():"?")+" key="+i.key);
     if(std::getenv("ADR_DEBUG"))std::fprintf(stderr,"adr seek instance=%p time=%d origin=%d resume=%d\n",(void*)&i,time,i.first,adr_sequence_next_output(i.sequence));
    }
-   const int target=time-i.first;
+   const int target=vtime-i.first;
    std::vector<float> rgb;
    for(int next=adr_sequence_next_output(i.sequence);next>=0&&next<=target;next=adr_sequence_next_output(i.sequence)){
     require(!fx->abort(e),"render aborted",kOfxStatFailed);
@@ -1357,26 +1442,26 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
      // frame the next request will need: host decode overlaps GPU work.
      const int ahead=adr_sequence_next_source(i.sequence);
      auto job=std::async(std::launch::async,[&]{return adr_sequence_pull(i.sequence,i.scratch.data(),size_t(w)*12,error,sizeof(error));});
-     if(ahead>=0&&i.first+ahead<=std::min(range[1],time+kLookAhead)&&i.prefetchTime!=i.first+ahead){
-      try{readSource(i,e,i.first+ahead,w,h,source.b,i.prefetch);i.prefetchTime=i.first+ahead;i.prefetchKey=i.key;}
+     if(ahead>=0&&i.first+ahead<=std::min(vrange[1],vtime+kLookAhead)&&i.prefetchTime!=i.first+ahead){
+      try{readSource(i,e,cad.toHost(i.first+ahead),w,h,source.b,i.prefetch);i.prefetchTime=i.first+ahead;i.prefetchKey=i.key;}
       catch(...){job.wait();throw;}
      }
      produced=job.get();
-     if(produced>=0)hashFrame("out",i.first+produced,i.scratch.data(),i.scratch.size());
+     if(produced>=0)hashFrame("out",cad.toHost(i.first+produced),i.scratch.data(),i.scratch.size());
     }
     else produced=adr_sequence_skip(i.sequence,error,sizeof(error));
     require(produced>=-1,std::string("Advanced Dirt Removal render: ")+error,kOfxStatFailed);
     tEngine+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-te).count();
     if(produced>=0)continue;
     const int pending=adr_sequence_next_source(i.sequence);require(pending>=0,"Advanced Dirt Removal sequence stalled",kOfxStatFailed);
-    const int srcTime=i.first+pending;
+    const int srcTime=i.first+pending;  // virtual; the host frame is cad.toHost(srcTime)
     auto tf=std::chrono::steady_clock::now();
     const float* pixels=nullptr;
-    if(srcTime==time){sourcePrint();pixels=currentSource.data();if(i.prefetchTime==srcTime)i.prefetchTime=std::numeric_limits<int>::min();}
+    if(srcTime==vtime){sourcePrint();pixels=currentSource.data();if(i.prefetchTime==srcTime)i.prefetchTime=std::numeric_limits<int>::min();}
     else if(i.prefetchTime==srcTime&&i.prefetchKey==i.key){pixels=i.prefetch.data();i.prefetchTime=std::numeric_limits<int>::min();}
-    else{readSource(i,e,srcTime,w,h,source.b,rgb);pixels=rgb.data();}
+    else{readSource(i,e,cad.toHost(srcTime),w,h,source.b,rgb);pixels=rgb.data();}
     tFetch+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tf).count();
-    hashFrame("in",srcTime,pixels,size_t(w)*h*3);
+    hashFrame("in",cad.toHost(srcTime),pixels,size_t(w)*h*3);
     std::vector<float> raw,lin;if(st.encoding){raw.assign(pixels,pixels+size_t(w)*h*3);toLinear(raw,lin);pixels=lin.data();}
     require(adr_sequence_push(i.sequence,pixels,size_t(w)*12,error,sizeof(error))==0,std::string("Advanced Dirt Removal upload: ")+error,kOfxStatFailed);
    }
@@ -1411,6 +1496,7 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
   trace(&i,time-range[0],traceLive,traceWhat,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-traceStart).count(),tFetch,tEngine);
   {const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-traceStart).count();
    if(traceWhat[0]=='c')++i.servedCached;else if(!skipCleaning){++i.rendered;i.renderMs+=ms;}
+   if(hostTime!=time)adrlog::info(i.label()+" frame "+std::to_string(hostTime)+" repeats frame "+std::to_string(time)+": same cleaned picture");
    char line[240];std::snprintf(line,sizeof line," frame %d (%d/%d) %s in %.1f ms (host fetch %.1f, GPU %.1f, shared cache %.1f)",time,index+1,count,prepared?"prepared (no cleaning)":skipCleaning?"unchanged (no cleaning)":sharedHit?"from shared cache":traceWhat[0]=='c'?"from cache":"rendered",ms,tFetch,tEngine,tShared);
    adrlog::info(i.label()+line);}
   const float* pixels=preparedClean?preparedClean->data():prepared||skipCleaning?working.data():i.cached->data();
@@ -1433,7 +1519,7 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
     if(st.mode&&st.maskMode!=2){  // Spanish dirt removal repairs only inside the mask: nothing to give back
      const std::string dir=recoveryShotFolder(i,e,st,identity,range,w,h,source.b);
      std::vector<uint8_t> prob;bool have=loadProbability(dir,time,w,h,prob);
-     if(!have){computeProbability(i,e,time,range,w,h,source.b,src,rep,prob);saveProbability(dir,time,w,h,prob);have=true;}
+     if(!have){computeProbability(i,e,time,cad,w,h,source.b,src,rep,prob);saveProbability(dir,time,w,h,prob);have=true;}
      if(have){const uint8_t cut=uint8_t(1+std::nearbyint(st.confidence*254));matte.resize(prob.size());for(size_t k=0;k<prob.size();++k)matte[k]=prob[k]>=cut;}
     }
     auto layers=painted?i.paintLayers.get(strokes,time,w,h):nullptr;
@@ -1594,17 +1680,19 @@ ss(p,kOfxPropLabel,ADR_PLUGIN_LABEL);ss(p,kOfxImageEffectPluginPropGrouping,"Fab
   dropCancelledRequest(i);  // a cancelled request no longer declares the whole shot
   double v[2]={double(t),double(t)};
   if(t>=r[0]&&t<=r[1]&&(i.prepareRequested||(paint_ui::getInt(e,"paint_source_kind")==0&&!untouchedSpanish(e,t)))){
-   const bool wholeShot=i.prepareRequested||i.calculateRequested||i.recoveryState==Instance::Queued||i.recoveryState==Instance::Running;
+   // Repeated frames: the window counts distinct frames around the group's
+   // first frame. Before Detect has compared the shot, it needs the whole shot.
+   const auto entry=shotCadence(i,e,readSettings(i,t),r,false);
+   const bool wholeShot=!entry||i.prepareRequested||i.calculateRequested||i.recoveryState==Instance::Queued||i.recoveryState==Instance::Running;
    const bool windowed=spanishWindow(e,t);
+   auto span=[&](int back,int ahead){const auto&m=entry->map;const auto vr=m.virtualRange();const int vt=m.toVirtual(t);
+    v[0]=std::min(m.toHost(std::max(vr[0],vt-back)),t);v[1]=std::max(m.toHost(std::min(vr[1],vt+ahead)),t);};
    if(wholeShot){v[0]=r[0];v[1]=r[1];}
    else if(nativeScale(in)&&frameCleanCached(e,t,windowed)){
     // A cached automatic frame with Auto Recovery active may still need its
     // immediate +/-1 neighbours if its probability map is not yet on disk.
-    if(!windowed&&readSettings(i,t).mode!=0){v[0]=std::max(r[0],t-1);v[1]=std::min(r[1],t+1);}
-   }else{
-    v[0]=std::max(r[0],t-(windowed?kSpanishBack:kWarmupBack));
-    v[1]=std::min(r[1],t+(windowed?kSpanishAhead:kLookAhead));
-   }
+    if(!windowed&&readSettings(i,t).mode!=0)span(1,1);
+   }else span(windowed?kSpanishBack:kWarmupBack,windowed?kSpanishAhead:kLookAhead);
   }
   {const double now[2]={double(t),double(t)};prop->propSetDoubleN(out,"OfxImageClipPropFrameRange_Original",2,now);}
   return prop->propSetDoubleN(out,"OfxImageClipPropFrameRange_Source",2,v);

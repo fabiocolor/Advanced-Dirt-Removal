@@ -147,6 +147,7 @@ on the left and the plugin controls on the right
 | Control group | Controls |
 | --- | --- |
 | Top | Input encoding, View |
+| Repeated frames | Repeated frames (Off / Every N frames / Detect), Copies per frame, First new frame, Copy tolerance |
 | Detection | Analyse, Remove dark spots, Remove light spots, Sensitivity, Extra sensitivity, Analysis detail, Limit spot size, Largest spot, Extended-range input |
 | Processing | Repair amount, Blend repairs, Blend amount |
 | Safeguards | Motion guard, Shot changes, Shot-change guard, Flash guard |

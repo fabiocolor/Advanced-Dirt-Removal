@@ -18,6 +18,7 @@ void prepareShot(OfxImageEffectHandle e,Instance&i){
   require(!folder.empty()&&!paint_source::fs::exists(paint_source::fs::u8path(folder)),"Preparation needs a new folder");
   Image first(i.source,range[0],e,"preparation source");const int w=first.width(),h=first.height();
   std::string identity;auto c=readControls(i,range[0],identity);const auto settings=readSettings(i,range[0]);if(settings.encoding)c.extended_range=1;
+  require(settings.repeatMode==0,"Preparation: set Repeated frames to Off first");
   paint_source::writeSourceInfo(folder,w,h,number(properties(e),kOfxImageEffectPropFrameRate));
   char error[2048]={};seq=adr_sequence_create(context(),&c,w,h,count,error,sizeof error);require(seq,std::string("Preparation: ")+error);
   std::map<int,std::vector<float>> sources;

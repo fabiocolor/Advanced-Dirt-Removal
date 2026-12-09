@@ -2,6 +2,15 @@
 
 Longer notes for each release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased
+
+Added
+- **Repeated frames** (Off, Every N frames, Detect): cleans footage whose film
+  frames were repeated to reach a higher frame rate, such as 16 or 18 fps film
+  on a 24 fps timeline, in one pass. Each film frame is cleaned once against
+  the neighbouring film frames and every copy gets byte-identical pixels
+  (issue #10).
+
 ## 2.1.1
 
 Fixed
