@@ -13,4 +13,8 @@ CC BY-NC 4.0, for non-commercial use only. See [WEIGHTS_LICENSE](../../WEIGHTS_L
 The weights are versioned per release. A new version gets a new row here and
 in WEIGHTS_LICENSE.
 
+`ringo-r23m.json` records the Ringo recovery model, which a build can bundle
+with `ADR_RECOVERY_MODEL_FILE` (see [BUILD.md](../../docs/BUILD.md)). Its
+weights are not in this repository.
+
 Commercial licensing available — contact Fabio.

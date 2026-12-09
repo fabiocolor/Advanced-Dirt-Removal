@@ -19,6 +19,11 @@ Added
 - **Figue check** in Ringo auto recovery: Figue looks at the restored picture and
   its neighbours and keeps the repair on spots it recognises as dirt, so auto
   recovery cannot give them back. Needs a build with the Figue model.
+- Build option `ADR_RECOVERY_MODEL_FILE` (with `ADR_RECOVERY_MODEL_JSON`) to
+  bundle a newer converted recovery model, such as the Ringo recovery model
+  recorded in `ofx/resources/ringo-r23m.json`, without changing the weights in
+  the repository. The default build still bundles the 2.1.0 weights. See
+  [docs/BUILD.md](docs/BUILD.md).
 
 Changed
 - The bundled recovery model is identified as **Ringo** in the controls and

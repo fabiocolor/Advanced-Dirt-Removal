@@ -103,8 +103,42 @@ configure_file(resources/paint-navigation.lua "${OFX_CONTENTS}/Resources/paint-n
 set_property(TARGET AdvancedDirtRemoval APPEND PROPERTY LINK_DEPENDS "${OFX_CONTENTS}/Resources/paint-navigation.lua")
 # Auto-recovery classifier weights (see tools/convert_recovery_model.py).
 configure_file(../WEIGHTS_LICENSE "${OFX_CONTENTS}/Resources/WEIGHTS_LICENSE.txt" COPYONLY)
-configure_file(resources/recovery-model.bin "${OFX_CONTENTS}/Resources/recovery-model.bin" COPYONLY)
-configure_file(resources/recovery-model.json "${OFX_CONTENTS}/Resources/recovery-model.json" COPYONLY)
+# ADR_RECOVERY_MODEL_FILE bundles another converted model instead of the one in
+# ofx/resources (docs/BUILD.md). Its recovery-model.json comes from
+# ADR_RECOVERY_MODEL_JSON, whose weights_sha256 must match the file, or is
+# generated from the file's SHA-256 and ADR_RECOVERY_MODEL_NAME/_ID.
+set(ADR_RECOVERY_MODEL_FILE "" CACHE FILEPATH "Converted recovery model to bundle instead of ofx/resources/recovery-model.bin")
+set(ADR_RECOVERY_MODEL_JSON "" CACHE FILEPATH "recovery-model.json for ADR_RECOVERY_MODEL_FILE (generated when empty)")
+set(ADR_RECOVERY_MODEL_NAME "" CACHE STRING "model_name written to a generated recovery-model.json")
+set(ADR_RECOVERY_MODEL_ID "" CACHE STRING "model_id written to a generated recovery-model.json")
+if(ADR_RECOVERY_MODEL_FILE)
+  if(NOT EXISTS "${ADR_RECOVERY_MODEL_FILE}")
+    message(FATAL_ERROR "ADR_RECOVERY_MODEL_FILE not found: ${ADR_RECOVERY_MODEL_FILE}")
+  endif()
+  file(SHA256 "${ADR_RECOVERY_MODEL_FILE}" ADR_RECOVERY_MODEL_SHA256)
+  configure_file("${ADR_RECOVERY_MODEL_FILE}" "${OFX_CONTENTS}/Resources/recovery-model.bin" COPYONLY)
+  if(ADR_RECOVERY_MODEL_JSON)
+    file(READ "${ADR_RECOVERY_MODEL_JSON}" ADR_RECOVERY_MODEL_SPEC)
+    string(JSON ADR_RECOVERY_MODEL_SPEC_SHA256 ERROR_VARIABLE ADR_RECOVERY_MODEL_SPEC_ERROR GET "${ADR_RECOVERY_MODEL_SPEC}" weights_sha256)
+    if(NOT ADR_RECOVERY_MODEL_SPEC_SHA256 STREQUAL ADR_RECOVERY_MODEL_SHA256)
+      message(FATAL_ERROR "${ADR_RECOVERY_MODEL_JSON}: weights_sha256 does not match ${ADR_RECOVERY_MODEL_FILE} (${ADR_RECOVERY_MODEL_SHA256})")
+    endif()
+    configure_file("${ADR_RECOVERY_MODEL_JSON}" "${OFX_CONTENTS}/Resources/recovery-model.json" COPYONLY)
+  else()
+    file(CONFIGURE OUTPUT "${OFX_CONTENTS}/Resources/recovery-model.json" @ONLY CONTENT [[{
+  "schema": "ADR_RECOVERY_MODEL_1",
+  "model_name": "@ADR_RECOVERY_MODEL_NAME@",
+  "model_id": "@ADR_RECOVERY_MODEL_ID@",
+  "weights_sha256": "@ADR_RECOVERY_MODEL_SHA256@",
+  "format": "ADRRM001"
+}
+]])
+  endif()
+  message(STATUS "Bundling recovery model ${ADR_RECOVERY_MODEL_FILE} (sha256 ${ADR_RECOVERY_MODEL_SHA256})")
+else()
+  configure_file(resources/recovery-model.bin "${OFX_CONTENTS}/Resources/recovery-model.bin" COPYONLY)
+  configure_file(resources/recovery-model.json "${OFX_CONTENTS}/Resources/recovery-model.json" COPYONLY)
+endif()
 set(ADR_FIGUE_MODEL_FILE "" CACHE FILEPATH "Packed on-device Figue detector and filter resource")
 if(ADR_FIGUE_MODEL_FILE)
   configure_file("${ADR_FIGUE_MODEL_FILE}" "${OFX_CONTENTS}/Resources/figue-model.bin" COPYONLY)
@@ -130,6 +164,8 @@ if(ADR_BUILD_TESTS)
   target_include_directories(adr_ofx_contract PRIVATE vendor/openfx/include)
   target_link_libraries(adr_ofx_contract PRIVATE adr_engine_static ${CMAKE_DL_LIBS})  # dladdr, as the plugin
   target_compile_definitions(adr_ofx_contract PRIVATE ${ADR_VERSION_DEFS})
+  # The contract test classifies with the model the bundle carries.
+  target_compile_definitions(adr_ofx_contract PRIVATE ADR_TEST_RECOVERY_MODEL="${OFX_CONTENTS}/Resources/recovery-model.bin")
   if(APPLE)
     target_sources(adr_ofx_contract PRIVATE src/host_metal.mm src/recovery_feedback_mac.mm)
     target_compile_definitions(adr_ofx_contract PRIVATE ADR_HOST_METAL_TRANSPORT=1)
