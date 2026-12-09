@@ -65,6 +65,7 @@ list(FILTER ADR_STAGE_SOURCES INCLUDE REGEX "${ADR_STAGE_REGEX}")
 set(ADR_SOURCES
     src/api.cpp
     src/controls.cpp
+    src/finish.cpp
     src/rcpss.cpp
     src/gpu/device.cpp
     ${ADR_STAGE_SOURCES}

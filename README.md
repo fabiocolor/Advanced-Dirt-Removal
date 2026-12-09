@@ -155,6 +155,24 @@ on the left and the plugin controls on the right
 | Cleaning defaults (Resolve) | Save as my default, Load my default, Use factory settings |
 | View options | Difference threshold, Red difference intensity, Red highlight opacity, Grayscale background, Difference gain, High frequency sigma, High frequency gain |
 
+## Command line
+
+`adr` runs the same cleaning without an OFX host, for scripts, render farms
+and agents. It reads DPX and OpenEXR sequences, takes every plugin control by
+name, supports auto recovery and manual masks (including Spanish dirt removal
+from boxes drawn per frame), writes to a separate folder and reports what it
+did as JSON. Its frames are identical to the plugin's.
+
+```sh
+adr clean -i /scans/reel1 -o /out/reel1 --frames 1001-1100 \
+    --encoding cineon_log --sensitivity 0.85 --auto-recovery on --json run.json
+adr clean -i /scans/reel1 -o /out/reel1 --frames 1004-1006 \
+    --mask-mode spanish --boxes boxes.json
+```
+
+It is built with the plugin (`build/cli/adr`). See [docs/CLI.md](docs/CLI.md)
+for every option, the JSON summary and the exit codes.
+
 ## Limits
 
 - Very fast motion can look like dirt. Raise **Motion guard**, use auto

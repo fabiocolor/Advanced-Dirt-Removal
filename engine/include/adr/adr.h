@@ -121,6 +121,75 @@ ADR_API int adr_recovery_frame(adr_recovery* recovery, const float* prev, const 
 ADR_API int adr_recovery_classify(adr_recovery* recovery, const unsigned char* crops, int count, float* probabilities,
                                   char* error, int error_bytes);
 
+/* ---- Finishing: input encoding, masks, the auto-recovery matte and views ----
+ * What the OFX plugin does with the engine's picture before delivering it,
+ * available to any host (the command-line tool uses it). CPU only; nothing here
+ * changes how dirt is detected or repaired, and a host that only wants the
+ * cleaned frame never needs it. Frames are top-down, tightly packed float32 RGB
+ * (width*3 values per row); per-pixel planes hold width*height values, top-down. */
+
+/* Cineon log (black 95, white 685, film gamma 0.6; values are code/1023) to linear,
+ * for each of count samples. Push linear frames to the engine for Cineon scans. */
+ADR_API void adr_cineon_to_linear(const float* log_values, float* linear, size_t count);
+/* The engine's change, converted back to log and added to the original log values:
+ * exactly the source sample wherever the cleaned linear value equals the source's. */
+ADR_API void adr_cineon_delta(const float* source_log, const float* cleaned_linear, float* output, size_t count);
+
+/* The previous and next source frames that score frame f for auto recovery: its
+ * neighbours, mirrored inside the shot [first, last] at its ends. */
+ADR_API void adr_recovery_neighbours(int f, int first, int last, int* previous, int* next);
+/* Auto-recovery matte from an adr_recovery_frame probability map: 1 where a spot's
+ * probability reaches confidence (clamped to 0.5..0.99; plugin default 0.8), else 0. */
+ADR_API void adr_recovery_matte(const unsigned char* probability, size_t count, double confidence,
+                                unsigned char* matte);
+
+/* Mask modes: Recovery keeps the repair except where the mask (or the auto-recovery
+ * matte) gives the original back; Spanish dirt removal applies the repair only
+ * inside the mask (manual, frame-by-frame cleaning). */
+enum { ADR_MASK_RECOVERY = 0, ADR_MASK_SPANISH = 1 };
+enum { ADR_VIEW_RESTORED = 0, ADR_VIEW_RED_DIFFERENCE = 1, ADR_VIEW_TRUE_DIFFERENCE = 2, ADR_VIEW_RECOVERY_MATTE = 3 };
+typedef struct adr_finish_settings {
+  int32_t mask_mode;           /* ADR_MASK_RECOVERY (default) or ADR_MASK_SPANISH */
+  int32_t view;                /* ADR_VIEW_*; default restored */
+  double difference_threshold; /* Red difference: percent, 0..100, 0.1 */
+  double red_intensity;        /* 0..100, 8 */
+  double red_opacity;          /* 0..1, 0.85 */
+  double gray_background;      /* 0..1, 1 */
+  double difference_gain;      /* True difference: 0..100, 4 */
+} adr_finish_settings;
+ADR_API void adr_finish_settings_default(adr_finish_settings* settings);
+
+/* Per-pixel masks for one frame. Every plane is optional (NULL = absent).
+ *   recovery_matte  0/1 from adr_recovery_matte (Recovery mode only)
+ *   coverage        mask coverage 0..1 (a mask image's alpha; see adr_mask_planes)
+ *   colour          stroke colour where covered: 1 white gives the original back,
+ *                   0 black keeps the repair over the auto matte (NULL: all white)
+ *   paint_value     painted strokes: amount painted, 0..1, premultiplied by touched
+ *   paint_touched   how much any stroke, paint or erase, covers the pixel
+ * Per pixel, with A the matte, m coverage, s colour, P paint value, T touched:
+ *   Recovery: gate = 1 - (A ? A(1-m)(1-T) + s m(1-T) + P : m(1-T) + P)
+ *   Spanish:  gate = m(1-T) + P
+ *   output  = source + (cleaned - source) * clamp(gate, 0, 1); exactly cleaned at 1
+ *             and exactly the source at 0; then the chosen view. */
+typedef struct adr_masks {
+  const unsigned char* recovery_matte;
+  const float* coverage;
+  const float* colour;
+  const float* paint_value;
+  const float* paint_touched;
+} adr_masks;
+/* A mask image (top-down, channels 1, 3 or 4 interleaved, float) as coverage and colour planes
+ * for a width x height frame: one channel or RGB use the first channel as coverage; RGBA uses
+ * alpha as coverage and red/alpha as colour. A mask of another size is mapped by position.
+ * colour may be NULL. Returns 0, or -1 with error. */
+ADR_API int adr_mask_planes(const float* mask, int mask_width, int mask_height, int channels, int width, int height,
+                            float* coverage, float* colour, char* error, int error_bytes);
+/* source: the frame as delivered (input encoding); cleaned: the engine's frame in the same
+ * encoding (after adr_cineon_delta for Cineon). output may not alias the inputs.
+ * Returns 0, or -1 with error (also for Spanish dirt removal with a recovery matte). */
+ADR_API int adr_finish_frame(const adr_finish_settings* settings, const float* source, const float* cleaned, int width,
+                             int height, const adr_masks* masks, float* output, char* error, int error_bytes);
+
 /* ---- Development API: run one stage on host arrays. ---- */
 enum { ADR_U8 = 0, ADR_I8 = 1, ADR_I16 = 2, ADR_U16 = 3, ADR_I32 = 4, ADR_F32 = 5 };
 typedef struct adr_array {
