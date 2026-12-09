@@ -14,7 +14,8 @@ For every GPU backend this build can open (CUDA, OpenCL, Metal):
       --crop /scans/dpx_crop --out /tmp/adr-gpu [--reference cpu_reference.json]
 
 Writes OUT/gpu_check.json and OUT/gpu_check.md. Exit code 0 when every parity case
-is identical (and matches the reference where one is given).
+is identical or close to the plugin (parity.py), and adr's hashes match the
+reference where one is given.
 """
 import argparse
 import json
@@ -95,12 +96,13 @@ def main():
             cases = []
             for r in results:
                 c = {"case": r["case"], "result": r["result"], "frames": len(r["frames"]),
-                     "cli_seconds": r.get("cli_seconds"), "plugin_seconds": r.get("plugin_seconds")}
+                     "cli_seconds": r.get("cli_seconds"), "plugin_seconds": r.get("plugin_seconds"),
+                     "max_difference_codes": r.get("max_difference_codes")}
                 ref = reference.get(r["case"])
                 if ref and "hashes" in r:
                     c["matches_cpu_reference"] = all(ref.get(f) == h["cli"] for f, h in r["hashes"].items())
                     ok &= c["matches_cpu_reference"]
-                ok &= r["result"] == "identical"
+                ok &= r["result"] in ("identical", "close")
                 cases.append(c)
             report["parity"][backend] = {"exit": p.returncode, "seconds": round(secs), "cases": cases,
                                          "log_tail": (p.stdout + p.stderr)[-1500:]}
@@ -163,7 +165,8 @@ def main():
             md.write(f"## Parity, {b}\n\n| Case | Frames | adr vs plugin | vs CPU reference |\n| --- | --- | --- | --- |\n")
             for c in pr["cases"]:
                 ref = {True: "identical", False: "DIFFERENT"}.get(c.get("matches_cpu_reference"), "n/a")
-                md.write(f"| {c['case']} | {c['frames']} | {c['result']} | {ref} |\n")
+                diff = f" (max {c['max_difference_codes']:.2g} of a 10-bit code)" if c.get("max_difference_codes") is not None else ""
+                md.write(f"| {c['case']} | {c['frames']} | {c['result']}{diff} | {ref} |\n")
             md.write("\n")
         for b, sp in report["speed"].items():
             md.write(f"## Speed, {b}\n\n| Run | Frames | Wall s | Frames/s (wall) | Frames/s (render) | Stage means (ms) |\n| --- | --- | --- | --- | --- | --- |\n")

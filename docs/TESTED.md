@@ -15,8 +15,14 @@ checked against the plugin built from the same source: for every case below,
 the frames were rendered by `adr` and by the plugin binary loaded into a
 minimal OFX host (`cli/tests/plugin_parity_host.cpp`, as Nuke or, for the
 painted cases, as DaVinci Resolve), and the SHA-256 of every delivered float32
-RGB frame was compared. **Every frame of every case is bit-identical**; no
-tolerance is needed.
+RGB frame was compared. **Without Cineon log, every frame is bit-identical.**
+With Cineon log the tool converts the repair back to log in single precision
+(four times faster than the plugin's double precision), so those frames were
+compared sample by sample instead: **no sample is more than 0.0006 of a 10-bit
+code from the plugin's**, and at most 30 of the 12 million samples of a frame
+round to the neighbouring 10-bit code (the rest give the same code). Earlier,
+with the plugin's double-precision conversion, these cases were bit-identical
+too.
 
 Linux x86-64 (Ubuntu 24.04, 6 CPU threads, CPU backend), with
 `cli/tests/parity.py`. Footage, read-only copies of real film scans:
@@ -31,20 +37,20 @@ Linux x86-64 (Ubuntu 24.04, 6 CPU threads, CPU backend), with
 | Case | Frames | Controls and masks | Result |
 | --- | --- | --- | --- |
 | DPX defaults | 4 | defaults | identical 4/4 |
-| DPX Cineon | 4 | Cineon log, sensitivity 0.9 | identical 4/4 |
+| DPX Cineon | 4 | Cineon log, sensitivity 0.9 | close 4/4: max 0.0003 code, 20–28 samples per frame on another 10-bit code |
 | DPX every control | 4 | RGB, light spots off, sensitivity 0.9, extra sensitivity, analysis detail 0.3, spot limit 40, repair 1.5, blend off, motion guard 0.5, shot changes Skip, shot guard 0.5, flash guard | identical 4/4 |
-| DPX Cineon dark only | 4 | Cineon, light spots off, motion guard 0.1, shot changes Off, blend 0.8 | identical 4/4 |
-| DPX seek | 2 (frames 3 and 16) | Cineon; two separate passes, as after a seek | identical 2/2 |
+| DPX Cineon dark only | 4 | Cineon, light spots off, motion guard 0.1, shot changes Off, blend 0.8 | close 4/4: max 0.0001 code |
+| DPX seek | 2 (frames 3 and 16) | Cineon; two separate passes, as after a seek | close 2/2: max 0.0001 code |
 | DPX clip start | 3 (frames 1–3) | warmup from the first frame of the clip | identical 3/3 |
 | DPX Red difference | 2 | threshold 0.2, intensity 12, opacity 0.6, background 0.5 | identical 2/2 |
 | DPX True difference | 2 | gain 10 | identical 2/2 |
-| DPX Spanish, boxes | 4 | Spanish dirt removal, Cineon; 2 boxes (one soft) on frame 5, a box at 75 % opacity and a brush stroke on frame 6; Resolve painting route | identical 4/4; frames 4 and 7 unchanged |
-| DPX Recovery, boxes | 4 | Recovery, Cineon, the same boxes; Resolve painting route | identical 4/4 |
+| DPX Spanish, boxes | 4 | Spanish dirt removal, Cineon; 2 boxes (one soft) on frame 5, a box at 75 % opacity and a brush stroke on frame 6; Resolve painting route | identical 2/4 (frames 4 and 7, unchanged), close 2/4: max 0.0001 code |
+| DPX Recovery, boxes | 4 | Recovery, Cineon, the same boxes; Resolve painting route | close 4/4: max 0.0003 code |
 | DPX Spanish, mask sequence | 4 | Spanish dirt removal; soft elliptical PGM masks on frames 5 and 6; Mask input route | identical 4/4; frames 4 and 7 unchanged |
 | EXR defaults | 3 | defaults | identical 3/3 |
-| EXR every control | 2 | as DPX every control, plus Cineon | identical 2/2 |
+| EXR every control | 2 | as DPX every control, plus Cineon | close 2/2: max 0.0006 code |
 | Crop auto recovery | 2 | auto recovery, confidence 0.8 | identical 2/2 (73 and 299 spots scored) |
-| Crop auto recovery, Cineon | 2 | auto recovery, Cineon, confidence 0.95 | identical 2/2 |
+| Crop auto recovery, Cineon | 2 | auto recovery, Cineon, confidence 0.95 | close 2/2: max 0.0001 code |
 | Crop auto-recovery matte | 1 | auto recovery, View: Auto recovery matte | identical 1/1 |
 | Crop auto recovery + RGBA mask | 2 | auto recovery; an RGBA mask (OpenEXR) with a white area (original back) and a black area (keep the repair over the matte) | identical 2/2 |
 
@@ -64,7 +70,9 @@ Also checked:
   Spanish dirt removal with auto recovery and a missing recovery model are
   refused with the documented exit codes (4, 4, 2, 3, 2, 5) and a JSON error;
   `--dry-run` writes nothing.
-- **The plugin is unchanged**: no plugin source changed. The engine gains
+- **The plugin is unchanged**: no plugin source changed, and the plugin
+  binary's code and data are byte-identical with and without the tool's
+  faster Cineon conversion (only the build timestamp differs). The engine gains
   `engine/src/finish.cpp`, a copy of the plugin's finishing code (Cineon
   conversion, masks, recovery matte, views) for the tool; the plugin binary
   does not link it and keeps its own.
@@ -74,27 +82,32 @@ cases and the OFX contract test) passes with the tool in the build.
 
 **GPU backends.** The same 17 cases were run on CUDA and OpenCL with
 `cli/tests/gpu_check.py`, from a portable Linux build (manylinux_2_28, CUDA and
-OpenCL loaded at run time): on an NVIDIA RTX A4000 (driver 615.78, 16 CPU
-threads) all 17 cases, and on an NVIDIA RTX 3090 (driver 595.84) the four crop
-auto-recovery cases. On both backends and both GPUs, `adr` and the plugin give
-**identical** frames, and the hashes equal the CPU results above.
+OpenCL loaded at run time), on an NVIDIA GeForce RTX 3090 (driver 595.84, 32
+CPU threads): on both backends the results are as on the CPU (10 cases
+identical, the 7 Cineon cases close, with the same largest differences), and
+every frame from `adr` has the same SHA-256 as on the CPU. With the plugin's
+double-precision Cineon conversion, all 17 cases were also bit-identical on
+CUDA and OpenCL on an NVIDIA RTX A4000 (driver 615.78).
 
-Speed on the RTX A4000, 2368×1712 frames (frames per second for the whole run,
+Speed on the RTX 3090, 2368×1712 frames (frames per second for the whole run,
 reading and writing included; the plugin figure is the same frames through the
-minimal OFX host, one frame at a time):
+minimal OFX host on the same machine, one frame at a time):
 
 | Run | CUDA | OpenCL | Plugin, CUDA |
 | --- | --- | --- | --- |
-| DPX defaults | 9.4 | 9.1 | 3.2 |
-| DPX defaults, `--no-hash` | 12.5 | 12.4 | |
-| DPX Cineon | 5.3 | 5.1 | 2.1 |
-| DPX Cineon, auto recovery | 0.27 | 0.25 | |
-| EXR defaults | 8.2 | 7.9 | |
+| DPX defaults | 12.1 | 11.5 | 3.4 |
+| DPX defaults, `--no-hash` | 13.2 | 13.9 | |
+| DPX Cineon | 9.3 | 10.1 | 2.3 |
+| DPX Cineon, auto recovery | 0.28 | 0.34 | |
+| EXR defaults | 8.6 | 10.5 | |
 
-The engine takes about 45 ms per frame; the rest is reading, Cineon
-conversion, hashing and writing, which overlap on worker threads. Auto
-recovery takes about 3.5 s per full frame on the GPU (28 minutes on the CPU).
-Peak GPU memory: 1.1 GB, 1.6 GB with auto recovery.
+The engine takes 25–40 ms per frame; the rest is reading, Cineon conversion,
+hashing and writing, which overlap on worker threads. The single-precision
+Cineon conversion made Cineon cost about a quarter of the defaults' speed
+instead of almost half (on the A4000 before it: 5.3 frames per second against
+9.4, and 2.5 times the plugin's speed; now 4 times). Auto recovery takes about
+3 s per full frame on the GPU (28 minutes on the CPU). Peak GPU memory: 1.1 GB,
+1.6 GB with auto recovery.
 
 Not tested yet: the tool on Metal, and macOS and Windows builds of the tool.
 

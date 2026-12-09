@@ -3,8 +3,10 @@
 
 For every case, the same frames are cleaned twice: by `adr` and by the built
 plugin binary loaded into a minimal OFX host (`adr_plugin_parity`). Both report
-the SHA-256 of every delivered float32 RGB frame; the case passes when every
-frame's hash is identical.
+the SHA-256 of every delivered float32 RGB frame. A case is "identical" when
+every frame's hash is the same. Otherwise both sides' float frames are
+compared sample by sample; the case is "close" when no sample differs by more
+than --tolerance (in 10-bit codes, default 0.01), else "DIFFERENT".
 
   python3 cli/tests/parity.py --build build --dpx /scans/dpx --exr /scans/exr \
       --crop /scans/dpx_crop --out /tmp/adr-parity [--cases name,name] [--backend cpu]
@@ -78,6 +80,71 @@ def ellipse_mask(w, h, cx, cy, rx, ry, soft=0.15):
     return px
 
 
+def read_float_exr(path):
+    """RGB float32 samples, top-down and interleaved, of an uncompressed float OpenEXR."""
+    data = open(path, "rb").read()
+    pos, channels, window = 8, [], None
+    while data[pos] != 0:
+        end = data.index(b"\0", pos)
+        name = data[pos:end].decode()
+        tend = data.index(b"\0", end + 1)
+        size = struct.unpack_from("<i", data, tend + 1)[0]
+        value = data[tend + 5:tend + 5 + size]
+        if name == "channels":
+            q = 0
+            while value[q] != 0:
+                e = value.index(b"\0", q)
+                channels.append((value[q:e].decode(), struct.unpack_from("<i", value, e + 1)[0]))
+                q = e + 17
+        elif name == "dataWindow":
+            window = struct.unpack("<4i", value)
+        elif name == "compression" and value[0] != 0:
+            raise ValueError(f"{path}: compressed")
+        pos = tend + 5 + size
+    if any(t != 2 for _, t in channels):
+        raise ValueError(f"{path}: not float")
+    w, h = window[2] - window[0] + 1, window[3] - window[1] + 1
+    pos += 1 + 8 * h
+    order = [c for c, _ in channels]
+    plane = {}
+    rows = {c: [] for c in order}
+    for _ in range(h):
+        pos += 8
+        for c in order:
+            rows[c].append(data[pos:pos + 4 * w])
+            pos += 4 * w
+    for c in order:
+        plane[c] = b"".join(rows[c])
+    return w, h, [plane["R"], plane["G"], plane["B"]]
+
+
+def compare_frames(exr_path, dump_path):
+    """Largest difference (10-bit codes), differing samples and samples whose 10-bit code differs."""
+    w, h, planes = read_float_exr(exr_path)
+    dump = open(dump_path, "rb").read()
+    try:
+        import numpy as np
+        a = np.stack([np.frombuffer(p, "<f4") for p in planes], axis=1).ravel().astype(np.float64)
+        b = np.frombuffer(dump, "<f4").astype(np.float64)
+        d = np.abs(a - b)
+        return float(np.nanmax(d) * 1023), int(np.count_nonzero(a != b)), int(np.count_nonzero(np.rint(a * 1023) != np.rint(b * 1023)))
+    except ImportError:
+        from array import array
+        cli = [array("f", p) for p in planes]
+        ref = array("f", dump)
+        if sys.byteorder != "little":
+            for x in cli + [ref]:
+                x.byteswap()
+        worst, differ, codes = 0.0, 0, 0
+        for k in range(len(ref)):
+            x, y = cli[k % 3][k // 3], ref[k]
+            if x != y:
+                differ += 1
+                worst = max(worst, abs(x - y))
+                codes += round(x * 1023) != round(y * 1023)
+        return worst * 1023, differ, codes
+
+
 def run(cmd, env):
     t0 = time.time()
     p = subprocess.run(cmd, capture_output=True, text=True, env=env)
@@ -93,6 +160,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--cases", default="")
     ap.add_argument("--backend", default="cpu")
+    ap.add_argument("--tolerance", type=float, default=0.01, help="largest difference allowed, in 10-bit codes")
     a = ap.parse_args()
     adr = os.path.join(a.build, "cli", "adr")
     host = os.path.join(a.build, "cli", "adr_plugin_parity")
@@ -218,8 +286,11 @@ def main():
             continue
         cli_json = json.load(open(summary))
         cli_hash = {f["frame"]: f.get("output_sha256") for f in cli_json["frames"]}
+        dumps = os.path.join(out, "plugin-frames")
+        os.makedirs(dumps, exist_ok=True)
         hostcmd = [host, "--plugin", plugin, "--input", case["input"], "--clip", case["clip"], "--frames", frames,
-                   "--host", case.get("host", "nuke"), "--recovery-folder", os.path.join(out, "plugin-mattes")] + sets
+                   "--host", case.get("host", "nuke"), "--recovery-folder", os.path.join(out, "plugin-mattes"),
+                   "--dump", dumps] + sets
         hostcmd += case.get("hostargs", [])
         if case.get("strokes"):
             hostcmd += ["--paint", os.path.join(out, "strokes.txt")]
@@ -232,24 +303,57 @@ def main():
             continue
         plug_hash = {f["frame"]: f["output_sha256"] for f in json.loads(q.stdout)["frames"]}
         same = [f for f in case["frames"] if cli_hash.get(f) == plug_hash.get(f)]
+        result = "identical" if len(same) == len(case["frames"]) else "DIFFERENT"
+        if result != "identical":
+            # Measure the difference: the same frames again from adr as float OpenEXR.
+            floats = os.path.join(out, "float-frames")
+            fsummary = os.path.join(out, "cli-float.json")
+            fcli = list(cli)
+            if "--export-strokes" in fcli:
+                k = fcli.index("--export-strokes")
+                del fcli[k:k + 2]
+            fcli[fcli.index("-o") + 1] = floats
+            fcli[fcli.index("--json") + 1] = fsummary
+            fcli += ["--format", "exr", "--exr-type", "float", "--exr-compression", "none"]
+            fp, _ = run(fcli, env)
+            diffs = {}
+            if fp.returncode == 0:
+                for fr in json.load(open(fsummary))["frames"]:
+                    if fr.get("output_sha256") != cli_hash.get(fr["frame"]):
+                        diffs = None
+                        break
+                    worst, differ, codes = compare_frames(fr["output"], os.path.join(dumps, f"plugin-{fr['frame']}.f32"))
+                    diffs[str(fr["frame"])] = dict(max_codes=worst, differing_samples=differ, differing_10bit_codes=codes)
+            if diffs:
+                worst = max(d["max_codes"] for d in diffs.values())
+                record.update(differences=diffs, max_difference_codes=worst)
+                if worst <= a.tolerance:
+                    result = "close"
+        for name_ in os.listdir(dumps):
+            os.remove(os.path.join(dumps, name_))
         record.update(
             identical=len(same), total=len(case["frames"]),
-            result="identical" if len(same) == len(case["frames"]) else "DIFFERENT",
+            result=result,
             hashes={str(f): dict(cli=cli_hash.get(f), plugin=plug_hash.get(f)) for f in case["frames"]},
             stats={str(f["frame"]): {k: f.get(k) for k in ("route", "changed_pixels", "repaired_pixels", "mask_pixels", "spots_scored", "recovery_matte_pixels")}
                    for f in cli_json["frames"]},
             backend=cli_json.get("backend"))
         results.append(record)
-        print(f"{name}: {record['result']} ({len(same)}/{len(case['frames'])} frames), cli {cli_s:.0f}s, plugin {host_s:.0f}s", flush=True)
+        worst = f", max {record['max_difference_codes']:.2g} codes" if "max_difference_codes" in record else ""
+        print(f"{name}: {record['result']} ({len(same)}/{len(case['frames'])} frames identical{worst}), cli {cli_s:.0f}s, plugin {host_s:.0f}s", flush=True)
         json.dump(results, open(os.path.join(a.out, "parity.json"), "w"), indent=1)
     json.dump(results, open(os.path.join(a.out, "parity.json"), "w"), indent=1)
     with open(os.path.join(a.out, "parity.md"), "w") as md:
         md.write("| Case | Frames | Controls | Result |\n| --- | --- | --- | --- |\n")
         for r in results:
             ctl = ", ".join(f"{k}={v}" for k, v in r["controls"].items()) or "defaults"
-            md.write(f"| {r['case']} | {len(r['frames'])} | {ctl} | {r['result']}" + (f" ({r['identical']}/{r['total']})" if "identical" in r else "") + " |\n")
-    bad = [r for r in results if r["result"] != "identical"]
-    print(f"{len(results) - len(bad)}/{len(results)} cases identical")
+            detail = f" ({r['identical']}/{r['total']} identical" if "identical" in r else ""
+            if "max_difference_codes" in r:
+                detail += f", max {r['max_difference_codes']:.2g} of a 10-bit code"
+            md.write(f"| {r['case']} | {len(r['frames'])} | {ctl} | {r['result']}" + (detail + ")" if detail else "") + " |\n")
+    bad = [r for r in results if r["result"] not in ("identical", "close")]
+    close = [r for r in results if r["result"] == "close"]
+    print(f"{len(results) - len(bad) - len(close)}/{len(results)} cases identical, {len(close)} close (within {a.tolerance} of a 10-bit code)")
     return 1 if bad else 0
 
 

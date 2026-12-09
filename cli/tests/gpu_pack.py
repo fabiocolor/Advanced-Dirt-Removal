@@ -6,7 +6,8 @@
 --build: a Linux build with CUDA and OpenCL (installers/linux/build_portable.sh options plus
 ADR_BUILD_CLI), holding cli/adr, cli/adr_plugin_parity and the plugin bundle.
 --reference: one or more parity.json files from cli/tests/parity.py on another backend (usually
-the CPU); their identical cases become the reference hashes the GPU frames must match.
+the CPU); adr's hashes in their identical and close cases become the reference the GPU frames
+must match.
 
 Inside the ZIP, run.py finds dpx/, exr/ and crop/ footage folders under $CWC_INPUT_DIR (or
 --input) and writes gpu_check.json/.md and the parity tables to $CWC_OUTPUT_DIR (or --output).
@@ -46,8 +47,8 @@ def main():
     reference = {}
     for path in a.reference:
         for r in json.load(open(path)):
-            if r.get("result") == "identical":
-                reference[r["case"]] = {f: h["plugin"] for f, h in r["hashes"].items()}
+            if r.get("result") in ("identical", "close"):
+                reference[r["case"]] = {f: h["cli"] for f, h in r["hashes"].items()}
     with zipfile.ZipFile(a.out, "w", zipfile.ZIP_DEFLATED) as z:
         for arc, src in sorted(files.items()):
             info = zipfile.ZipInfo.from_file(src, arc)

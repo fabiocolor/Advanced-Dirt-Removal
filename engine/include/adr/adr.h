@@ -131,7 +131,9 @@ ADR_API int adr_recovery_classify(adr_recovery* recovery, const unsigned char* c
  * for each of count samples. Push linear frames to the engine for Cineon scans. */
 ADR_API void adr_cineon_to_linear(const float* log_values, float* linear, size_t count);
 /* The engine's change, converted back to log and added to the original log values:
- * exactly the source sample wherever the cleaned linear value equals the source's. */
+ * exactly the source sample wherever the cleaned linear value equals the source's.
+ * adr_cineon_to_linear is exact for integer codes (8, 10, 12 and 16 bits); the way
+ * back to log uses single precision, within 0.001 of a 10-bit code of exact maths. */
 ADR_API void adr_cineon_delta(const float* source_log, const float* cleaned_linear, float* output, size_t count);
 
 /* The previous and next source frames that score frame f for auto recovery: its

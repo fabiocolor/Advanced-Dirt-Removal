@@ -161,7 +161,8 @@ on the left and the plugin controls on the right
 and agents. It reads DPX and OpenEXR sequences, takes every plugin control by
 name, supports auto recovery and manual masks (including Spanish dirt removal
 from boxes drawn per frame), writes to a separate folder and reports what it
-did as JSON. Its frames are identical to the plugin's.
+did as JSON. Its frames are identical to the plugin's (with Cineon log,
+within 0.001 of a 10-bit code).
 
 ```sh
 adr clean -i /scans/reel1 -o /out/reel1 --frames 1001-1100 \
