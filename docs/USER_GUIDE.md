@@ -168,8 +168,8 @@ has no alpha), so a Mask Paint, Magic Mask, roto shape or plain alpha all work.
 
 ### Auto recovery
 
-A small neural network looks at every spot the effect repaired and gives it a
-probability of being real picture detail. Spots at or above **Confidence** are
+Ringo is the model behind **Ringo auto recovery**. It looks at every spot the
+effect repaired and estimates the probability that it is real picture detail. Spots at or above **Confidence** are
 given back. It gets a lot right, but only up to a point: some real detail stays
 repaired and some dirt comes back. Check the matte and paint over the mistakes.
 The model's weights are under CC BY-NC 4.0, not the MIT licence of the code
@@ -214,6 +214,20 @@ painting is fast. Spanish dirt removal does not use auto recovery. In Resolve,
 auto recovery pauses while Spanish is selected and returns when you switch back
 to Recovery; in other hosts, turn Auto recovery off first. With nothing painted,
 Spanish dirt removal leaves the picture untouched.
+
+**Figue brushes in Resolve.** Under **Paint**, select **Spanish dirt removal**
+and **Clean this clip**. Open **Figue brushes**, choose the shot's
+`.adrpaint.txt` file exported by Figue, and click **Import Figue brushes**.
+Figue finds candidate dirt and ADR turns the exported detections into editable
+rectangles on their individual frames. Use **Frame offset** if the export's
+frame numbering differs from ADR's source frame numbering. ADR keeps existing
+strokes and **Undo paint** reverses the import in one step. Use **Show strokes**
+and **Next stroke** to check, resize, disable or delete individual brushes.
+The project saves the brushes so it can render without the import file.
+
+Use **High frequency** while you paint or review Figue brushes. It makes fine
+detail and residual dirt easier to see. Switch to **Restored** to check the
+cleaned image and before exporting.
 
 ## Views
 

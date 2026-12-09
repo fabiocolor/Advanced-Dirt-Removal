@@ -21,6 +21,7 @@
 #include <limits>
 #include <map>
 #include <tuple>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iterator>
@@ -621,7 +622,7 @@ const Extra extras[]={
  {"recovery_calculate","Calculate recovery","Calculate the auto-recovery matte for the whole shot. Progress is shown during calculation; click again to cancel. Valid saved mattes are reused.","auto_recovery_group",ExtraButton,0,0,0},
  {"recovery_status","Calculation","Status and timing of this instance's whole-shot recovery calculation.","auto_recovery_group",ExtraString,0,0,0},
  {"recovery_request","Recovery request","Internal: changed by Calculate recovery so the host renders again.","auto_recovery_group",ExtraInt,0,0,1000000},
- {"auto_recovery","Auto recovery","On: give back repaired spots the model judges to be real picture detail. The matte is calculated once per shot and cleaning settings, and recalculated automatically when Input encoding or any cleaning control changes (Calculate recovery does the whole shot at once).","auto_recovery_group",ExtraChoice,0,0,1,recoveryModeChoices,2},
+ {"auto_recovery","Ringo auto recovery","On: use Ringo to give back repaired spots the model judges to be real picture detail. The matte is calculated once per shot and cleaning settings, and recalculated automatically when Input encoding or any cleaning control changes (Calculate recovery does the whole shot at once).","auto_recovery_group",ExtraChoice,0,0,1,recoveryModeChoices,2},
  {"recovery_confidence","Confidence","Give back only spots the model is at least this sure were real picture detail. Higher gives back less.","auto_recovery_group",ExtraDouble,.8,.5,.99},
  {"recovery_folder","Matte folder","Where calculated mattes are stored. Empty: the user's application data folder.","auto_recovery_group",ExtraString,0,0,0},
  {"cleaning_profiles","Saved cleaning configurations","Internal: independent Automatic/Recovery and Spanish cleaning settings.","auto_recovery_group",ExtraString,0,0,0},
@@ -629,7 +630,7 @@ const Extra extras[]={
  {"cleaning_default_load","Load my default","Load this user's saved cleaning settings for the selected method into this node. Other mode settings and shared controls are kept.","cleaning_defaults_group",ExtraButton,0,0,0},
  {"cleaning_default_factory","Use factory settings","Restore the selected method's factory cleaning settings in this node. Saved user defaults are kept; use Save as my default to replace them.","cleaning_defaults_group",ExtraButton,0,0,0},
  {"cleaning_default_status","Defaults","Feedback for the selected method's user defaults.","cleaning_defaults_group",ExtraString,0,0,0},
- {"view","View","Restored: the result. Red difference: grey picture with every repair in red. True difference: the change, amplified. Auto recovery matte: where auto recovery gives back the original. High frequency: fine detail of the result (picture minus a Gaussian blur) around 0.5 grey, for checking repairs.",nullptr,ExtraChoice,0,0,kViewChoices-1,viewChoices,kViewChoices},
+ {"view","View","Restored: the result. Red difference: grey picture with every repair in red. True difference: the change, amplified. Auto recovery matte: where auto recovery gives back the original. High frequency: check fine detail and residual dirt while painting in Spanish dirt removal. Shows the result minus a Gaussian blur around 0.5 grey.",nullptr,ExtraChoice,0,0,kViewChoices-1,viewChoices,kViewChoices},
  {"difference_threshold","Difference threshold (%)","Red difference: changes smaller than this are not shown in red. The engine moves unrepaired pixels by less than one 10-bit code, so 0.1% shows only real repairs.","view_group",ExtraDouble,.1,0,100},
  {"red_intensity","Red difference intensity","Brightness of the red highlights.","view_group",ExtraDouble,8,0,100},
  {"red_opacity","Red highlight opacity","Opacity of the red highlights.","view_group",ExtraDouble,.85,0,1},
@@ -667,7 +668,7 @@ void defineExtraParam(OfxParamSetHandle ps,const Extra&x,const char*parent,const
   }
 }
 void defineExtraParams(OfxParamSetHandle ps,const char*group){
- if(group){OfxPropertySetHandle p;check(params->paramDefine(ps,kOfxParamTypeGroup,group,&p),"define group");ss(p,kOfxPropLabel,!std::strcmp(group,"auto_recovery_group")?"Recovery":"View options");si(p,kOfxParamPropGroupOpen,!std::strcmp(group,"auto_recovery_group"));}
+ if(group){OfxPropertySetHandle p;check(params->paramDefine(ps,kOfxParamTypeGroup,group,&p),"define group");ss(p,kOfxPropLabel,!std::strcmp(group,"auto_recovery_group")?"Ringo auto recovery":"View options");si(p,kOfxParamPropGroupOpen,!std::strcmp(group,"auto_recovery_group"));}
  for(auto&x:extras){const bool top=!x.group;if(group?(top||std::strcmp(x.group,group)):!top)continue;defineExtraParam(ps,x,x.group);}
 }
 void defineUserDefaults(OfxParamSetHandle ps,const char*parent=nullptr){
@@ -691,6 +692,7 @@ void definePages(OfxParamSetHandle ps,bool paintHost){
  const std::vector<std::string> paintPage={
   "mask_mode","paint","paint_outlines","paint_tool","paint_shape","paint_size","paint_softness","paint_undo","paint_redo",
   "paint_stroke_info","paint_previous","paint_next","paint_delete","paint_resume","paint_hold","paint_stroke_on","paint_rect_width","paint_rect_height",
+  "paint_figue_file","paint_figue_offset","paint_figue_import","paint_figue_status",
   "paint_opacity","paint_smoothing","paint_pressure","paint_keys",
   "paint_source_kind","paint_source_folder","paint_source_offset","prepare_shot","prepare_folder"
  };
@@ -729,7 +731,7 @@ void defineControlPresentation(OfxParamSetHandle ps){
   if(c.group&&definedGroups.insert(c.group).second)for(auto&g:groups)if(!std::strcmp(g.name,c.group))group(g.name,g.label,!std::strcmp(g.name,"detection"),cleaningGroup);
   defineCleaningControl(ps,c,c.group);
  }
- group("auto_recovery_group","Auto recovery",false,cleaningGroup);
+ group("auto_recovery_group","Ringo auto recovery",false,cleaningGroup);
  for(auto name:{"auto_recovery","recovery_confidence","recovery_calculate","recovery_status","recovery_request","recovery_folder","cleaning_profiles"})extra(name,"auto_recovery_group");
  defineUserDefaults(ps,cleaningGroup);
  group("paint_group","Paint",true);
