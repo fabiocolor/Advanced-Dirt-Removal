@@ -111,6 +111,15 @@ instead of almost half (on the A4000 before it: 5.3 frames per second against
 
 Not tested yet: the tool on Metal, and macOS and Windows builds of the tool.
 
+**Installed copy on another Linux system** (Arch-based, glibc 2.44, NVIDIA RTX
+A4000; the portable build called as `adr` from the PATH, December 2026), on the
+crop footage, CUDA and OpenCL: auto recovery without Cineon (CUDA) and Spanish
+boxes (both) have the same SHA-256 as the CPU reference. Auto recovery with
+Cineon log is the same on CUDA and OpenCL but differs from the reference made
+with glibc 2.39, because the two systems' `log10f` round differently: at most
+0.0001 of a 10-bit code, and 1 of 1.8 million samples per frame on the
+neighbouring 10-bit code.
+
 ## Version 2.1.1
 
 December 2026. The cleaning engine and auto-recovery weights are unchanged from

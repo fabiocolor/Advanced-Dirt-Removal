@@ -279,6 +279,9 @@ recovery matte, views). Cineon log goes to linear exactly as in the plugin
 (from tables of the plugin's values for 8-, 10-, 12- and 16-bit codes); the
 cleaned frame goes back to log in single precision, about four times faster
 than the plugin's double precision and within 0.001 of a 10-bit code of it.
+That step uses the system's math library, so with Cineon log the SHA-256 of a
+frame can differ between computers with different C libraries (by about 0.0001
+of a 10-bit code); compare such runs by value, not by hash.
 The parity test `cli/tests/parity.py` renders the same frames with `adr` and
 with the built plugin binary loaded into a minimal OFX host
 (`adr_plugin_parity`) and compares the SHA-256 of every delivered frame; where
