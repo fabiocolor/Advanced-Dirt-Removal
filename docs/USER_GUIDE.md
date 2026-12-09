@@ -203,6 +203,17 @@ to Recovery, the mask edits the matte: unpainted areas follow the matte,
 back something the model gave back). Use **View: Auto recovery matte** to see the
 matte.
 
+**Figue check.** With **Figue check** on (next to Ringo auto recovery), a second
+model, Figue, which recognises dirt, looks at the picture auto recovery
+produced, together with the neighbouring frames, and keeps the repair on every
+spot it recognises as dirt, even where Ringo would give the original back. It
+needs a build that includes the Figue model. The matte is then calculated for
+the whole shot at once (the first render, or **Calculate recovery**), and again
+when **Confidence** changes, because Figue looks at the picture restored at that
+confidence. Figue proposes at most six boxes per frame and does not handle
+scratches, hair or large damage. Use the **Auto recovery matte** view to see
+the result.
+
 ### Spanish dirt removal
 
 Manual frame-by-frame dust cleaning, applied only where you paint or mask. Go through
