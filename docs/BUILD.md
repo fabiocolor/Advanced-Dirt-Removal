@@ -54,6 +54,8 @@ bundle to your host's OFX plugin folder (see [INSTALL.md](INSTALL.md)).
 | `ADR_BUILD_TESTS` | ON | OFX contract test host (`adr_ofx_contract`) |
 | `CMAKE_OSX_ARCHITECTURES` | `arm64;x86_64` | macOS universal binary; set `arm64` for a faster local build |
 | `ADR_CODESIGN_IDENTITY` | `-` (ad hoc) | macOS signing identity for the bundle |
+| `ADR_RECOVERY_MODEL_FILE` | empty | Bundle this converted recovery model instead of `ofx/resources/recovery-model.bin` (see below) |
+| `ADR_RECOVERY_MODEL_JSON` | empty | `recovery-model.json` for that model; generated when empty |
 
 Typical builds:
 
@@ -101,6 +103,36 @@ version and the weights SHA-256 identify the model.
 Auto Recovery matte folders include the weights SHA-256, so a checkpoint
 change keeps the earlier model's saved mattes in their original folders.
 Close the host before changing model files, then restart it.
+
+## Bundling a newer recovery model
+
+A build can carry a newer recovery model without changing the weights in the
+repository. Convert the checkpoint, check its SHA-256 against the model's
+manifest, and point CMake at the result:
+
+```sh
+python3 tools/convert_recovery_model.py ringo.pt ringo-recovery-model.bin
+sha256sum ringo-recovery-model.bin   # weights_sha256 in ofx/resources/ringo-r23m.json
+cmake -S . -B build-ringo -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DADR_RECOVERY_MODEL_FILE=$PWD/ringo-recovery-model.bin \
+  -DADR_RECOVERY_MODEL_JSON=$PWD/ofx/resources/ringo-r23m.json
+cmake --build build-ringo --parallel
+```
+
+The build copies the file into the bundle as `recovery-model.bin` and stops
+if the manifest's `weights_sha256` does not match it. Without
+`ADR_RECOVERY_MODEL_JSON` the build writes a `recovery-model.json` from the
+file's SHA-256 and `ADR_RECOVERY_MODEL_NAME` / `ADR_RECOVERY_MODEL_ID`. The
+contract test classifies with the bundled model. Mattes made with another
+model stay in their own folders (see above). Conversion needs PyTorch; the
+plugin does not.
+
+`ofx/resources/ringo-r23m.json` records the Ringo recovery model
+`ringo-recovery-20261117-r23me1-97aa6c4e`: the SHA-256 of its source
+checkpoint and of the converted file, and its recommended threshold (0.50).
+Release staging (`tools/stage_release.py`) still ships
+`ofx/resources/recovery-model.bin`; publishing a release with another model
+means replacing that file and adding a row to `ofx/resources/README.md`.
 
 ## Determinism
 

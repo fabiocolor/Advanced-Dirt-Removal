@@ -2,6 +2,15 @@
 
 Longer notes for each release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased
+
+Added
+- Build option `ADR_RECOVERY_MODEL_FILE` (with `ADR_RECOVERY_MODEL_JSON`) to
+  bundle a newer converted recovery model, such as the Ringo recovery model
+  recorded in `ofx/resources/ringo-r23m.json`, without changing the weights in
+  the repository. The default build still bundles the 2.1.0 weights. See
+  [docs/BUILD.md](docs/BUILD.md).
+
 ## 2.1.1
 
 Fixed

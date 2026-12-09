@@ -142,7 +142,7 @@ int main(int argc,char**argv){
   verify(job.get(),"reentrant parameter-write brackets");
  }
  environment("ADR_BACKEND",argv[1]);
- environment("ADR_RECOVERY_MODEL",(std::filesystem::path(__FILE__).parent_path().parent_path()/"resources"/"recovery-model.bin").u8string());
+ environment("ADR_RECOVERY_MODEL",std::string(ADR_TEST_RECOVERY_MODEL));
  // The diagnostic log is on by default; keep the test's log in a private folder and check it at the end.
  const auto logFolder=std::filesystem::temp_directory_path()/("adr-contract-log-"+std::to_string(adrlog::pid()));std::filesystem::remove_all(logFolder);environment("ADR_LOG",logFolder.u8string());int w=std::stoi(argv[4]),h=std::stoi(argv[5]),count=std::stoi(argv[6]);
  auto sourcePixels=readPixels(argv[2],size_t(count)*h*w*3),targetPixels=readPixels(argv[3],size_t(count)*h*w*3);
@@ -919,7 +919,7 @@ int main(int argc,char**argv){
   const auto partialFolder=logFolder/"analysis-partial";paint_ui::setText(handle,"recovery_folder",partialFolder.u8string());
   settings=readSettings(i,100);const auto partialDir=recoveryShotFolder(i,handle,settings,controlIdentity,{100,99+count},w,h,{bounds[0],bounds[1],bounds[2],bounds[3]});
   const int absent=3;for(int f=0;f<count;++f)if(f!=absent)saveProbability(partialDir,100+f,w,h,zero);
-  environment("ADR_RECOVERY_MODEL",(std::filesystem::path(__FILE__).parent_path().parent_path()/"resources"/"recovery-model.bin").u8string());
+  environment("ADR_RECOVERY_MODEL",std::string(ADR_TEST_RECOVERY_MODEL));
   std::vector<uint8_t> expected(size_t(w)*h),actual;char analysisError[2048]={};const auto stride=size_t(w)*h*3;
   verify(adr_recovery_frame(recoveryModel(),sourcePixels.data()+(absent-1)*stride,sourcePixels.data()+absent*stride,sourcePixels.data()+(absent+1)*stride,targetPixels.data()+absent*stride,w,h,size_t(w)*12,ADR_RECOVERY_INPUT_VIDEO,expected.data(),analysisError,sizeof analysisError)>=0,"independent classifier reference");
   verify(calculate()==kOfxStatOK&&renderAnalysis()==kOfxStatOK,"partial-cache whole-shot pass completes");
