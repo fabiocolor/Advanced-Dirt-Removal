@@ -8,6 +8,35 @@ Anything not listed has not been tried. Please report results from other hosts,
 systems and GPUs in [GitHub Issues](https://github.com/fabiocolor/Advanced-Dirt-Removal/issues),
 with the diagnostic log.
 
+## Unreleased: Repeated frames
+
+Linux x86-64 (Ubuntu 24.04, CPU backend), the built plugin driven by the OFX
+parity host (`adr_plugin_parity`) with `ofx/tests/repeated_frames.py`.
+Synthetic 640×360 film clips: a moving picture with fresh grain on every film
+frame and 28 dust specks per film frame, repeated as on a 24 fps timeline.
+**Two-pass** cleans the distinct film frames and then repeats the cleaned
+frames (the manual workaround); **one-pass** cleans the 24 fps clip with
+Repeated frames on. "Dust left" is the share of the dust still present (1 =
+untouched); "flicker" is its mean change from one frame to the next.
+
+| Clip | Mode | One-pass = two-pass | Copies identical | Dust left (mean / max) | Frames with over half the dust | Flicker |
+| --- | --- | --- | --- | --- | --- | --- |
+| 16 fps on 24 (2,1) | Detect | 48/48 byte-identical | yes | 0.12 / 0.21 | 0 | 0.027 |
+| 16 fps on 24 | Off | 0/48 | no | 0.70 / 1.00 | 32 | 0.585 |
+| 18 fps on 24 (2,1,1) | Detect | 48/48 | yes | 0.13 / 0.24 | 0 | 0.026 |
+| 18 fps on 24 | Off | 1/48 | no | 0.56 / 1.00 | 24 | 0.438 |
+| 18 fps on 24, copies re-encoded (noise σ 0.0008) | Detect | 48/48 | yes | 0.14 / 0.26 | 0 | 0.041 |
+| 18 fps on 24, copies re-encoded | Off | 0/48 | no | 0.56 / 1.00 | 24 | 0.434 |
+| 12 fps on 24 | Every 2 frames | 48/48 | yes | 0.12 / 0.24 | 0 | 0.026 |
+| 12 fps on 24 | Detect | 48/48 | yes | 0.12 / 0.24 | 0 | 0.026 |
+| 12 fps on 24, shot starts on a copy | Every 2 frames, first new frame 1 | 48/48 | yes | 0.11 / 0.19 | 0 | 0.017 |
+| 12 fps on 24, shot starts on a copy | Detect | 48/48 | yes | 0.11 / 0.19 | 0 | 0.017 |
+
+`adr_cadence_test` (ctest) checks the groupings: Every N with each phase;
+Detect on exact and re-encoded copies of 16, 18, 12 and 8 fps on 24; no false
+copies on a shot with a cut and a flash; a still; an explicit tolerance.
+Not yet tested in a host application (Resolve, Nuke) or on GPU backends.
+
 ## Command-line tool
 
 December 2026, not yet in a release. The [`adr` command-line tool](CLI.md) was

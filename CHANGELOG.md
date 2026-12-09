@@ -5,6 +5,11 @@ Longer notes for each release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.
 ## Unreleased
 
 Added
+- **Repeated frames** (Off, Every N frames, Detect): cleans footage whose film
+  frames were repeated to reach a higher frame rate, such as 16 or 18 fps film
+  on a 24 fps timeline, in one pass. Each film frame is cleaned once against
+  the neighbouring film frames and every copy gets byte-identical pixels
+  (issue #10).
 - **High frequency** view: the restored picture minus a Gaussian blur, amplified
   around 0.5 grey, for checking repairs. New **High frequency sigma** and
   **High frequency gain** view options for reviewing manual cleanup in Spanish dirt removal.

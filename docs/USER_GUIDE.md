@@ -8,6 +8,7 @@ mask and auto recovery), and views to check what changed.
 
 - [Adding the effect](#adding-the-effect)
   - [Clean at the original frame rate](#clean-at-the-original-frame-rate)
+  - [Repeated frames](#repeated-frames)
 - [Input encoding](#input-encoding)
 - [Cleaning controls](#cleaning-controls)
 - [Recovery](#recovery)
@@ -52,7 +53,37 @@ can look as if it was not cleaned at all.
 In DaVinci Resolve, clean the clip on a timeline that runs at the clip's own
 frame rate (the scan rate, for example 18 fps for much Super 8 film), render it
 there, and do the frame rate conversion afterwards. If only a converted file is
-available, remove the repeated frames before cleaning.
+available, remove the repeated frames before cleaning, or use **Repeated
+frames** (below).
+
+### Repeated frames
+
+**Repeated frames** (Cleaning page) cleans a clip that already repeats its film
+frames, in one pass, on a timeline at the higher frame rate. The effect works on
+the distinct film frames only: it finds the dirt on each film frame by comparing
+it with the neighbouring *film* frames, and every copy of a film frame gets
+exactly the same cleaned picture, byte for byte, so the copies cannot flicker.
+The result is the same as removing the copies, cleaning, and repeating the
+cleaned frames again.
+
+| Control | Default | What it does |
+| --- | --- | --- |
+| Repeated frames | Off | **Off**: every frame is a different picture. **Every N frames**: each film frame appears N times in a row (12 fps on 24 is 2). **Detect**: finds the copies by comparing each frame with the one before it, for uneven patterns such as 16 fps on 24 (2, 1, 2, 1, ...) or 18 fps on 24 (2, 1, 1, ...). |
+| Copies per frame | 2 | Every N frames: how many times each film frame appears. |
+| First new frame | 0 | Every N frames: the frame of the shot (counting from 0) where the first complete group of copies starts. 0 when the shot starts on a new film frame. |
+| Copy tolerance (%) | 0 | Detect: the largest average difference between a frame and the one before it for the two to count as copies. 0 finds it automatically from the shot. Raise it only for compressed footage whose copies differ slightly. |
+
+- **Detect** reads every frame of the shot once, before the first frame is
+  cleaned, to find the copies; the diagnostic log lists the groups it found
+  (for example `48 distinct of 64 frames; groups 2,1,1,2,1,1,...`). Changing the
+  shot or the tolerance looks again.
+- A copy always shows the cleaned picture of the first frame of its group. If
+  the copies are not identical in the source (a compressed file), the other
+  copies are replaced by that picture too.
+- Paint on any copy: a stroke applies to the whole group. Auto recovery uses the
+  neighbouring film frames as well.
+- Repeated frames work with **Clean this clip**; set them to **Off** to use an
+  additional or prepared source.
 
 ## Input encoding
 

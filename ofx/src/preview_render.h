@@ -13,7 +13,7 @@ OfxStatus renderPreview(OfxImageEffectHandle e,OfxPropertySetHandle in,Instance&
 #elif ADR_HOST_GPU_TRANSPORT
  HostGpuScope transport(in);
 #endif
- const int time=frameTime(in);auto range=sourceRange(i);
+ int time=frameTime(in);auto range=sourceRange(i);const int hostTime=time;
  if(time<range[0]||time>range[1]){
   // Resolve requests an end-cursor thumbnail one frame beyond the shot.
   // There is no source picture there: publish transparent black without
@@ -28,7 +28,12 @@ OfxStatus renderPreview(OfxImageEffectHandle e,OfxPropertySetHandle in,Instance&
   adrlog::info(i.label()+" preview frame "+std::to_string(time)+" outside shot: empty frame (native history unchanged)");
   return kOfxStatOK;
  }
- Image source(i.source,time,e,"preview source",true),output(i.output,time,e,"preview output",true);
+ // Repeated frames: a copy previews its group's first frame. Detect uses the
+ // grouping once a full render has found it; before that previews ignore it.
+ auto cadenceEntry=shotCadence(i,e,readSettings(i,time),range,false);
+ const cadence::Map cad=cadenceEntry?cadenceEntry->map:cadence::identity(range[0],range[1]);
+ time=cad.representative(time);
+ Image source(i.source,time,e,"preview source",true),output(i.output,hostTime,e,"preview output",true);
  const int w=source.width(),h=source.height();
  require(source.b==output.b&&source.channels==output.channels,"Preview output geometry/components differ");
  const auto window=renderWindow(e,in,source.b);
@@ -43,7 +48,7 @@ OfxStatus renderPreview(OfxImageEffectHandle e,OfxPropertySetHandle in,Instance&
  auto working=previewPixels(source),original=working,clean=working;
  std::string identity;auto controls=readControls(i,time,identity);auto settings=readSettings(i,time);settings.renderScale=std::sqrt(sx*sy);
  const int kind=paint_ui::getInt(e,"paint_source_kind");
- auto strokes=frameStrokes(i,time);const bool painted=paint::anyOn(strokes,time);
+ auto strokes=groupStrokes(frameStrokes(i,time),cad);const bool painted=paint::anyOn(strokes,time);
  int paintOn=0;params->paramGetValueAtTime(i.parameters.at("paint"),time,&paintOn);
  const bool builtInBrush=paintHost()&&(paintOn||!strokes.strokes.empty());
  const bool skipCleaning=kind==0&&settings.maskMode==2&&builtInBrush&&!painted;
@@ -79,9 +84,11 @@ OfxStatus renderPreview(OfxImageEffectHandle e,OfxPropertySetHandle in,Instance&
   if(settings.encoding)controls.extended_range=1;
   if(controls.limit_spot_size)controls.largest_spot=std::clamp(int(std::lround(controls.largest_spot*std::sqrt(sx*sy))),1,256);
   const bool spanish=spanishWindow(e,time);
-  range[0]=std::max(range[0],time-(spanish?kSpanishBack:kWarmupBack));
-  range[1]=std::min(range[1],time+(spanish?kSpanishAhead:kLookAhead));
-  const int target=time-range[0];
+  // Window and sequence indices count distinct frames (virtual times).
+  const int vtime=cad.toVirtual(time);const auto vrange=cad.virtualRange();
+  range[0]=std::max(vrange[0],vtime-(spanish?kSpanishBack:kWarmupBack));
+  range[1]=std::min(vrange[1],vtime+(spanish?kSpanishAhead:kLookAhead));
+  const int target=vtime-range[0];
   char error[2048]={};std::unique_ptr<adr_sequence,decltype(&adr_sequence_destroy)> sequence(adr_sequence_create(context(),&controls,pw,ph,range[1]-range[0]+1,error,sizeof error),adr_sequence_destroy);
   require(bool(sequence),std::string("Preview sequence: ")+error,kOfxStatFailed);
   std::vector<float> repaired(size_t(pw)*ph*3),linear;
@@ -94,7 +101,7 @@ OfxStatus renderPreview(OfxImageEffectHandle e,OfxPropertySetHandle in,Instance&
    if(f==target)break;
    if(f>=0)continue;
    const int next=adr_sequence_next_source(sequence.get());require(next>=0,"Preview sequence stalled",kOfxStatFailed);
-   auto raw=pad(range[0]+next==time?working:read(range[0]+next));const float* pixels=raw.data();
+   auto raw=pad(range[0]+next==vtime?working:read(cad.toHost(range[0]+next)));const float* pixels=raw.data();
    if(settings.encoding){toLinear(raw,linear);pixels=linear.data();}
    require(adr_sequence_push(sequence.get(),pixels,size_t(pw)*12,error,sizeof error)==0,std::string("Preview upload: ")+error,kOfxStatFailed);
   }
@@ -106,7 +113,7 @@ OfxStatus renderPreview(OfxImageEffectHandle e,OfxPropertySetHandle in,Instance&
  if(settings.mode){
   // A preview may score its derivative but must never publish a reduced matte
   // as completed native analysis or consume a queued whole-shot calculation.
-  auto neighbours=recoveryNeighbours(time,range[0],range[1]);auto prev=read(neighbours[0]),next=read(neighbours[1]);
+  auto neighbours=recoveryNeighbours(time,cad);auto prev=read(neighbours[0]),next=read(neighbours[1]);
   std::vector<uint8_t> probability(size_t(w)*h);char error[2048]={};
   require(adr_recovery_frame(recoveryModel(),prev.data(),original.data(),next.data(),clean.data(),w,h,size_t(w)*12,ADR_RECOVERY_INPUT_VIDEO,probability.data(),error,sizeof error)>=0,std::string("Preview recovery: ")+error,kOfxStatFailed);
   const uint8_t cut=uint8_t(1+std::nearbyint(settings.confidence*254));matte.resize(probability.size());for(size_t k=0;k<matte.size();++k)matte[k]=probability[k]>=cut;
