@@ -37,6 +37,18 @@
 #include "image_io.h"
 #include "json.h"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+
 #ifndef ADR_CLI_VERSION
 #define ADR_CLI_VERSION "dev"
 #endif
@@ -923,11 +935,31 @@ Json stats_json(const FrameStats& s, uint64_t pixels) {
   return j;
 }
 
+// The running program's real file, with symbolic links resolved. argv[0] is only
+// the name it was called by ("adr" when found on the PATH), so ask the system.
+fs::path program_file(const std::string& argv0) {
+  std::error_code ec;
+#if defined(_WIN32)
+  std::wstring buf(32768, L'\0');
+  const DWORD n = GetModuleFileNameW(nullptr, buf.data(), DWORD(buf.size()));
+  if (n > 0 && n < buf.size()) return canonical_or_absolute(fs::path(buf.substr(0, n)));
+#elif defined(__APPLE__)
+  uint32_t size = 0;
+  _NSGetExecutablePath(nullptr, &size);
+  std::string buf(size, '\0');
+  if (_NSGetExecutablePath(buf.data(), &size) == 0) return canonical_or_absolute(fs::path(buf.c_str()));
+#else
+  const fs::path self = fs::read_symlink("/proc/self/exe", ec);
+  if (!ec) return self;
+#endif
+  return canonical_or_absolute(fs::path(argv0));
+}
+
 std::string model_path(const Options& o, const std::string& exe) {
   if (!o.recovery_model.empty()) return o.recovery_model;
   if (const char* m = std::getenv("ADR_RECOVERY_MODEL"); m && *m) return m;
   std::error_code ec;
-  const fs::path dir = canonical_or_absolute(fs::path(exe)).parent_path();
+  const fs::path dir = program_file(exe).parent_path();
   for (auto p : {dir / "recovery-model.bin", dir / ".." / "share" / "advanced-dirt-removal" / "recovery-model.bin"})
     if (fs::is_regular_file(p, ec)) return p.string();
   return ADR_CLI_DEFAULT_MODEL;

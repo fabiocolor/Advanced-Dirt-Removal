@@ -26,6 +26,11 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/../ofx/resources/recovery-model.bin
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/../WEIGHTS_LICENSE
   ${CMAKE_CURRENT_BINARY_DIR}/WEIGHTS_LICENSE.txt COPYONLY)
 
+# Called through a link on the PATH, the program must still find its model.
+if(UNIX)
+  add_test(NAME adr_cli_on_path COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/on_path.sh $<TARGET_FILE:adr>)
+endif()
+
 # The parity host uses dlopen; it is built on macOS and Linux.
 if(WIN32)
   set(_adr_cli_tests_default OFF)
