@@ -218,11 +218,10 @@ Spanish dirt removal leaves the picture untouched.
 **Figue brushes in Resolve.** In **Paint**, use **Spanish dirt removal** with
 **Clean this clip**. Open **Figue brushes** and click **Generate Figue brushes**
 on the frame you want to check. A build with the Figue model analyzes that
-frame and its neighbours on your machine. Click **Add generated brushes**
-after the viewer updates. The proposed rectangles become ordinary paint
-strokes on that frame. **Show strokes** and **Next stroke** let you review,
-resize, disable or delete them. **Undo paint** reverses the addition in one
-step. The project saves the brushes with the rest of the node.
+frame and its neighbours on your machine and adds the resulting rectangles
+as ordinary paint strokes on that frame. **Show strokes** and **Next stroke**
+let you review, resize, disable or delete them. **Undo paint** reverses the
+addition in one step. The project saves the brushes with the rest of the node.
 
 Use **High frequency** while you paint or review Figue brushes. It makes fine
 detail and residual dirt easier to see. Switch to **Restored** to check the

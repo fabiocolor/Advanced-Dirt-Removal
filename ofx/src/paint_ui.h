@@ -25,7 +25,7 @@ struct Updating{bool before;Updating():before(updating){updating=true;}~Updating
 void setInt(OfxImageEffectHandle e,const char*n,int v){if(getInt(e,n)!=v)check(params->paramSetValue(parameter(e,n),v),n);}
 void setDouble(OfxImageEffectHandle e,const char*n,double v){if(getDouble(e,n)!=v)check(params->paramSetValue(parameter(e,n),v),n);}
 void setText(OfxImageEffectHandle e,const char*n,const std::string&v){if(getText(e,n)!=v)check(params->paramSetValue(parameter(e,n),v.c_str()),n);}
-bool canImportFigue(OfxImageEffectHandle e){return paintHost()&&getInt(e,"mask_mode")==1&&getInt(e,"paint_source_kind")==0;}
+bool canUseFigue(OfxImageEffectHandle e){return paintHost()&&getInt(e,"mask_mode")==1&&getInt(e,"paint_source_kind")==0;}
 void enable(OfxImageEffectHandle e,const char*n,bool on){if(!params->paramGetPropertySet)return;OfxPropertySetHandle p=nullptr;if(params->paramGetPropertySet(parameter(e,n),&p)==kOfxStatOK&&p)prop->propSetInt(p,kOfxParamPropEnabled,0,on?1:0);}
 // Resolve Edit coalesces keyboard-only OFX edits into a host entry. Keep a
 // bounded paint history so the explicit paint buttons undo
@@ -66,6 +66,11 @@ void endPaintEdit(OfxImageEffectHandle e){
 }
 bool canPaintUndo(OfxImageEffectHandle e,bool redo){auto it=histories.find(e);return it!=histories.end()&&!(redo?it->second.redo:it->second.undo).empty();}
 thread_local bool hostChangeGroup=false;
+struct HostGroup {
+ bool previous=hostChangeGroup;
+ explicit HostGroup(bool grouped){hostChangeGroup=previous||grouped;}
+ ~HostGroup(){hostChangeGroup=previous;}
+};
 struct Undo{
  OfxImageEffectHandle effect;OfxParamSetHandle ps;bool active=false,recording=false;
  Undo(OfxImageEffectHandle e,const char*name):effect(e),ps(paramSet(e)){
@@ -109,8 +114,7 @@ void refresh(OfxImageEffectHandle e,bool loadBrush=false){
  for(auto n:{"paint_delete","paint_stroke_on"})enable(e,n,selected!=0);
  for(auto n:{"paint_rect_width","paint_rect_height"})enable(e,n,rect);
  for(auto n:{"paint_previous","paint_next"})enable(e,n,!d.strokes.empty());
- const bool figue=canImportFigue(e);
- for(auto n:{"paint_figue_generate","paint_figue_apply"})enable(e,n,figue);
+ enable(e,"paint_figue_generate",canUseFigue(e));
 }
 // Resolve can report either the completed stroke or its last preview as a
 // later user edit. Keep both versions of that gesture available to compare.
@@ -263,16 +267,8 @@ void checkFigueSize(Instance& i,const paint::Document& incoming){
 
 void generateFigue(OfxImageEffectHandle e){
  try{
-  require(canImportFigue(e),"Select Spanish dirt removal and Clean this clip first.");
+  require(canUseFigue(e),"Select Spanish dirt removal and Clean this clip first.");
   auto& i=instance(e);
-  bool cancelled=false;
-  {
-   std::lock_guard<std::mutex> guard(i.figue.mutex);
-   if(i.figue.state==decltype(i.figue)::Queued||i.figue.state==decltype(i.figue)::Running){
-    ++i.figue.revision;i.figue.state=decltype(i.figue)::Idle;cancelled=true;
-   }
-  }
-  if(cancelled){setText(e,"paint_figue_status","Figue calculation cancelled.");return;}
   double t=0;
   const auto observed=cursorTimes.find(e);
   if(observed!=cursorTimes.end())t=observed->second;
@@ -280,52 +276,24 @@ void generateFigue(OfxImageEffectHandle e){
   require(t==std::round(t),"Figue requires a whole source frame.");
   const auto range=sourceRange(i);
   require(t>range[0]&&t<range[1],"Choose a frame with a preceding and following frame in this clip.");
-  {
-   std::lock_guard<std::mutex> guard(i.figue.mutex);
-   ++i.figue.revision;i.figue.frame=int(t);i.figue.state=decltype(i.figue)::Queued;
-   i.figue.error.clear();i.figue.result={};
-  }
-  setText(e,"paint_figue_status","Figue is queued. After the viewer renders, click Add generated brushes.");
-  const int request=getInt(e,"paint_figue_request");
-  setInt(e,"paint_figue_request",(request+1)%1000000);
- }catch(const std::exception& ex){setText(e,"paint_figue_status",ex.what());}
-}
-
-void applyFigue(OfxImageEffectHandle e){
- try{
-  require(canImportFigue(e),"Select Spanish dirt removal and Clean this clip first.");
-  auto& i=instance(e);
-  paint::Document result;
-  unsigned revision=0;
-  std::string status;
-  {
-   std::lock_guard<std::mutex> guard(i.figue.mutex);
-   switch(i.figue.state){
-   case decltype(i.figue)::Ready: result=i.figue.result;revision=i.figue.revision;break;
-   case decltype(i.figue)::Failed: status=i.figue.error;break;
-   case decltype(i.figue)::Queued: status="Figue is waiting for a full render in Resolve.";break;
-   case decltype(i.figue)::Running: status="Figue is still calculating this frame.";break;
-   default: status="Click Generate Figue brushes on the frame you want to check.";break;
-   }
-  }
-  if(!status.empty()){setText(e,"paint_figue_status",status);return;}
-  if(result.strokes.empty()){setText(e,"paint_figue_status","Figue proposed no brushes on this frame.");return;}
-  checkFigueSize(i,result);
+  const auto generation=i.generation.load();
+  auto result=calculateFigue(i,int(t));
+  require(i.generation==generation&&canUseFigue(e),"The source or paint mode changed during Figue analysis.");
+  if(result.strokes.empty()){setText(e,"paint_figue_status","Figue found no brushes on this frame.");return;}
   const auto added=appendFigue(e,result);
-  {
-   std::lock_guard<std::mutex> guard(i.figue.mutex);
-   if(i.figue.revision==revision)i.figue.state=decltype(i.figue)::Idle;
-  }
   setText(e,"paint_figue_status",added?"Added "+std::to_string(added)+(added==1?" Figue brush.":" Figue brushes."):
           "These Figue brushes are already on this node.");
- }catch(const std::exception& ex){setText(e,"paint_figue_status",ex.what());}
+ }catch(const std::exception& ex){
+  adrlog::error(std::string("Figue: ")+ex.what());
+  setText(e,"paint_figue_status",ex.what());
+ }
 }
 
 // Figue exports an ADR paint document per shot. Read it on the UI action and
 // save its rectangles as ordinary project strokes, independent of the file.
 void importFigue(OfxImageEffectHandle e){
  try{
-  require(canImportFigue(e),"Select Spanish dirt removal and Clean this clip first.");
+  require(canUseFigue(e),"Select Spanish dirt removal and Clean this clip first.");
   const auto path=getText(e,"paint_figue_file");
   require(!path.empty(),"Choose a Figue .adrpaint.txt file.");
   std::ifstream file(std::filesystem::u8path(path),std::ios::binary|std::ios::ate);
@@ -381,8 +349,6 @@ void applyChanged(OfxImageEffectHandle e,const std::string&name,const char*reaso
  if(!userEdited)return;
  if(name=="paint_outlines"){setStrokeReview(e,getInt(e,"paint_outlines")!=0);refresh(e);return;}
  if(name=="paint_resume"){readyToPaint(e);refresh(e);return;}
- if(name=="paint_figue_generate"){generateFigue(e);return;}
- if(name=="paint_figue_apply"){applyFigue(e);return;}
  if(name=="paint_figue_import"){importFigue(e);return;}
  if(name=="paint_previous"){command(e,Action::Previous);return;}
  if(name=="paint_next"){command(e,Action::Next);return;}
@@ -410,7 +376,7 @@ void endChanges(OfxImageEffectHandle e){
  if(--found->second.depth>0)return;
  auto names=std::move(found->second.names);changeBatches.erase(found);
  if(names.empty())return;
- struct HostGroup {bool previous=hostChangeGroup;HostGroup(){hostChangeGroup=true;}~HostGroup(){hostChangeGroup=previous;}} group;
+ HostGroup group(true);
  const bool containsDocument=std::any_of(names.begin(),names.end(),[](const auto&n){return n.first=="paint_data";});
  gestureTrace(containsDocument?"apply complete stroke document":"apply grouped brush controls");
  if(containsDocument){documentChanged(e);return;}
@@ -423,6 +389,14 @@ void changed(OfxImageEffectHandle e,OfxPropertySetHandle in){
  if(!cursorTimes.count(e)||(name&&!std::strcmp(name,"paint_figue_generate")))observeTime(e,in);
  char*reason=nullptr;prop->propGetString(in,kOfxPropChangeReason,0,&reason);
  auto found=changeBatches.find(e);
+ // Fetch and commit within InstanceChanged, even if the host brackets it.
+ if(name&&!std::strcmp(name,"paint_figue_generate")){
+  if(reason&&!std::strcmp(reason,kOfxChangeUserEdited)){
+   HostGroup group(found!=changeBatches.end());
+   generateFigue(e);
+  }
+  return;
+ }
  if(found!=changeBatches.end()){found->second.names.emplace_back(name?name:"",reason?reason:"");return;}
  applyChanged(e,name?name:"",reason);
 }
@@ -467,14 +441,8 @@ void define(OfxParamSetHandle ps,bool visible,bool groupDefined=false){
  }
  si(make(kOfxParamTypePushButton,"paint_figue_import","Import Figue brushes","paint_figue_group","Add the Figue detections as editable paint strokes in Spanish dirt removal."),kOfxParamPropSecret,1);
  make(kOfxParamTypePushButton,"paint_figue_generate","Generate Figue brushes","paint_figue_group",
-      "Run Figue on the current frame and its neighbours in Resolve. Click again to cancel.");
- make(kOfxParamTypePushButton,"paint_figue_apply","Add generated brushes","paint_figue_group",
-      "Add the calculated rectangles as editable Spanish dirt removal strokes on their source frame.");
- label("paint_figue_status","Figue status","paint_figue_group","Generate brushes on the current frame, then add them to the paint.");
- {
-  auto p=make(kOfxParamTypeInteger,"paint_figue_request","Figue calculation request","paint_figue_group",nullptr,true);
-  si(p,kOfxParamPropSecret,1);si(p,kOfxParamPropPersistant,0);si(p,kOfxParamPropCanUndo,0);si(p,kOfxParamPropDefault,0);
- }
+      "Analyze this frame and its neighbours and add editable Spanish dirt removal strokes.");
+ label("paint_figue_status","Figue status","paint_figue_group","Generate and add brushes on the current frame.");
  {auto p=make(kOfxParamTypeGroup,"paint_options_group","Brush options",detailsParent,nullptr);si(p,kOfxParamPropGroupOpen,0);}
  real("paint_opacity","Opacity","paint_options_group","How strongly the stroke applies.",1,0,1,1);
  real("paint_smoothing","Smoothing","paint_options_group","Smooths the pen path while you paint.",.2,0,.95,.95);
