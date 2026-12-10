@@ -72,7 +72,7 @@ OfxStatus setString(OfxPropertySetHandle p, const char* k, int i, const char* v)
 OfxStatus getString(OfxPropertySetHandle p, const char* k, int i, char** v) {
   auto it = P(p).strings.find(k);
   if (it == P(p).strings.end() || i < 0 || i >= int(it->second.size())) return kOfxStatErrUnknown;
-  *v = it->second[size_t(i)].data();
+  *v = const_cast<char*>(it->second[size_t(i)].data());
   return kOfxStatOK;
 }
 OfxStatus setIntN(OfxPropertySetHandle p, const char* k, int n, const int* v) { for (int i = 0; i < n; ++i) setInt(p, k, i, v[i]); return kOfxStatOK; }
@@ -122,7 +122,7 @@ void read_value(Parameter& p, va_list a) {
   if (p.type == kOfxParamTypeString) {
     auto& s = p.props.strings[kOfxParamPropDefault];
     if (s.empty()) s.push_back("");
-    *va_arg(a, char**) = s[0].data();
+    *va_arg(a, char**) = const_cast<char*>(s[0].data());
   } else if (is_int_type(p.type)) {
     auto& v = p.props.ints[kOfxParamPropDefault];
     if (v.empty()) v.push_back(0);
