@@ -33,7 +33,14 @@ Buffer Device::alloc(size_t bytes) {
       handle = allocate_native(bytes);
     } catch (const Error&) {
       trim();  // pooled buffers of other sizes may be what fills a small GPU
-      handle = allocate_native(bytes);
+      try {
+        handle = allocate_native(bytes);
+      } catch (const Error& e) {
+        const bool cpu = backend() == std::string("cpu");
+        throw Error(std::string(cpu ? "Not enough memory" : "Not enough GPU memory") + ": could not get " + std::to_string((bytes + (1 << 20) - 1) >> 20) +
+                    " MB more. Close other programs that use " + (cpu ? "a lot of memory" : "the GPU") +
+                    ", then render again. (" + e.what() + ")");
+      }
     }
     const size_t now = native_bytes_ += handle.bytes;
     size_t peak = peak_bytes_.load();

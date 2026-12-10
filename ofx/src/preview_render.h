@@ -103,7 +103,7 @@ OfxStatus renderPreview(OfxImageEffectHandle e,OfxPropertySetHandle in,Instance&
    const int next=adr_sequence_next_source(sequence.get());require(next>=0,"Preview sequence stalled",kOfxStatFailed);
    auto raw=pad(range[0]+next==vtime?working:read(cad.toHost(range[0]+next)));const float* pixels=raw.data();
    if(settings.encoding){toLinear(raw,linear);pixels=linear.data();}
-   require(adr_sequence_push(sequence.get(),pixels,size_t(pw)*12,error,sizeof error)==0,std::string("Preview upload: ")+error,kOfxStatFailed);
+   {const int pushed=adr_sequence_push(sequence.get(),pixels,size_t(pw)*12,error,sizeof error);require(pushed==0,std::string("Preview upload: ")+error,kOfxStatFailed);}
   }
   for(int y=0;y<h;++y)std::copy_n(repaired.data()+size_t(y)*pw*3,size_t(w)*3,clean.data()+size_t(y)*w*3);
   if(settings.encoding){std::vector<float> encoded;cineonDelta(working,clean,encoded);clean=std::move(encoded);}
@@ -115,7 +115,7 @@ OfxStatus renderPreview(OfxImageEffectHandle e,OfxPropertySetHandle in,Instance&
   // as completed native analysis or consume a queued whole-shot calculation.
   auto neighbours=recoveryNeighbours(time,cad);auto prev=read(neighbours[0]),next=read(neighbours[1]);
   std::vector<uint8_t> probability(size_t(w)*h);char error[2048]={};
-  require(adr_recovery_frame(recoveryModel(),prev.data(),original.data(),next.data(),clean.data(),w,h,size_t(w)*12,ADR_RECOVERY_INPUT_VIDEO,probability.data(),error,sizeof error)>=0,std::string("Preview recovery: ")+error,kOfxStatFailed);
+  {const int spots=adr_recovery_frame(recoveryModel(),prev.data(),original.data(),next.data(),clean.data(),w,h,size_t(w)*12,ADR_RECOVERY_INPUT_VIDEO,probability.data(),error,sizeof error);require(spots>=0,std::string("Preview recovery: ")+error,kOfxStatFailed);}
   const uint8_t cut=uint8_t(1+std::nearbyint(settings.confidence*254));matte.resize(probability.size());for(size_t k=0;k<matte.size();++k)matte[k]=probability[k]>=cut;
  }
  std::vector<float> mm,ms,finished;

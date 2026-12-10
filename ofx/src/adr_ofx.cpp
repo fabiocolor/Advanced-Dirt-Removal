@@ -1217,7 +1217,7 @@ void calculateShot(OfxImageEffectHandle e,Instance&i){
    const int f=reuse?adr_sequence_skip(seq,error,sizeof error):adr_sequence_pull(seq,out.data(),size_t(w)*12,error,sizeof error);require(f>=-1,std::string("auto recovery: ")+error,kOfxStatFailed);
    if(f==-1){const int sidx=adr_sequence_next_source(seq);require(sidx>=0,"auto recovery: sequence stalled",kOfxStatFailed);
     const auto&raw=get(cad.toHost(range[0]+sidx));const float*push=raw.data();if(s.encoding){toLinear(raw,lin);push=lin.data();}
-    require(adr_sequence_push(seq,push,size_t(w)*12,error,sizeof error)==0,std::string("auto recovery: ")+error,kOfxStatFailed);continue;}
+    {const int pushed=adr_sequence_push(seq,push,size_t(w)*12,error,sizeof error);require(pushed==0,std::string("auto recovery: ")+error,kOfxStatFailed);}continue;}
    const int time=cad.toHost(range[0]+f);const auto nb=recoveryNeighbours(time,cad);
    if(!reuse){
     const float*cleaned=out.data();if(s.encoding){cineonDelta(get(time),out,enc);cleaned=enc.data();}
@@ -1540,7 +1540,7 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
      tFetch+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tf).count();
      hashFrame("in",cad.toHost(first+pending),pixels,size_t(w)*h*3);
      if(st.encoding){raw.assign(pixels,pixels+size_t(w)*h*3);toLinear(raw,lin);pixels=lin.data();}
-     require(adr_sequence_push(seq.get(),pixels,size_t(w)*12,error,sizeof(error))==0,std::string("Advanced Dirt Removal upload: ")+error,kOfxStatFailed);
+     {const int pushed=adr_sequence_push(seq.get(),pixels,size_t(w)*12,error,sizeof(error));require(pushed==0,std::string("Advanced Dirt Removal upload: ")+error,kOfxStatFailed);}
     }
    }else{
    // Sequence indices count distinct frames (virtual times); identical to
@@ -1615,7 +1615,7 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
     tFetch+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tf).count();
     hashFrame("in",cad.toHost(srcTime),pixels,size_t(w)*h*3);
     std::vector<float> raw,lin;if(st.encoding){raw.assign(pixels,pixels+size_t(w)*h*3);toLinear(raw,lin);pixels=lin.data();}
-    require(adr_sequence_push(i.sequence,pixels,size_t(w)*12,error,sizeof(error))==0,std::string("Advanced Dirt Removal upload: ")+error,kOfxStatFailed);
+    {const int pushed=adr_sequence_push(i.sequence,pixels,size_t(w)*12,error,sizeof(error));require(pushed==0,std::string("Advanced Dirt Removal upload: ")+error,kOfxStatFailed);}
    }
    }
    i.cached=std::make_shared<const std::vector<float>>(std::move(i.scratch));i.cachedFrame=time;i.sourcePrints[time]=sourcePrint();

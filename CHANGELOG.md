@@ -29,6 +29,11 @@ Changed
 - The bundled recovery model is identified as **Ringo** in the controls and
   model metadata.
 
+Fixed
+- When a frame cannot be loaded onto the GPU, the error now gives the reason.
+  It could end after "auto recovery:" or "Advanced Dirt Removal upload:" with
+  no explanation. Running out of GPU memory is now named, with what to do.
+
 ## 2.1.1
 
 Fixed

@@ -30,7 +30,7 @@ void prepareShot(OfxImageEffectHandle e,Instance&i){
    require(f>=-1,std::string("Preparation: ")+error);
    if(f<0){const int next=adr_sequence_next_source(seq);require(next>=0&&next<count,"Preparation source outside shot");
     const auto&raw=get(range[0]+next);const float*input=raw.data();if(settings.encoding){toLinear(raw,linear);input=linear.data();}
-    require(adr_sequence_push(seq,input,size_t(w)*12,error,sizeof error)==0,std::string("Preparation: ")+error);continue;}
+    {const int pushed=adr_sequence_push(seq,input,size_t(w)*12,error,sizeof error);require(pushed==0,std::string("Preparation: ")+error);}continue;}
    const int time=range[0]+f;std::string checkIdentity;readControls(i,time,checkIdentity);
    require(checkIdentity==identity&&readSettings(i,time).encoding==settings.encoding,"Cleaning settings changed during preparation; prepare again");
    const auto&raw=get(time);
