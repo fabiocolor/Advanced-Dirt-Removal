@@ -26,6 +26,9 @@ Added
   [docs/BUILD.md](docs/BUILD.md).
 
 Changed
+- Auto recovery **Confidence** now starts at 0.50 (was 0.80) and goes down to
+  0.20 (was 0.50). The lower default gives back more real picture that cleaning
+  removed; raise it on footage where dirt comes back.
 - The bundled recovery model is identified as **Ringo** in the controls and
   model metadata.
 

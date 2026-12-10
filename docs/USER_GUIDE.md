@@ -141,7 +141,7 @@ In Resolve, **Method** is in the **Paint** group and the other controls are in
 | Method (Mode in other hosts) | Recovery | How painting and the Mask input are used: **Recovery** or **Spanish dirt removal** (below). |
 | Calculate recovery | button | Calculates the auto-recovery matte for the whole shot now and turns Auto recovery on. |
 | Auto recovery | Off | On: give back repaired spots the model judges to be real picture detail. |
-| Confidence | 0.80 | Give back only spots the model is at least this sure about (0.50 to 0.99). Higher gives back less. |
+| Confidence | 0.50 | Give back only spots the model is at least this sure about (0.20 to 0.99). Higher gives back less. If real picture is being removed, lower it; if dirt comes back, raise it. |
 | Matte folder | empty | Where calculated mattes are stored. Empty: the user's application data folder (below). |
 
 ### Painting in Resolve

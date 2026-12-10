@@ -624,7 +624,7 @@ CONTROLS (same names, defaults and ranges as the OFX plugin; 'adr params')
   in log, so untouched pixels keep their exact code values.
 
 AUTO RECOVERY (neural-network recovery)
-  --auto-recovery on [--recovery-confidence 0.8]
+  --auto-recovery on [--recovery-confidence 0.5]
   --recovery-model PATH  the recovery model (default: $ADR_RECOVERY_MODEL, then
                        recovery-model.bin next to this program, then the source tree)
   --recovery-maps DIR  also save each frame's probability map as an 8-bit PGM

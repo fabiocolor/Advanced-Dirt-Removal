@@ -637,7 +637,7 @@ const Extra extras[]={
  {"recovery_request","Recovery request","Internal: changed by Calculate recovery so the host renders again.","auto_recovery_group",ExtraInt,0,0,1000000},
  {"auto_recovery","Ringo auto recovery","On: use Ringo to give back repaired spots the model judges to be real picture detail. The matte is calculated once per shot and cleaning settings, and recalculated automatically when Input encoding or any cleaning control changes (Calculate recovery does the whole shot at once).","auto_recovery_group",ExtraChoice,0,0,1,recoveryModeChoices,2},
  {"figue_check","Figue check","On: after Ringo has given detail back, Figue (the dirt detection model) looks at the result with its neighbouring frames and keeps the repair on the spots it recognises as dirt. Needs a build that includes the Figue model. The matte is then calculated for the whole shot at once.","auto_recovery_group",ExtraChoice,0,0,1,recoveryModeChoices,2},
- {"recovery_confidence","Confidence","Give back only spots the model is at least this sure were real picture detail. Higher gives back less.","auto_recovery_group",ExtraDouble,.8,.5,.99},
+ {"recovery_confidence","Confidence","Give back only spots the model is at least this sure were real picture detail. Higher gives back less. Lower it if real picture is being removed; raise it if dirt comes back.","auto_recovery_group",ExtraDouble,.5,.2,.99},
  {"recovery_folder","Matte folder","Where calculated mattes are stored. Empty: the user's application data folder.","auto_recovery_group",ExtraString,0,0,0},
  {"cleaning_profiles","Saved cleaning configurations","Internal: independent Automatic/Recovery and Spanish cleaning settings.","auto_recovery_group",ExtraString,0,0,0},
  {"cleaning_default_save","Save as my default","Save the selected method's cleaning settings for this user, for explicit reuse across nodes and projects.","cleaning_defaults_group",ExtraButton,0,0,0},
@@ -771,7 +771,7 @@ void updateRecoveryEnabled(Instance&i){
 }
 struct Settings{
  int encoding=0,mode=0,maskMode=1,view=0,first=0,last=0;bool rect=false,frames=false;
- double confidence=.8,amount=1,ax=.5,ay=.5,aw=.25,ah=.25,feather=.01,threshold=.1,redIntensity=8,redOpacity=.85,gray=1,gain=4,wipe=.5;std::string folder;
+ double confidence=.5,amount=1,ax=.5,ay=.5,aw=.25,ah=.25,feather=.01,threshold=.1,redIntensity=8,redOpacity=.85,gray=1,gain=4,wipe=.5;std::string folder;
  // High frequency view: sigma in full-resolution pixels, scaled by renderScale for previews.
  double hfSigma=6,hfGain=4,renderScale=1;
  int repeatMode=0,repeatCount=2,repeatPhase=0;double repeatTolerance=0;  // repeated frames (cadence.h)
@@ -792,7 +792,7 @@ Settings readSettings(Instance&i,double time){
  int prepared=0;I("paint_source_kind",prepared);
  if(paintHost()&&(spanish||prepared))s.mode=0;
  char*str=nullptr;if(params->paramGetValueAtTime(i.parameters.at("recovery_folder"),time,&str)==kOfxStatOK&&str)s.folder=str;
- s.encoding=s.encoding==1;s.mode=s.mode>0?1:0;s.view=std::max(0,std::min(8,s.view));s.hfSigma=std::max(.5,std::min(50.,s.hfSigma));s.hfGain=std::max(0.,std::min(20.,s.hfGain));s.confidence=std::max(.5,std::min(.99,s.confidence));
+ s.encoding=s.encoding==1;s.mode=s.mode>0?1:0;s.view=std::max(0,std::min(8,s.view));s.hfSigma=std::max(.5,std::min(50.,s.hfSigma));s.hfGain=std::max(0.,std::min(20.,s.hfGain));s.confidence=std::max(.2,std::min(.99,s.confidence));
  return s;
 }
 // The shot's repeated-frame grouping. Off: every frame stands alone. Every N

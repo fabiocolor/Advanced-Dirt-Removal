@@ -139,7 +139,7 @@ ADR_API void adr_cineon_delta(const float* source_log, const float* cleaned_line
  * neighbours, mirrored inside the shot [first, last] at its ends. */
 ADR_API void adr_recovery_neighbours(int f, int first, int last, int* previous, int* next);
 /* Auto-recovery matte from an adr_recovery_frame probability map: 1 where a spot's
- * probability reaches confidence (clamped to 0.5..0.99; plugin default 0.8), else 0. */
+ * probability reaches confidence (clamped to 0.2..0.99; plugin default 0.5), else 0. */
 ADR_API void adr_recovery_matte(const unsigned char* probability, size_t count, double confidence,
                                 unsigned char* matte);
 

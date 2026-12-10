@@ -82,8 +82,8 @@ ADR_API void adr_recovery_neighbours(int f, int first, int last, int* previous, 
 }
 
 ADR_API void adr_recovery_matte(const unsigned char* probability, size_t count, double confidence, unsigned char* matte) {
-  if (!std::isfinite(confidence)) confidence = .8;
-  confidence = std::max(.5, std::min(.99, confidence));
+  if (!std::isfinite(confidence)) confidence = .5;
+  confidence = std::max(.2, std::min(.99, confidence));
   const uint8_t cut = uint8_t(1 + std::nearbyint(confidence * 254));
   for (size_t k = 0; k < count; ++k) matte[k] = probability[k] >= cut;
 }

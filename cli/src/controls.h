@@ -63,8 +63,8 @@ inline const std::vector<Control>& controls() {
        "Recovery keeps original detail inside the mask. Spanish dirt removal repairs only inside the mask (manual, frame by frame).", false},
       {"auto_recovery", "Auto recovery", Kind::Choice, 0, 0, 1, {"Off", "On"}, "recovery",
        "On: give back repaired spots the model judges to be real picture detail (neural-network recovery).", false},
-      {"recovery_confidence", "Confidence", Kind::Double, .8, .5, .99, {}, "recovery",
-       "Give back only spots the model is at least this sure were real picture detail. Higher gives back less.", false},
+      {"recovery_confidence", "Confidence", Kind::Double, .5, .2, .99, {}, "recovery",
+       "Give back only spots the model is at least this sure were real picture detail. Higher gives back less. Lower it if real picture is being removed; raise it if dirt comes back.", false},
       // View.
       {"view", "View", Kind::Choice, 0, 0, 3, {"Restored", "Red difference", "True difference", "Auto recovery matte"}, "view",
        "Restored: the result. Red difference: grey picture with every repair in red. True difference: the change, amplified. "

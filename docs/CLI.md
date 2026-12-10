@@ -132,7 +132,7 @@ What each control does is described in the [user guide](USER_GUIDE.md).
 
 `--auto-recovery on` gives back repaired spots that the neural network judges
 to be real picture detail, as **Calculate recovery** does in the plugin, with
-`--recovery-confidence` (0.5–0.99, default 0.8). `--recovery-maps DIR` also
+`--recovery-confidence` (0.2–0.99, default 0.5). `--recovery-maps DIR` also
 saves each frame's probability map as an 8-bit PGM (0 = not repaired, else
 1 + p × 254), the same values as the plugin's matte folder.
 
