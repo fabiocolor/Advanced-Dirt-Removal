@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "../../engine/tools/sha256.h"
+#include "../../ofx/src/cadence.h"
 #include "../../ofx/src/paint.h"
 #include "adr/adr.h"
 #include "controls.h"
@@ -555,12 +556,13 @@ class FrameCache {
 
 // ------------------------------------------------------------------ options
 struct Options {
-  std::string input, output, json_path, output_pattern, mask, paint_file, boxes_file, recovery_model, backend = "auto",
-      format = "same", dpx_bits = "same", exr_type = "same", exr_compression = "same", spanish_route = "auto",
-      reciprocal_table, frames, clip;
+  std::string input, output, json_path, output_pattern, mask, paint_file, boxes_file, recovery_model, figue_model,
+      backend = "auto", format = "same", dpx_bits = "same", exr_type = "same", exr_compression = "same",
+      spanish_route = "auto", reciprocal_table, frames, clip;
   int warmup = 8;  // -1: from the clip's first frame
   int mask_offset = 0, paint_offset = 0;
-  bool single = false, dry_run = false, overwrite = false, quiet = false, hash = true, save_maps = false;
+  bool single = false, dry_run = false, overwrite = false, quiet = false, hash = true, save_maps = false,
+       figue_brushes = false;
   std::string maps_dir, export_strokes;
   Values values;
   std::vector<std::string> argv;
@@ -624,11 +626,23 @@ CONTROLS (same names, defaults and ranges as the OFX plugin; 'adr params')
   in log, so untouched pixels keep their exact code values.
 
 AUTO RECOVERY (neural-network recovery)
-  --auto-recovery on [--recovery-confidence 0.5]
+  --auto-recovery on [--recovery-confidence 0.5] [--figue-check on]
   --recovery-model PATH  the recovery model (default: $ADR_RECOVERY_MODEL, then
                        recovery-model.bin next to this program, then the source tree)
+  --figue-model PATH   the Figue dirt-detection model (default: $ADR_FIGUE_MODEL,
+                       then figue-model.bin next to this program or in models/)
+  --figue-brushes      in Spanish dirt removal, run Figue on the requested frames
+                       and add its detections as editable soft rectangle strokes
   --recovery-maps DIR  also save each frame's probability map as an 8-bit PGM
                        (0 = not repaired, else 1 + p * 254)
+
+REPEATED FRAMES (cadence)
+  --repeat-mode off|every_n_frames|detect
+  --repeat-count N     copies per film frame in every_n_frames mode (2..8)
+  --repeat-phase P     0-based shot frame where the first full group starts (0..7)
+  --repeat-tolerance T copy tolerance (%) in detect mode (0 = automatic, 0..5)
+  Each distinct film frame is cleaned once from distinct neighbours and copied
+  byte-identically onto every repeat in its group.
 
 MANUAL MASKS (Recovery and Spanish dirt removal)
   --mask-mode recovery|spanish   (default recovery)
@@ -780,6 +794,8 @@ Options parse_args(int argc, char** argv, std::string& command) {
     else if (a == "--export-strokes") o.export_strokes = next();
     else if (a == "--spanish-route") o.spanish_route = lower(next());
     else if (a == "--recovery-model") o.recovery_model = next();
+    else if (a == "--figue-model") o.figue_model = next();
+    else if (a == "--figue-brushes") o.figue_brushes = true;
     else if (a == "--recovery-maps") { o.maps_dir = next(); o.save_maps = true; }
     else if (a == "--backend") o.backend = next();
     else if (a == "--reciprocal-table") o.reciprocal_table = lower(next());
@@ -884,8 +900,9 @@ struct FrameStats {
   int frame = 0;
   std::string status = "pending", route, source, output, error;
   double read_ms = 0, engine_ms = 0, recovery_ms = 0, finish_ms = 0, write_ms = 0, total_ms = 0;
-  uint64_t repaired_pixels = 0, changed_pixels = 0, clipped_samples = 0, mask_pixels = 0, matte_pixels = 0;
-  int spots_scored = -1;
+  uint64_t repaired_pixels = 0, changed_pixels = 0, clipped_samples = 0, mask_pixels = 0, matte_pixels = 0,
+           figue_vetoed = 0;
+  int spots_scored = -1, figue_boxes = -1;
   double max_change = 0;
   std::string sha;
 };
@@ -917,6 +934,10 @@ Json stats_json(const FrameStats& s, uint64_t pixels) {
       j["spots_scored"] = s.spots_scored;
       j["recovery_matte_pixels"] = s.matte_pixels;
     }
+    if (s.figue_boxes >= 0) {
+      j["figue_boxes"] = s.figue_boxes;
+      j["figue_vetoed_pixels"] = s.figue_vetoed;
+    }
     j["clipped_samples"] = s.clipped_samples;
     if (!s.sha.empty()) j["output_sha256"] = s.sha;
   }
@@ -931,6 +952,18 @@ std::string model_path(const Options& o, const std::string& exe) {
   for (auto p : {dir / "recovery-model.bin", dir / ".." / "share" / "advanced-dirt-removal" / "recovery-model.bin"})
     if (fs::is_regular_file(p, ec)) return p.string();
   return ADR_CLI_DEFAULT_MODEL;
+}
+
+std::string figue_model_path(const Options& o, const std::string& exe) {
+  if (!o.figue_model.empty()) return o.figue_model;
+  if (const char* m = std::getenv("ADR_FIGUE_MODEL"); m && *m) return m;
+  std::error_code ec;
+  const fs::path dir = canonical_or_absolute(fs::path(exe)).parent_path();
+  for (auto p : {dir / "figue-model.bin", dir / ".." / "models" / "figue-model.bin",
+                 dir / ".." / "share" / "advanced-dirt-removal" / "figue-model.bin",
+                 fs::path(ADR_CLI_DEFAULT_MODEL).parent_path() / "figue-model.bin"})
+    if (fs::is_regular_file(p, ec)) return p.string();
+  return "";
 }
 
 std::string file_sha256(const std::string& path) {
@@ -1061,15 +1094,23 @@ int Runner::run(const std::string& exe, bool info_only) {
   const bool cineon = o.values.i("encoding") == 1;
   const bool spanish = o.values.i("mask_mode") == 1;
   const bool auto_recovery = o.values.i("auto_recovery") == 1;
+  const bool figue_check = o.values.i("figue_check") == 1;
+  const int repeat_mode = o.values.i("repeat_mode");
   if (spanish && auto_recovery)
     usage_error("Auto recovery cannot be used with Spanish dirt removal. Set Auto recovery to Off, or turn Spanish dirt removal off.");
+  if (figue_check && !auto_recovery)
+    usage_error("--figue-check requires --auto-recovery on");
+  if (o.figue_brushes && !spanish)
+    usage_error("--figue-brushes requires --mask-mode spanish");
+  if (o.figue_brushes && !o.mask.empty())
+    usage_error("--figue-brushes cannot be combined with --mask");
   if (!o.mask.empty() && (!o.boxes_file.empty() || !o.paint_file.empty()))
     usage_error("--mask cannot be combined with --boxes/--paint (in the plugin the painted strokes replace the Mask input)");
-  if (spanish && o.mask.empty() && o.boxes_file.empty() && o.paint_file.empty())
-    warn("Spanish dirt removal without --mask, --boxes or --paint repairs nothing: every frame is written unchanged");
+  if (spanish && o.mask.empty() && o.boxes_file.empty() && o.paint_file.empty() && !o.figue_brushes)
+    warn("Spanish dirt removal without --mask, --boxes, --paint or --figue-brushes repairs nothing: every frame is written unchanged");
   if (o.spanish_route != "auto" && o.spanish_route != "window" && o.spanish_route != "sequence")
     usage_error("--spanish-route must be auto, window or sequence");
-  const bool strokes_given = !o.boxes_file.empty() || !o.paint_file.empty();
+  const bool strokes_given = !o.boxes_file.empty() || !o.paint_file.empty() || o.figue_brushes;
   const bool windowed = spanish && (o.spanish_route == "window" || (o.spanish_route == "auto" && strokes_given));
   summary["controls"] = controls_json(&o.values);
   Json changed = Json::array();
@@ -1113,8 +1154,8 @@ int Runner::run(const std::string& exe, bool info_only) {
     doc.width = w;
     doc.height = h;
   }
-  if (!o.export_strokes.empty()) {
-    if (!have_doc) usage_error("--export-strokes needs --boxes or --paint");
+  if (!o.export_strokes.empty() && !o.figue_brushes) {
+    if (!have_doc) usage_error("--export-strokes needs --boxes, --paint or --figue-brushes");
     std::ofstream out(o.export_strokes, std::ios::binary | std::ios::trunc);
     out << paint::encode(doc);
     if (!out) output_error("cannot write " + o.export_strokes);
@@ -1223,67 +1264,171 @@ int Runner::run(const std::string& exe, bool info_only) {
   output["keeps_input_header"] = out_format == first_info.format;
   summary["output"] = output;
 
-  // ---- plan: which frames are cleaned in which pass
+  // ---- repeated-frame cadence
+  cadence::Map cad = cadence::identity(clip_first, clip_last);
+  if (repeat_mode == 1) {
+    cad = cadence::fixed(clip_first, clip_last, o.values.i("repeat_count"), o.values.i("repeat_phase"));
+    note("repeated frames: " + cad.summary());
+  } else if (repeat_mode == 2 && !o.dry_run) {
+    // Validate headers of the whole clip before reading for cadence detection.
+    for (int f = clip_first; f <= clip_last; ++f) {
+      ImageInfo info;
+      try {
+        info = read_info(seq.files.at(f));
+      } catch (const std::exception& e) {
+        input_error(e.what());
+      }
+      if (info.width != w || info.height != h)
+        input_error(seq.files.at(f) + " is " + std::to_string(info.width) + "x" + std::to_string(info.height) + ", the clip is " + std::to_string(w) + "x" + std::to_string(h));
+    }
+    std::vector<double> diffs(size_t(clip_last - clip_first + 1), 0.0);
+    std::vector<float> prev_rgb;
+    for (int f = clip_first; f <= clip_last; ++f) {
+      Image im;
+      try {
+        im = read_image(seq.files.at(f));
+      } catch (const std::exception& e) {
+        input_error(e.what());
+      }
+      std::vector<float> cur_rgb(size_t(w) * h * 3);
+      if (im.info.channels == 3) {
+        cur_rgb = std::move(im.pixels);
+      } else if (im.info.channels == 4) {
+        for (size_t k = 0; k < size_t(w) * h; ++k) {
+          cur_rgb[k * 3] = im.pixels[k * 4];
+          cur_rgb[k * 3 + 1] = im.pixels[k * 4 + 1];
+          cur_rgb[k * 3 + 2] = im.pixels[k * 4 + 2];
+        }
+      } else {
+        for (size_t k = 0; k < size_t(w) * h; ++k) cur_rgb[k * 3] = cur_rgb[k * 3 + 1] = cur_rgb[k * 3 + 2] = im.pixels[k];
+      }
+      if (f > clip_first) diffs[size_t(f - clip_first)] = cadence::difference(prev_rgb.data(), cur_rgb.data(), w, h);
+      prev_rgb = std::move(cur_rgb);
+    }
+    cad = cadence::detect(clip_first, clip_last, diffs, o.values.d("repeat_tolerance"));
+    note("repeated frames (detected): " + cad.summary());
+  }
+  if (repeat_mode != 0) {
+    Json rj = Json::object();
+    rj["mode"] = repeat_mode == 1 ? "every_n_frames" : "detect";
+    if (repeat_mode == 2 && o.dry_run) {
+      rj["note"] = "cadence detected at render time";
+    } else {
+      rj["distinct_frames"] = cad.count();
+      rj["shot_frames"] = cad.frames();
+      rj["signature"] = cad.signature();
+      rj["summary"] = cad.summary();
+    }
+    summary["repeat"] = rj;
+  }
+
+  const auto vrange = cad.virtualRange();
+  const int v_first = vrange[0], v_last = vrange[1];
+  std::map<int, std::vector<int>> v_to_targets;
+  for (int t : targets) v_to_targets[cad.toVirtual(t)].push_back(t);
+  std::vector<int> v_targets;
+  v_targets.reserve(v_to_targets.size());
+  for (auto& kv : v_to_targets) v_targets.push_back(kv.first);
+
+  // ---- plan: which virtual frames are cleaned in which pass
   struct Pass {
-    int origin, count;           // engine sequence: first source frame and frame count
-    std::vector<int> outputs;    // frames to finish and write
+    int origin, count;           // engine sequence in virtual frame space: first virtual frame and frame count
+    std::vector<int> outputs;    // virtual frames to finish and write
+    std::set<int> context_out;   // virtual frames to clean & score for Figue check neighbours (subset or superset of outputs)
   };
   std::vector<Pass> passes;
-  std::vector<int> untouched;  // Spanish frames without strokes: written unchanged, never cleaned
+  std::vector<int> untouched;  // Spanish virtual frames without strokes: written unchanged, never cleaned
   auto doc_active = [&](int f) { return have_doc && paint::anyOn(doc, f); };
   auto mask_file = [&](int f) -> const std::string* {
     auto it = mask_seq.files.find(f + o.mask_offset);
     return it == mask_seq.files.end() ? nullptr : &it->second;
   };
-  if (windowed) {
-    for (int t : targets) {
-      const bool active = have_doc ? doc_active(t) : mask_file(t) != nullptr;
-      if (!active) {
-        untouched.push_back(t);
-        continue;
+  auto build_passes = [&]() {
+    passes.clear();
+    untouched.clear();
+    if (windowed) {
+      for (int vf : v_targets) {
+        bool active = false;
+        for (int t : v_to_targets.at(vf)) {
+          if (have_doc ? doc_active(t) : mask_file(t) != nullptr) { active = true; break; }
+        }
+        if (!active) {
+          untouched.push_back(vf);
+          continue;
+        }
+        const int first = std::max(v_first, vf - 8), last = std::min(v_last, vf + 3);
+        passes.push_back({first, last - first + 1, {vf}, {vf}});
       }
-      const int first = std::max(clip_first, t - 8), last = std::min(clip_last, t + 3);
-      passes.push_back({first, last - first + 1, {t}});
-    }
-  } else {
-    for (size_t k = 0; k < targets.size(); ++k) {
-      const int t = targets[k];
-      if (passes.empty() || (o.warmup >= 0 && t - (passes.back().outputs.back() + 1) > o.warmup)) {
-        const int origin = o.warmup < 0 ? clip_first : std::max(clip_first, t - o.warmup);
-        passes.push_back({origin, clip_last - origin + 1, {}});
+    } else {
+      std::set<int> needed_set;
+      for (int vf : v_targets) {
+        needed_set.insert(vf);
+        if (figue_check) {
+          int va = vf, vb = vf;
+          adr_recovery_neighbours(vf, v_first, v_last, &va, &vb);
+          needed_set.insert(va);
+          needed_set.insert(vb);
+        }
       }
-      passes.back().outputs.push_back(t);
+      std::vector<int> needed(needed_set.begin(), needed_set.end());
+      std::set<int> target_set(v_targets.begin(), v_targets.end());
+      for (size_t k = 0; k < needed.size(); ++k) {
+        const int vf = needed[k];
+        if (passes.empty() || (o.warmup >= 0 && vf - (passes.back().context_out.empty() ? vf : *passes.back().context_out.rbegin() + 1) > o.warmup)) {
+          const int origin = o.warmup < 0 ? v_first : std::max(v_first, vf - o.warmup);
+          passes.push_back({origin, v_last - origin + 1, {}, {}});
+        }
+        passes.back().context_out.insert(vf);
+        if (target_set.count(vf)) passes.back().outputs.push_back(vf);
+      }
     }
-  }
-  Json plan = Json::object();
-  Json pj = Json::array();
-  for (auto& p : passes) {
-    Json j = Json::object();
-    j["first_source"] = p.origin;
-    j["last_output"] = p.outputs.back();
-    j["sequence_frames"] = p.count;
-    j["outputs"] = int(p.outputs.size());
-    pj.push(j);
-  }
-  plan["route"] = windowed ? "spanish-window" : "sequence";
-  plan["passes"] = pj;
-  if (windowed) plan["unchanged_frames"] = int(untouched.size());
-  summary["plan"] = plan;
+  };
+  build_passes();
+  auto record_plan = [&]() {
+    Json plan = Json::object();
+    Json pj = Json::array();
+    for (auto& p : passes) {
+      Json j = Json::object();
+      j["first_source"] = cad.toHost(p.origin);
+      j["last_output"] = cad.toHost(p.outputs.back());
+      j["sequence_frames"] = p.count;
+      j["outputs"] = int(p.outputs.size());
+      pj.push(j);
+    }
+    plan["route"] = windowed ? "spanish-window" : "sequence";
+    plan["passes"] = pj;
+    if (windowed) plan["unchanged_frames"] = int(untouched.size());
+    summary["plan"] = plan;
+  };
+  record_plan();
 
   // ---- validate every frame header that will be read
   std::set<int> to_read;
   for (auto& p : passes) {
-    const int stop = std::min(clip_last, p.outputs.back() + 3);
-    for (int f = p.origin; f <= stop; ++f) to_read.insert(f);
+    const int last_ctx = p.context_out.empty() ? p.outputs.back() : *p.context_out.rbegin();
+    const int stop = std::min(v_last, last_ctx + 3);
+    for (int vf = p.origin; vf <= stop; ++vf) to_read.insert(cad.toHost(vf));
     if (auto_recovery)
-      for (int t : p.outputs) {
+      for (int vf : p.context_out) {
         int a, b;
-        adr_recovery_neighbours(t, clip_first, clip_last, &a, &b);
-        to_read.insert(a);
-        to_read.insert(b);
+        adr_recovery_neighbours(vf, v_first, v_last, &a, &b);
+        to_read.insert(cad.toHost(a));
+        to_read.insert(cad.toHost(b));
       }
   }
-  for (int t : untouched) to_read.insert(t);
+  if (o.figue_brushes) {
+    for (int vf : v_targets) {
+      int a, b;
+      adr_recovery_neighbours(vf, v_first, v_last, &a, &b);
+      to_read.insert(cad.toHost(vf));
+      to_read.insert(cad.toHost(a));
+      to_read.insert(cad.toHost(b));
+      const int first = std::max(v_first, vf - 8), last = std::min(v_last, vf + 3);
+      for (int f = first; f <= last; ++f) to_read.insert(cad.toHost(f));
+    }
+  }
+  for (int vf : untouched) to_read.insert(cad.toHost(vf));
+  for (int t : targets) to_read.insert(t);
   for (int f : to_read) {
     ImageInfo info;
     try {
@@ -1295,7 +1440,7 @@ int Runner::run(const std::string& exe, bool info_only) {
       input_error(seq.files.at(f) + " is " + std::to_string(info.width) + "x" + std::to_string(info.height) + ", the clip is " + std::to_string(w) + "x" + std::to_string(h));
   }
   summary["frames_read"] = int(to_read.size());
-  std::string mpath;
+  std::string mpath, fpath;
   if (auto_recovery) {
     mpath = model_path(o, exe);
     std::error_code ec;
@@ -1306,6 +1451,16 @@ int Runner::run(const std::string& exe, bool info_only) {
     m["sha256"] = file_sha256(mpath);
     m["confidence"] = o.values.d("recovery_confidence");
     summary["recovery_model"] = m;
+  }
+  if (figue_check || o.figue_brushes) {
+    fpath = figue_model_path(o, exe);
+    std::error_code ec;
+    if (fpath.empty() || !fs::is_regular_file(fpath, ec))
+      throw Failure(kEngine, "engine", "Figue model not found (" + (fpath.empty() ? std::string("no path") : fpath) + "); use --figue-model");
+    Json fm = Json::object();
+    fm["path"] = fpath;
+    fm["sha256"] = file_sha256(fpath);
+    summary["figue_model"] = fm;
   }
   if (o.dry_run) {
     Json frames = Json::array();
@@ -1357,10 +1512,61 @@ int Runner::run(const std::string& exe, bool info_only) {
     recovery.reset(adr_recovery_create(context.get(), mpath.c_str(), error, sizeof error));
     if (!recovery) throw Failure(kEngine, "engine", std::string("auto recovery model unavailable (") + mpath + "): " + error);
   }
+  std::unique_ptr<adr_figue, void (*)(adr_figue*)> figue(nullptr, adr_figue_destroy);
+  if (figue_check || o.figue_brushes) {
+    figue.reset(adr_figue_create(context.get(), fpath.c_str(), error, sizeof error));
+    if (!figue) throw Failure(kEngine, "engine", std::string("Figue model unavailable (") + fpath + "): " + error);
+  }
 
   // ---- render
   const double t_render = now();
   FrameCache cache(seq.files);
+  if (o.figue_brushes) {
+    if (!have_doc) {
+      doc.width = w;
+      doc.height = h;
+      have_doc = true;
+    }
+    int added = 0;
+    for (int vf : v_targets) {
+      int va = vf, vb = vf;
+      adr_recovery_neighbours(vf, v_first, v_last, &va, &vb);
+      const FramePtr cur = cache.get(cad.toHost(vf));
+      const FramePtr prev = cache.get(cad.toHost(va));
+      const FramePtr next = cache.get(cad.toHost(vb));
+      std::array<adr_figue_box, ADR_FIGUE_MAX_BOXES> boxes{};
+      const int nboxes = adr_figue_frame(figue.get(), prev->rgb.data(), cur->rgb.data(), next->rgb.data(), w, h,
+                                         boxes.data(), error, sizeof error);
+      if (nboxes < 0) throw Failure(kProcessing, "figue", std::string("Figue brushes frame ") + std::to_string(cad.toHost(vf)) + ": " + error);
+      const auto span = cad.hostSpan(vf, vf);
+      for (int n = 0; n < nboxes; ++n) {
+        if (doc.strokes.size() >= 4096) break;
+        const auto& b = boxes[size_t(n)];
+        paint::Stroke s;
+        s.id = doc.nextId++;
+        s.first = span[0];
+        s.last = span[1];
+        s.shape = paint::Shape::Rectangle;
+        s.softness = .25;
+        s.diameter = std::max(double(b.x1 - b.x0), double(b.y1 - b.y0));
+        s.points = {{double(b.x0) / w, 1.0 - double(b.y0) / h, 1.0}, {double(b.x1) / w, 1.0 - double(b.y1) / h, 1.0}};
+        doc.strokes.push_back(std::move(s));
+        ++added;
+      }
+      if (doc.strokes.size() >= 4096) break;
+    }
+    note("Figue brushes: added " + std::to_string(added) + " strokes across " + std::to_string(v_targets.size()) + " frames");
+    if (!o.export_strokes.empty()) {
+      std::ofstream out(o.export_strokes, std::ios::binary | std::ios::trunc);
+      out << paint::encode(doc);
+      if (!out) output_error("cannot write " + o.export_strokes);
+    }
+    masks["strokes"] = int(doc.strokes.size());
+    masks["figue_brushes"] = added;
+    summary["masks"] = masks;
+    build_passes();
+    record_plan();
+  }
   adr_finish_settings fs_settings;
   adr_finish_settings_default(&fs_settings);
   fs_settings.mask_mode = spanish ? ADR_MASK_SPANISH : ADR_MASK_RECOVERY;
@@ -1385,7 +1591,8 @@ int Runner::run(const std::string& exe, bool info_only) {
   // One frame on its way out: the engine result plus what the main thread already computed.
   struct DeliverJob {
     int t = 0;
-    FramePtr src;
+    FramePtr src;                 // representative film frame (for byte-identical repeats)
+    FramePtr header_src;          // target host frame (keeps its own header/alpha)
     bool cleaned_frame = false;   // false: the source itself (untouched Spanish frame)
     std::vector<float> cleaned;   // engine output (linear for Cineon)
     std::vector<float> enc;       // Cineon: the repair back in log
@@ -1398,6 +1605,7 @@ int Runner::run(const std::string& exe, bool info_only) {
   auto complete = [&](DeliverJob& job) {
     const int t = job.t;
     const Frame& src = *job.src;
+    const Frame& hdr = job.header_src ? *job.header_src : src;
     FrameStats& st = by_frame.at(t);
     const double t0 = now();
     char err[4096] = {};
@@ -1466,9 +1674,9 @@ int Runner::run(const std::string& exe, bool info_only) {
     // Write.
     const double tw = now();
     WriteSpec ws = spec;
-    ws.like = &src.info;
+    ws.like = &hdr.info;
     try {
-      st.clipped_samples = write_image(st.output, ws, w, h, out, src.alpha.empty() ? nullptr : src.alpha.data());
+      st.clipped_samples = write_image(st.output, ws, w, h, out, hdr.alpha.empty() ? nullptr : hdr.alpha.data());
     } catch (const std::exception& e) {
       throw Failure(kOutput, "output", e.what());
     }
@@ -1520,73 +1728,166 @@ int Runner::run(const std::string& exe, bool info_only) {
     pending.clear();
   };
 
-  // Hands one frame over for finishing. Auto recovery runs here, on the main thread, because the
-  // model shares the engine's device context.
-  auto deliver = [&](int t, const FramePtr& src, const float* cleaned, double engine_ms, bool cleaned_frame) {
-    FrameStats& st = by_frame.at(t);
-    st.engine_ms = engine_ms;
-    st.read_ms = src->read_ms;
-    auto job = std::make_shared<DeliverJob>();
-    job->t = t;
-    job->src = src;
-    job->cleaned_frame = cleaned_frame;
-    if (cleaned_frame) job->cleaned.assign(cleaned, cleaned + samples);
-    if (auto_recovery && cleaned_frame) {
-      const double tr = now();
-      const float* rep = job->cleaned.data();
-      if (cineon) {
-        job->enc.resize(samples);
-        adr_cineon_delta(src->rgb.data(), job->cleaned.data(), job->enc.data(), samples);
-        rep = job->enc.data();
+  auto dispatch_group = [&](int vf, const FramePtr& rep_src, const std::vector<float>& cleaned,
+                            const std::vector<float>& enc, const std::vector<uint8_t>& probability,
+                            const std::vector<uint8_t>& matte, bool have_matte, bool cleaned_frame,
+                            double engine_ms, double recovery_ms, int spots, int fboxes, uint64_t fvetoed,
+                            const std::string& route) {
+    const auto& group_targets = v_to_targets.at(vf);
+    for (size_t gi = 0; gi < group_targets.size(); ++gi) {
+      const int t = group_targets[gi];
+      FrameStats& st = by_frame.at(t);
+      st.route = gi == 0 ? route : (route + "-copy");
+      st.engine_ms = gi == 0 ? engine_ms : 0.0;
+      st.recovery_ms = gi == 0 ? recovery_ms : 0.0;
+      st.read_ms = rep_src->read_ms;
+      if (have_matte) {
+        st.spots_scored = spots;
+        st.matte_pixels = uint64_t(std::count(matte.begin(), matte.end(), uint8_t(1)));
       }
-      int a, b;
-      adr_recovery_neighbours(t, clip_first, clip_last, &a, &b);
-      const FramePtr prev = cache.get(a), next = cache.get(b);
-      std::vector<uint8_t> probability(size_t(pixels), 0);
-      const int spots = adr_recovery_frame(recovery.get(), prev->rgb.data(), src->rgb.data(), next->rgb.data(), rep, w, h,
-                                           size_t(w) * 12, ADR_RECOVERY_INPUT_VIDEO, probability.data(), error, sizeof error);
-      if (spots < 0) throw Failure(kProcessing, "recovery", std::string("auto recovery frame ") + std::to_string(t) + ": " + error);
-      job->matte.resize(size_t(pixels));
-      adr_recovery_matte(probability.data(), size_t(pixels), o.values.d("recovery_confidence"), job->matte.data());
-      job->have_matte = true;
-      st.spots_scored = spots;
-      st.matte_pixels = uint64_t(std::count(job->matte.begin(), job->matte.end(), uint8_t(1)));
-      st.recovery_ms = ms_since(tr);
-      if (o.save_maps) {
+      if (fboxes >= 0) {
+        st.figue_boxes = fboxes;
+        st.figue_vetoed = fvetoed;
+      }
+      if (o.save_maps && have_matte) {
         std::string name = "probability." + std::to_string(t) + ".pgm";
         std::ofstream pgm((fs::path(o.maps_dir) / name).string(), std::ios::binary);
         pgm << "P5\n" << w << " " << h << "\n255\n";
         pgm.write(reinterpret_cast<const char*>(probability.data()), std::streamsize(probability.size()));
         if (!pgm) throw Failure(kOutput, "output", "cannot write the probability map for frame " + std::to_string(t));
       }
+      auto job = std::make_shared<DeliverJob>();
+      job->t = t;
+      job->src = rep_src;
+      job->header_src = t == cad.toHost(vf) ? rep_src : cache.get(t);
+      job->cleaned_frame = cleaned_frame;
+      if (cleaned_frame) job->cleaned = cleaned;
+      if (!enc.empty()) job->enc = enc;
+      if (have_matte) {
+        job->matte = matte;
+        job->have_matte = true;
+      }
+      drain(max_pending - 1);
+      pending.push_back({t, std::async(std::launch::async, [&complete, job] { complete(*job); })});
     }
-    drain(max_pending - 1);
-    pending.push_back({t, std::async(std::launch::async, [&complete, job] { complete(*job); })});
+  };
+
+  // Hands one virtual frame over for finishing (when figue_check is off).
+  auto deliver = [&](int vf, const FramePtr& src, const float* cleaned_ptr, double engine_ms, bool cleaned_frame,
+                     const std::string& route) {
+    std::vector<float> cleaned, enc;
+    if (cleaned_frame) cleaned.assign(cleaned_ptr, cleaned_ptr + samples);
+    std::vector<uint8_t> probability, matte;
+    bool have_matte = false;
+    int spots = -1;
+    double recovery_ms = 0;
+    if (auto_recovery && cleaned_frame) {
+      const double tr = now();
+      const float* rep = cleaned.data();
+      if (cineon) {
+        enc.resize(samples);
+        adr_cineon_delta(src->rgb.data(), cleaned.data(), enc.data(), samples);
+        rep = enc.data();
+      }
+      int va = vf, vb = vf;
+      adr_recovery_neighbours(vf, v_first, v_last, &va, &vb);
+      const FramePtr prev = cache.get(cad.toHost(va)), next = cache.get(cad.toHost(vb));
+      probability.assign(size_t(pixels), 0);
+      spots = adr_recovery_frame(recovery.get(), prev->rgb.data(), src->rgb.data(), next->rgb.data(), rep, w, h,
+                                 size_t(w) * 12, ADR_RECOVERY_INPUT_VIDEO, probability.data(), error, sizeof error);
+      if (spots < 0) throw Failure(kProcessing, "recovery", std::string("auto recovery frame ") + std::to_string(cad.toHost(vf)) + ": " + error);
+      matte.resize(size_t(pixels));
+      adr_recovery_matte(probability.data(), size_t(pixels), o.values.d("recovery_confidence"), matte.data());
+      have_matte = true;
+      recovery_ms = ms_since(tr);
+    }
+    dispatch_group(vf, src, cleaned, enc, probability, matte, have_matte, cleaned_frame, engine_ms, recovery_ms, spots, -1, 0, route);
   };
 
   int exit_code = kOk;
   try {
     // Untouched Spanish frames: no strokes, nothing to repair: the source unchanged.
-    for (int t : untouched) {
-      by_frame[t].route = "unchanged";
-      failed_frame = t;
-      const FramePtr src = cache.get(t);
-      deliver(t, src, src->rgb.data(), 0, false);
-      cache.evict_below(t + 1);
+    for (int vf : untouched) {
+      const int rep_t = cad.toHost(vf);
+      failed_frame = rep_t;
+      const FramePtr src = cache.get(rep_t);
+      deliver(vf, src, src->rgb.data(), 0, false, "unchanged");
+      cache.evict_below(rep_t + 1);
     }
     std::vector<float> out(samples);
     for (auto& pass : passes) {
       std::unique_ptr<adr_sequence, void (*)(adr_sequence*)> sequence(
           adr_sequence_create(context.get(), &engine, w, h, pass.count, error, sizeof error), adr_sequence_destroy);
       if (!sequence) throw Failure(kProcessing, "engine", std::string("sequence: ") + error);
-      std::set<int> wanted(pass.outputs.begin(), pass.outputs.end());
-      const int last_output = pass.outputs.back();
+      std::set<int> wanted_out(pass.outputs.begin(), pass.outputs.end());
+      const int last_ctx = pass.context_out.empty() ? pass.outputs.back() : *pass.context_out.rbegin();
       double engine_ms = 0;
+
+      // Figue check holds restored frames briefly until both neighbours are ready.
+      struct RestoredEntry {
+        int vf = 0;
+        FramePtr src;
+        std::vector<float> cleaned, enc, picture;
+        std::vector<uint8_t> prob;
+        int spots = -1;
+        double engine_ms = 0, recovery_ms = 0;
+        bool dispatched = false;
+      };
+      std::map<int, RestoredEntry> figue_buf;
+      const double conf = o.values.d("recovery_confidence");
+      const uint8_t cut = uint8_t(1 + std::nearbyint(conf * 254.0));
+      auto flush_figue = [&]() {
+        for (auto& kv : figue_buf) {
+          auto& cur = kv.second;
+          if (cur.dispatched || !wanted_out.count(cur.vf)) continue;
+          int va = cur.vf, vb = cur.vf;
+          adr_recovery_neighbours(cur.vf, v_first, v_last, &va, &vb);
+          auto ia = figue_buf.find(va), ib = figue_buf.find(vb);
+          if (ia == figue_buf.end() || ib == figue_buf.end()) continue;
+          const double tf = now();
+          std::array<adr_figue_box, ADR_FIGUE_MAX_BOXES> boxes{};
+          const int nboxes = adr_figue_frame(figue.get(), ia->second.picture.data(), cur.picture.data(),
+                                             ib->second.picture.data(), w, h, boxes.data(), error, sizeof error);
+          if (nboxes < 0)
+            throw Failure(kProcessing, "figue", std::string("Figue check frame ") + std::to_string(cad.toHost(cur.vf)) + ": " + error);
+          uint64_t vetoed = 0;
+          for (int n = 0; n < nboxes; ++n) {
+            const auto& b = boxes[size_t(n)];
+            for (int y = std::max(0, b.y0); y < std::min(h, b.y1); ++y)
+              for (int x = std::max(0, b.x0); x < std::min(w, b.x1); ++x) {
+                auto& v = cur.prob[size_t(y) * w + x];
+                if (v > 1) { v = 1; ++vetoed; }
+              }
+          }
+          std::vector<uint8_t> matte(static_cast<size_t>(pixels));
+          adr_recovery_matte(cur.prob.data(), size_t(pixels), conf, matte.data());
+          cur.recovery_ms += ms_since(tf);
+          cur.dispatched = true;
+          dispatch_group(cur.vf, cur.src, cur.cleaned, cur.enc, cur.prob, matte, true, true, cur.engine_ms,
+                         cur.recovery_ms, cur.spots, nboxes, vetoed, "sequence");
+        }
+        // Evict frames no longer needed by any undispatched target in this pass.
+        std::set<int> needed;
+        for (int wf : wanted_out) {
+          auto it = figue_buf.find(wf);
+          if (it != figue_buf.end() && it->second.dispatched) continue;
+          int va = wf, vb = wf;
+          adr_recovery_neighbours(wf, v_first, v_last, &va, &vb);
+          needed.insert(wf);
+          needed.insert(va);
+          needed.insert(vb);
+        }
+        for (auto it = figue_buf.begin(); it != figue_buf.end();) {
+          if (!needed.count(it->first)) it = figue_buf.erase(it);
+          else ++it;
+        }
+      };
+
       for (;;) {
         const int next_out = adr_sequence_next_output(sequence.get());
-        if (next_out < 0 || pass.origin + next_out > last_output) break;
-        const int frame = pass.origin + next_out;
-        const bool want = wanted.count(frame) != 0;
+        if (next_out < 0 || pass.origin + next_out > last_ctx) break;
+        const int vframe = pass.origin + next_out;
+        const bool want = pass.context_out.count(vframe) != 0;
         const double te = now();
         const int produced = want ? adr_sequence_pull(sequence.get(), out.data(), size_t(w) * 12, error, sizeof error)
                                   : adr_sequence_skip(sequence.get(), error, sizeof error);
@@ -1595,11 +1896,12 @@ int Runner::run(const std::string& exe, bool info_only) {
         if (produced == -1) {
           const int src_index = adr_sequence_next_source(sequence.get());
           if (src_index < 0) throw Failure(kProcessing, "engine", "the engine sequence stalled");
-          const int src_frame = pass.origin + src_index;
+          const int src_vf = pass.origin + src_index;
+          const int src_frame = cad.toHost(src_vf);
           failed_frame = src_frame;
           const FramePtr src = cache.get(src_frame);
           for (int ahead = 1; ahead <= 3; ++ahead)
-            if (src_frame + ahead <= std::min(clip_last, last_output + 3)) cache.prefetch(src_frame + ahead);
+            if (src_vf + ahead <= std::min(v_last, last_ctx + 3)) cache.prefetch(cad.toHost(src_vf + ahead));
           const float* pixels_in = src->rgb.data();
           if (cineon) {
             lin.resize(samples);
@@ -1613,16 +1915,49 @@ int Runner::run(const std::string& exe, bool info_only) {
           continue;
         }
         if (!want) continue;
-        failed_frame = frame;
-        by_frame[frame].route = windowed ? "window" : "sequence";
-        deliver(frame, cache.get(frame), out.data(), engine_ms, true);
-        engine_ms = 0;
+        const int rep_frame = cad.toHost(vframe);
+        failed_frame = rep_frame;
+        if (figue_check) {
+          const double tr = now();
+          RestoredEntry entry;
+          entry.vf = vframe;
+          entry.src = cache.get(rep_frame);
+          entry.cleaned.assign(out.data(), out.data() + samples);
+          const float* rep = entry.cleaned.data();
+          if (cineon) {
+            entry.enc.resize(samples);
+            adr_cineon_delta(entry.src->rgb.data(), entry.cleaned.data(), entry.enc.data(), samples);
+            rep = entry.enc.data();
+          }
+          int va = vframe, vb = vframe;
+          adr_recovery_neighbours(vframe, v_first, v_last, &va, &vb);
+          const FramePtr prev = cache.get(cad.toHost(va)), next = cache.get(cad.toHost(vb));
+          entry.prob.assign(size_t(pixels), 0);
+          entry.spots = adr_recovery_frame(recovery.get(), prev->rgb.data(), entry.src->rgb.data(), next->rgb.data(), rep, w, h,
+                                           size_t(w) * 12, ADR_RECOVERY_INPUT_VIDEO, entry.prob.data(), error, sizeof error);
+          if (entry.spots < 0)
+            throw Failure(kProcessing, "recovery", std::string("auto recovery frame ") + std::to_string(rep_frame) + ": " + error);
+          entry.picture.resize(samples);
+          for (size_t k = 0; k < size_t(pixels); ++k)
+            for (int c = 0; c < 3; ++c)
+              entry.picture[k * 3 + c] = entry.prob[k] >= cut ? entry.src->rgb[k * 3 + c] : rep[k * 3 + c];
+          entry.engine_ms = engine_ms;
+          entry.recovery_ms = ms_since(tr);
+          engine_ms = 0;
+          figue_buf.emplace(vframe, std::move(entry));
+          flush_figue();
+        } else {
+          deliver(vframe, cache.get(rep_frame), out.data(), engine_ms, true, windowed ? "window" : "sequence");
+          engine_ms = 0;
+        }
         // Keep the frames the engine and auto recovery may still need.
-        cache.evict_below(windowed ? frame - 8 : frame - 2);
+        const int keep_vf = windowed ? std::max(v_first, vframe - 8) : std::max(v_first, vframe - 2);
+        cache.evict_below(cad.toHost(keep_vf));
       }
+      if (figue_check) flush_figue();
       sequence.reset();
       adr_context_trim(context.get());
-      if (windowed) cache.evict_below(pass.outputs.back() - 8);
+      if (windowed) cache.evict_below(cad.toHost(std::max(v_first, pass.outputs.back() - 8)));
     }
     drain(0);
   } catch (const Failure& e) {

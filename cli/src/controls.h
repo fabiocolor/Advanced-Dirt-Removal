@@ -63,8 +63,22 @@ inline const std::vector<Control>& controls() {
        "Recovery keeps original detail inside the mask. Spanish dirt removal repairs only inside the mask (manual, frame by frame).", false},
       {"auto_recovery", "Auto recovery", Kind::Choice, 0, 0, 1, {"Off", "On"}, "recovery",
        "On: give back repaired spots the model judges to be real picture detail (neural-network recovery).", false},
+      {"figue_check", "Figue check", Kind::Choice, 0, 0, 1, {"Off", "On"}, "recovery",
+       "On: after Ringo has given detail back, Figue (the dirt detection model) looks at the result with its neighbouring frames and keeps the repair on the spots it recognises as dirt.",
+       false},
       {"recovery_confidence", "Confidence", Kind::Double, .5, .2, .99, {}, "recovery",
        "Give back only spots the model is at least this sure were real picture detail. Higher gives back less. Lower it if real picture is being removed; raise it if dirt comes back.", false},
+      // Repeated frames.
+      {"repeat_mode", "Repeated frames", Kind::Choice, 0, 0, 2, {"Off", "Every N frames", "Detect"}, "repeat",
+       "Off: every frame is a different picture. Every N frames: each film frame appears N times (12 fps on 24). Detect: finds the copies by comparing neighbouring frames, for uneven patterns such as 16 or 18 fps on 24.",
+       false},
+      {"repeat_count", "Copies per frame", Kind::Int, 2, 2, 8, {}, "repeat",
+       "Every N frames: how many times each film frame appears in a row.", false},
+      {"repeat_phase", "First new frame", Kind::Int, 0, 0, 7, {}, "repeat",
+       "Every N frames: the frame of the shot (counting from 0) where the first complete group of copies starts.", false},
+      {"repeat_tolerance", "Copy tolerance (%)", Kind::Double, 0, 0, 5, {}, "repeat",
+       "Detect: largest average difference between a frame and the one before it for the two to count as copies. 0 finds it automatically.",
+       false},
       // View.
       {"view", "View", Kind::Choice, 0, 0, 3, {"Restored", "Red difference", "True difference", "Auto recovery matte"}, "view",
        "Restored: the result. Red difference: grey picture with every repair in red. True difference: the change, amplified. "
