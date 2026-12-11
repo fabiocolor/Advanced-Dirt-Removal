@@ -23,49 +23,72 @@ KERNEL void nn_conv(GLOBAL const float* in, GLOBAL const float* weight, GLOBAL c
   const int t = LID_X;
   const int m0 = GROUP_Y * NN_TM, n0 = GROUP_X * NN_TN;
   const int kk = p.k * p.k, K = p.ci * kk, hw = p.ho * p.wo, N = p.batch * hw;
-  const int tm = (t / 16) * 4, tn = (t % 16) * 4;
+  const int col = t & 63, row0 = t >> 6;
+  const int tm = (t >> 4) * 4, tn0 = t & 15;
+  const int wm = m0 + col, wm_ok = wm < p.co, w_base = wm * K;
+  const int xn = n0 + col, xn_ok = xn < N;
+  const int xb = xn_ok ? (xn / hw) : 0;
+  const int xpix = xn_ok ? (xn - xb * hw) : 0;
+  const int xoy = xpix / p.wo, xox = xpix - xoy * p.wo;
+  const int xiy0 = xoy * p.stride - p.pad, xix0 = xox * p.stride - p.pad;
+  const int xb_ci = xb * p.ci;
+  const int dq = NN_TK / kk, dr = NN_TK - dq * kk;
+  int c_l[4], r_l[4];
+  for (int l = 0; l < 4; ++l) {
+    const int kinit = row0 + l * 4;
+    c_l[l] = kinit / kk;
+    r_l[l] = kinit - c_l[l] * kk;
+  }
   float acc[16];
   for (int a = 0; a < 16; ++a) acc[a] = 0.0f;
   for (int k0 = 0; k0 < K; k0 += NN_TK) {
     for (int l = 0; l < 4; ++l) {
-      const int e = t + l * 256;         /* 0..1023 */
-      /* weights: row kslot, column m */
-      const int ks = e / NN_TM, mm = e % NN_TM;
-      const int kw = k0 + ks, m = m0 + mm;
-      wtile[ks * NN_TM + mm] = (kw < K && m < p.co) ? weight[m * K + kw] : 0.0f;
-      /* inputs: row kslot, column n */
-      const int kx = e / NN_TN, nn = e % NN_TN;
-      const int kidx = k0 + kx, n = n0 + nn;
+      const int ks = row0 + l * 4;
+      const int kw = k0 + ks;
+      wtile[ks * NN_TM + col] = (kw < K && wm_ok) ? weight[w_base + kw] : 0.0f;
       float v = 0.0f;
-      if (kidx < K && n < N) {
-        const int c = kidx / kk, r = kidx % kk, ky = r / p.k, kxx = r % p.k;
-        const int b = n / hw, pix = n % hw, oy = pix / p.wo, ox = pix % p.wo;
-        const int iy = oy * p.stride - p.pad + ky, ix = ox * p.stride - p.pad + kxx;
-        if (iy >= 0 && iy < p.hi && ix >= 0 && ix < p.wi) v = in[((b * p.ci + c) * p.hi + iy) * p.wi + ix];
+      if (kw < K && xn_ok) {
+        const int r = r_l[l];
+        int ky = 0, kxx = 0;
+        if (p.k == 3) {
+          ky = r >= 6 ? 2 : (r >= 3 ? 1 : 0);
+          kxx = r - ky * 3;
+        } else if (p.k > 1) {
+          ky = r / p.k;
+          kxx = r - ky * p.k;
+        }
+        const int iy = xiy0 + ky, ix = xix0 + kxx;
+        if (iy >= 0 && iy < p.hi && ix >= 0 && ix < p.wi)
+          v = in[((xb_ci + c_l[l]) * p.hi + iy) * p.wi + ix];
       }
-      xtile[kx * NN_TN + nn] = v;
+      xtile[ks * NN_TN + col] = v;
+      c_l[l] += dq;
+      r_l[l] += dr;
+      if (r_l[l] >= kk) {
+        r_l[l] -= kk;
+        c_l[l] += 1;
+      }
     }
     BARRIER;
     for (int s = 0; s < NN_TK; ++s) {
       float wv[4], xv[4];
-      for (int a = 0; a < 4; ++a) {
-        wv[a] = wtile[s * NN_TM + tm + a];
-        xv[a] = xtile[s * NN_TN + tn + a];
-      }
+      for (int a = 0; a < 4; ++a) wv[a] = wtile[s * NN_TM + tm + a];
+      for (int c = 0; c < 4; ++c) xv[c] = xtile[s * NN_TN + tn0 + c * 16];
       for (int a = 0; a < 4; ++a)
         for (int c = 0; c < 4; ++c) acc[a * 4 + c] = acc[a * 4 + c] + wv[a] * xv[c];
     }
     BARRIER;
   }
-  for (int a = 0; a < 4; ++a) {
-    const int m = m0 + tm + a;
-    if (m >= p.co) continue;
-    for (int c = 0; c < 4; ++c) {
-      const int n = n0 + tn + c;
-      if (n >= N) continue;
-      const int b = n / hw, pix = n % hw;
-      const int o = (b * p.co + m) * hw + pix;
-      float v = acc[a * 4 + c] + bias[m];
+  for (int c = 0; c < 4; ++c) {
+    const int on = n0 + tn0 + c * 16;
+    if (on >= N) continue;
+    const int ob = on / hw, opix = on - ob * hw;
+    const int ob_co = ob * p.co;
+    for (int a = 0; a < 4; ++a) {
+      const int om = m0 + tm + a;
+      if (om >= p.co) continue;
+      const int o = (ob_co + om) * hw + opix;
+      float v = acc[a * 4 + c] + bias[om];
       if (p.residual) v = v + residual[o];
       if (p.relu) v = v > 0.0f ? v : 0.0f;
       out[o] = v;
