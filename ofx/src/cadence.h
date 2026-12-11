@@ -143,11 +143,11 @@ inline double automaticThreshold(std::vector<double> d) {
 
 // Groups from neighbour differences: diffs[k] compares shot frames k-1 and k
 // (diffs[0] is unused). tolerance > 0: repeats differ by at most this mean
-// difference (fraction of full range); 0: automatic.
-inline Map detect(int first, int last, const std::vector<double>& diffs, double tolerance, double* used = nullptr) {
+// difference (percent of full range); 0: automatic. The returned threshold is a fraction.
+inline Map detect(int first, int last, const std::vector<double>& diffs, double tolerancePercent, double* used = nullptr) {
   const int n = last - first + 1;
   if (n < 1 || int(diffs.size()) != n) throw std::invalid_argument("invalid repeat detection input");
-  const double threshold = tolerance > 0 ? tolerance : automaticThreshold(std::vector<double>(diffs.begin() + 1, diffs.end()));
+  const double threshold = tolerancePercent > 0 ? tolerancePercent / 100.0 : automaticThreshold(std::vector<double>(diffs.begin() + 1, diffs.end()));
   if (used) *used = threshold;
   std::vector<int> starts{first};
   for (int k = 1; k < n; ++k)

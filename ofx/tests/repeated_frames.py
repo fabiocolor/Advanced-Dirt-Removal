@@ -182,6 +182,8 @@ def main():
     args = p.parse_args()
     detect = ["repeat_mode=2"]
     cases = [
+        ("optical-holds", [1, 2, 3, 4, 1], 10, 24, 0.0008,
+         [("one-pass-detect", detect), ("one-pass-tolerance", detect + ["repeat_tolerance=0.5"]), ("off", [])], 0),
         ("16-on-24", [2, 1], 32, 16, 0, [("one-pass-detect", detect), ("off", [])], 0),
         ("18-on-24", [2, 1, 1], 36, 18, 0, [("one-pass-detect", detect), ("off", [])], 0),
         ("18-on-24-noisy-copies", [2, 1, 1], 36, 19, 0.0008, [("one-pass-detect", detect), ("off", [])], 0),

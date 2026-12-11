@@ -156,6 +156,25 @@ on the left and the plugin controls on the right
 | Cleaning defaults (Resolve) | Save as my default, Load my default, Use factory settings |
 | View options | Difference threshold, Red difference intensity, Red highlight opacity, Grayscale background, Difference gain, High frequency sigma, High frequency gain |
 
+### Held frames and optical effects
+
+When a speck repeats with a held picture, ADR can mistake it for a real
+detail. **Repeated frames** groups the copies before tracking and cleaning,
+then puts the same cleaned picture on every frame of the hold. Shot length
+and timing stay unchanged.
+
+- For a steady hold, choose **Every N frames** and set **Copies per frame**
+  to the total length of the hold, including the first frame (2–8).
+  Leave **First new frame** at 0 unless the shot starts partway through a
+  hold. If one partial frame precedes the first complete group, set it to 1.
+- For changing holds (such as 2, 3, then 4 frames), choose **Detect**.
+  Start with **Copy tolerance** at 0 for automatic detection. Check slow
+  motion and dissolves before raising it. Too high a value can freeze motion.
+
+Use this on whole-picture holds. If only one layer is held, apply ADR to
+that layer before compositing when possible. Dirt that persists across
+different pictures may still need a manual repair.
+
 ## Command line
 
 `adr` runs the same cleaning without an OFX host, for scripts, render farms

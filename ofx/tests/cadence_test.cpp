@@ -81,6 +81,7 @@ int main() {
     {"18 on 24 exact", {2, 1, 1}, 0},
     {"16 on 24 noisy copies", {2, 1}, 0.0006},
     {"18 on 24 noisy copies", {2, 1, 1}, 0.0008},
+    {"mixed optical holds", {1, 2, 3, 4, 1}, 0.0008},
     {"12 on 24", {2}, 0},
     {"8 on 24", {3}, 0.0004},
     {"18 on 24 offset", {1, 2, 1}, 0},
@@ -108,11 +109,11 @@ int main() {
     std::vector<double> d(30, 0.0);
     check(cadence::detect(0, 29, d, 0).count() == 1, "still");
   }
-  // Explicit tolerance (fraction of full range).
+  // Explicit tolerance (percent of full range).
   {
     const auto runs = expand({2, 1}, 30);
     auto d = differences(runs, 0.004, 0.01, 7);  // copies too noisy for the automatic split
-    check(join(cadence::detect(0, 29, d, 0.006).runs()) == join(runs), "tolerance");
+    check(join(cadence::detect(0, 29, d, 0.6).runs()) == join(runs), "tolerance");
   }
   // Frame difference measure.
   {

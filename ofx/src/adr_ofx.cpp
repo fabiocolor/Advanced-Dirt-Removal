@@ -825,7 +825,7 @@ std::shared_ptr<const Instance::CadenceEntry> shotCadence(Instance&i,OfxImageEff
    if(t>range[0])diffs[size_t(t-range[0])]=cadence::difference(previous.data(),current.data(),w,h);
    previous.swap(current);
   }
-  double used=0;entry->map=cadence::detect(range[0],range[1],diffs,s.repeatTolerance/100.,&used);
+  double used=0;entry->map=cadence::detect(range[0],range[1],diffs,s.repeatTolerance,&used);
   char line[200];std::snprintf(line,sizeof line," repeated frames detected in %.1f s (copy threshold %.3g%%%s): ",std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count(),used<0?0.:used*100,s.repeatTolerance>0?", set by Copy tolerance":", automatic");
   adrlog::info(i.label()+line+entry->map.summary());
  }
