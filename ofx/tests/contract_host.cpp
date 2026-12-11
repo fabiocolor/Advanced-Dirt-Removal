@@ -154,7 +154,7 @@ int main(int argc,char**argv){
  verify(rejectedMetalSupport>=2,"CPU-only host rejects optional GPU extensions without preventing discovery");
 #endif
  rejectMetalSupport=false;verify(plugin->mainEntry(kOfxActionDescribe,handle,nullptr,nullptr)==kOfxStatOK,"GPU-capable descriptor also accepted");
- verify(plugin->mainEntry(kOfxImageEffectActionDescribeInContext,handle,ip,nullptr)==0,"context");verify(e.parameters.size()==92,"all controls, groups and pages exposed");verify(e.parameters.count("page_paint")==0&&e.parameters["paint"].props.ints[kOfxParamPropSecret]==std::vector<int>{1}&&e.parameters["paint_tool"].props.ints[kOfxParamPropSecret]==std::vector<int>{1},"viewer painting hidden outside Resolve");verify(e.props.pointers.count(kOfxImageEffectPluginPropOverlayInteractV1)==0,"no viewer overlay outside Resolve");for(auto pg:{"page_cleaning","page_recovery","page_view"})verify(e.parameters.count(pg)==1,"inspector page defined");for(auto g:{"detection","processing","safeguards"})verify(e.parameters.count(g)==1,"control group defined");verify(e.parameters["sensitivity"].props.strings[kOfxParamPropParent]==std::vector<std::string>{"detection"},"controls are grouped");verify(e.parameters["figue_check"].props.strings[kOfxParamPropParent]==std::vector<std::string>{"auto_recovery_group"}&&e.parameters["figue_check"].props.ints[kOfxParamPropDefault]==std::vector<int>{0},"Figue check in auto recovery, off by default");for(auto n:{"repeat_mode","repeat_count","repeat_phase","repeat_tolerance"})verify(e.parameters[n].props.strings[kOfxParamPropParent]==std::vector<std::string>{"repeat_group"},"repeated frames grouped");verify(e.parameters["repeat_mode"].props.ints[kOfxParamPropDefault]==std::vector<int>{0},"repeated frames off by default");verify(plugin->mainEntry(kOfxActionCreateInstance,handle,nullptr,nullptr)==0,"create");
+ verify(plugin->mainEntry(kOfxImageEffectActionDescribeInContext,handle,ip,nullptr)==0,"context");verify(e.parameters.size()==93,"all controls, groups and pages exposed");verify(e.parameters.count("page_paint")==0&&e.parameters["paint"].props.ints[kOfxParamPropSecret]==std::vector<int>{1}&&e.parameters["paint_tool"].props.ints[kOfxParamPropSecret]==std::vector<int>{1},"viewer painting hidden outside Resolve");verify(e.props.pointers.count(kOfxImageEffectPluginPropOverlayInteractV1)==0,"no viewer overlay outside Resolve");for(auto pg:{"page_cleaning","page_recovery","page_view"})verify(e.parameters.count(pg)==1,"inspector page defined");for(auto g:{"detection","processing","safeguards"})verify(e.parameters.count(g)==1,"control group defined");verify(e.parameters["sensitivity"].props.strings[kOfxParamPropParent]==std::vector<std::string>{"detection"},"controls are grouped");verify(e.parameters["figue_check"].props.strings[kOfxParamPropParent]==std::vector<std::string>{"auto_recovery_group"}&&e.parameters["figue_check"].props.ints[kOfxParamPropDefault]==std::vector<int>{0},"Figue check in auto recovery, off by default");for(auto n:{"repeat_mode","repeat_count","repeat_phase","repeat_tolerance"})verify(e.parameters[n].props.strings[kOfxParamPropParent]==std::vector<std::string>{"repeat_group"},"repeated frames grouped");verify(e.parameters["repeat_mode"].props.ints[kOfxParamPropDefault]==std::vector<int>{0},"repeated frames off by default");verify(plugin->mainEntry(kOfxActionCreateInstance,handle,nullptr,nullptr)==0,"create");
  // Compact Resolve presentation preserves every existing value/type/range/choice.
  // The normal-host descriptor is an independent ordering of the same controls.
  {
@@ -610,12 +610,14 @@ int main(int argc,char**argv){
 
   paint_ui::setInt(handle,"mask_mode",0);
   paint_ui::refresh(handle);
-  verify(e.parameters.at("paint_figue_generate").props.ints.at(kOfxParamPropEnabled)==std::vector<int>{0},"Figue is disabled in Recovery");
+  verify(e.parameters.at("paint_figue_generate").props.ints.at(kOfxParamPropEnabled)==std::vector<int>{0}&&
+         e.parameters.at("paint_figue_generate_shot").props.ints.at(kOfxParamPropEnabled)==std::vector<int>{0},"Figue is disabled in Recovery");
   clickImport();
   verify(paint_ui::getText(handle,"paint_data")==before,"Figue import in Recovery keeps existing paint");
   paint_ui::setInt(handle,"mask_mode",1);
   paint_ui::refresh(handle);
-  verify(e.parameters.at("paint_figue_generate").props.ints.at(kOfxParamPropEnabled)==std::vector<int>{1},"Figue is enabled for Spanish cleanup");
+  verify(e.parameters.at("paint_figue_generate").props.ints.at(kOfxParamPropEnabled)==std::vector<int>{1}&&
+         e.parameters.at("paint_figue_generate_shot").props.ints.at(kOfxParamPropEnabled)==std::vector<int>{1},"Figue is enabled for Spanish cleanup");
   clickImport();
   const auto after=paint_ui::getText(handle,"paint_data");
   const auto merged=paint::decode(after);

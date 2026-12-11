@@ -16,8 +16,8 @@ namespace {
 constexpr int tile = 256;
 constexpr int overlap = 32;
 constexpr size_t maxPixels = size_t(16) << 20;
-constexpr float lowLogit = 3.4760987f;   // logit(.97), rectangle support and filter threshold
-constexpr float seedLogit = 4.9548205f;  // logit(.993), detector confidence
+constexpr float lowLogit = 2.1972246f;   // logit(.90), rectangle support and filter threshold
+constexpr float seedLogit = 3.4760987f;  // logit(.97), detector confidence
 
 struct Shape { int in, out, kernel; };
 constexpr Shape shapes[] = {

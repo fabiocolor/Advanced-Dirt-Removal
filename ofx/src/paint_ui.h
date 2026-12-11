@@ -115,6 +115,7 @@ void refresh(OfxImageEffectHandle e,bool loadBrush=false){
  for(auto n:{"paint_rect_width","paint_rect_height"})enable(e,n,rect);
  for(auto n:{"paint_previous","paint_next"})enable(e,n,!d.strokes.empty());
  enable(e,"paint_figue_generate",canUseFigue(e));
+ enable(e,"paint_figue_generate_shot",canUseFigue(e));
 }
 // Resolve can report either the completed stroke or its last preview as a
 // later user edit. Keep both versions of that gesture available to compare.
@@ -224,7 +225,8 @@ void command(OfxImageEffectHandle e,Action action){
  }
  store(e,d);refresh(e,true);
 }
-size_t appendFigue(OfxImageEffectHandle e,paint::Document& incoming){
+size_t appendFigue(OfxImageEffectHandle e,paint::Document& incoming,bool* truncated=nullptr){
+  if(truncated)*truncated=false;
   auto current=document(e);
   if(current.strokes.empty()){current.width=incoming.width;current.height=incoming.height;}
   require(current.width==incoming.width&&current.height==incoming.height,
@@ -239,8 +241,10 @@ size_t appendFigue(OfxImageEffectHandle e,paint::Document& incoming){
     return s.shape==paint::Shape::Rectangle&&!s.erase&&s.first==brush.first&&s.last==brush.last&&bounds(s)==bounds(brush);
    });
    if(duplicate)continue;
-   require(current.strokes.size()<4096&&current.nextId<std::numeric_limits<int>::max(),
-           "There is no room for all the Figue brushes on this node.");
+   if(current.strokes.size()>=4096||current.nextId>=std::numeric_limits<int>::max()){
+    if(truncated){*truncated=true;break;}
+    require(false,"There is no room for all the Figue brushes on this node.");
+   }
    brush.id=current.nextId++;
    current.strokes.push_back(std::move(brush));
   }
@@ -285,6 +289,35 @@ void generateFigue(OfxImageEffectHandle e){
           "These Figue brushes are already on this node.");
  }catch(const std::exception& ex){
   adrlog::error(std::string("Figue: ")+ex.what());
+  setText(e,"paint_figue_status",ex.what());
+ }
+}
+
+void generateFigueShot(OfxImageEffectHandle e){
+ try{
+  require(canUseFigue(e),"Select Spanish dirt removal and Clean this clip first.");
+  auto& i=instance(e);
+  const auto generation=i.generation.load();
+  bool cancelled=false;int framesChecked=0,stoppedAtFrame=-1;
+  auto result=calculateFigueShot(e,i,cancelled,framesChecked,stoppedAtFrame);
+  if(cancelled){setText(e,"paint_figue_status","Figue shot analysis cancelled.");return;}
+  require(i.generation==generation&&canUseFigue(e),"The source or paint mode changed during Figue analysis.");
+  if(result.strokes.empty()){
+   setText(e,"paint_figue_status","Figue found no brushes across "+std::to_string(framesChecked)+" frames.");
+   return;
+  }
+  bool truncated=false;
+  const auto added=appendFigue(e,result,&truncated);
+  if(!added){
+   setText(e,"paint_figue_status",truncated?"This node already has 4096 strokes; no room for more Figue brushes.":
+           "These Figue brushes are already on this node.");
+   return;
+  }
+  std::string msg="Added "+std::to_string(added)+(added==1?" Figue brush":" Figue brushes")+" across "+std::to_string(framesChecked)+" frames.";
+  if(truncated||stoppedAtFrame>=0)msg+=" Reached the 4096-stroke limit.";
+  setText(e,"paint_figue_status",msg);
+ }catch(const std::exception& ex){
+  adrlog::error(std::string("Figue shot: ")+ex.what());
   setText(e,"paint_figue_status",ex.what());
  }
 }
@@ -390,10 +423,11 @@ void changed(OfxImageEffectHandle e,OfxPropertySetHandle in){
  char*reason=nullptr;prop->propGetString(in,kOfxPropChangeReason,0,&reason);
  auto found=changeBatches.find(e);
  // Fetch and commit within InstanceChanged, even if the host brackets it.
- if(name&&!std::strcmp(name,"paint_figue_generate")){
+ if(name&&(!std::strcmp(name,"paint_figue_generate")||!std::strcmp(name,"paint_figue_generate_shot"))){
   if(reason&&!std::strcmp(reason,kOfxChangeUserEdited)){
    HostGroup group(found!=changeBatches.end());
-   generateFigue(e);
+   if(!std::strcmp(name,"paint_figue_generate"))generateFigue(e);
+   else generateFigueShot(e);
   }
   return;
  }
@@ -440,9 +474,11 @@ void define(OfxParamSetHandle ps,bool visible,bool groupDefined=false){
   si(p,kOfxParamPropDefault,0);si(p,kOfxParamPropMin,-1000000000);si(p,kOfxParamPropMax,1000000000);si(p,kOfxParamPropSecret,1);
  }
  si(make(kOfxParamTypePushButton,"paint_figue_import","Import Figue brushes","paint_figue_group","Add the Figue detections as editable paint strokes in Spanish dirt removal."),kOfxParamPropSecret,1);
- make(kOfxParamTypePushButton,"paint_figue_generate","Generate Figue brushes","paint_figue_group",
+ make(kOfxParamTypePushButton,"paint_figue_generate","Generate Figue brushes (frame)","paint_figue_group",
       "Analyze this frame and its neighbours and add editable Spanish dirt removal strokes.");
- label("paint_figue_status","Figue status","paint_figue_group","Generate and add brushes on the current frame.");
+ make(kOfxParamTypePushButton,"paint_figue_generate_shot","Generate Figue brushes (shot)","paint_figue_group",
+      "Analyze every frame of this clip (after any upstream node such as Ringo) and add editable Spanish dirt removal strokes across the shot.");
+ label("paint_figue_status","Figue status","paint_figue_group","Generate and add brushes on this frame or the whole shot.");
  {auto p=make(kOfxParamTypeGroup,"paint_options_group","Brush options",detailsParent,nullptr);si(p,kOfxParamPropGroupOpen,0);}
  real("paint_opacity","Opacity","paint_options_group","How strongly the stroke applies.",1,0,1,1);
  real("paint_smoothing","Smoothing","paint_options_group","Smooths the pen path while you paint.",.2,0,.95,.95);

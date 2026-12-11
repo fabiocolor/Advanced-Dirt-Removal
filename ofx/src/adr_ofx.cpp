@@ -455,6 +455,7 @@ void refreshRecoveryUI(OfxImageEffectHandle);
 bool paintHost();
 std::array<int,2> sourceRange(Instance&);
 paint::Document calculateFigue(Instance&,int);
+paint::Document calculateFigueShot(OfxImageEffectHandle,Instance&,bool& cancelled,int& framesChecked,int& stoppedAtFrame);
 #include "paint_ui.h"
 #include "cleaning_profiles.h"
 #include "user_defaults.h"
@@ -711,7 +712,7 @@ void definePages(OfxParamSetHandle ps,bool paintHost){
  const std::vector<std::string> paintPage={
   "mask_mode","paint","paint_outlines","paint_tool","paint_shape","paint_size","paint_softness","paint_undo","paint_redo",
   "paint_stroke_info","paint_previous","paint_next","paint_delete","paint_resume","paint_hold","paint_stroke_on","paint_rect_width","paint_rect_height",
-  "paint_figue_generate","paint_figue_status",
+  "paint_figue_generate","paint_figue_generate_shot","paint_figue_status",
   "paint_opacity","paint_smoothing","paint_pressure","paint_keys",
   "paint_source_kind","paint_source_folder","paint_source_offset","prepare_shot","prepare_folder"
  };
@@ -986,6 +987,12 @@ std::string figueModelPath(){
  if(const char*m=std::getenv("ADR_FIGUE_MODEL"))return m;
  return modelResourcePath("figue-model.bin");
 }
+// Forward declaration so brush generation shares the cached Figue model with Figue check.
+adr_figue* figueModel();
+std::array<int,2> recoveryNeighbours(int f,int first,int last);
+
+constexpr double kFigueBrushSoftness = .25;
+
 // Called from the button's InstanceChanged action. Fetch the source frames
 // without holding an adapter or engine lock: the host may reenter OFX here.
 paint::Document calculateFigue(Instance& i,int time) {
@@ -1025,25 +1032,133 @@ paint::Document calculateFigue(Instance& i,int time) {
  const auto next=pixels(time+1,"Figue next");
 
  char diagnostic[1024]{};
- const auto path=figueModelPath();
- std::unique_ptr<adr_figue,decltype(&adr_figue_destroy)> model(
-     adr_figue_create(context(),path.c_str(),diagnostic,sizeof diagnostic),adr_figue_destroy);
- require(bool(model),diagnostic);
  std::array<adr_figue_box,ADR_FIGUE_MAX_BOXES> boxes{};
- const int count=adr_figue_frame(model.get(),previous.data(),current.data(),next.data(),w,h,
+ const int count=adr_figue_frame(figueModel(),previous.data(),current.data(),next.data(),w,h,
                                 boxes.data(),diagnostic,sizeof diagnostic);
  require(count>=0,diagnostic);
  for(int n=0;n<count;++n){
   const auto& box=boxes[n];
   paint::Stroke stroke;
   stroke.id=result.nextId++;stroke.first=stroke.last=time;stroke.shape=paint::Shape::Rectangle;
-  stroke.softness=0;
+  stroke.softness=kFigueBrushSoftness;
   stroke.diameter=std::max(double(box.x1-box.x0)*result.width/w,double(box.y1-box.y0)*result.height/h);
   stroke.points={{double(box.x0)/w,1.-double(box.y0)/h,1},{double(box.x1)/w,1.-double(box.y1)/h,1}};
   result.strokes.push_back(std::move(stroke));
  }
  paint::validate(result);
  adrlog::info(i.label()+" Figue frame "+std::to_string(time)+": "+std::to_string(count)+" brush proposals");
+ return result;
+}
+
+paint::Document calculateFigueShot(OfxImageEffectHandle e,Instance& i,bool& cancelled,int& framesChecked,int& stoppedAtFrame) {
+ cancelled=false;framesChecked=0;stoppedAtFrame=-1;
+ const auto range=sourceRange(i);
+ require(range[1]>range[0],"Figue needs at least two frames in this clip.");
+ OfxRectD region{};
+ check(fx->clipGetRegionOfDefinition(i.source,range[0],&region),"Figue source region");
+ OfxPropertySetHandle clipProps=nullptr;
+ check(fx->clipGetPropertySet(i.source,&clipProps),"Figue source properties");
+ double par=1;
+ prop->propGetDouble(clipProps,kOfxImagePropPixelAspectRatio,0,&par);
+ require(std::isfinite(par)&&par>0,"Invalid Figue source pixel aspect ratio");
+ const double width=(region.x2-region.x1)/par,height=region.y2-region.y1;
+ require(width>=1&&width<=16384&&height>=1&&height<=16384,"Invalid Figue source picture size");
+ paint::Document result;
+ result.width=int(std::lround(width));result.height=int(std::lround(height));
+
+ int w=0,h=0;
+ std::array<int,4> bounds{};
+ std::array<double,2> scale{};
+ std::map<int,std::vector<float>> cache;
+ auto readFrame=[&](int frame)->const std::vector<float>& {
+  auto it=cache.find(frame);
+  if(it!=cache.end())return it->second;
+  Image image(i.source,frame,nullptr,"Figue shot",true,&region);
+  const std::array<double,2> imageScale{number(image.handle,kOfxImageEffectPropRenderScale,0),
+                                        number(image.handle,kOfxImageEffectPropRenderScale,1)};
+  if(w==0){
+   w=image.width();h=image.height();bounds=image.b;scale=imageScale;
+   require(std::abs(w-width*scale[0])<=2&&std::abs(h-height*scale[1])<=2,
+           "Figue needs the full source picture");
+  }else require(image.b==bounds&&imageScale==scale,"Figue needs frames at the same picture size");
+  std::vector<float> out(size_t(w)*h*3);
+  parallelRows(h,[&](int first,int end){
+   for(int y=first;y<end;++y)for(int x=0;x<w;++x)for(int c=0;c<3;++c)
+    out[(size_t(y)*w+x)*3+c]=image.read(x,y,c);
+  });
+  return cache.emplace(frame,std::move(out)).first->second;
+ };
+
+ // Respect repeated-frame cadence when enabled so each distinct film frame is
+ // analysed once and its Figue brushes hold across all copies of that frame.
+ const Settings s=readSettings(i,range[0]);
+ cadence::Map cad=cadence::identity(range[0],range[1]);
+ if(s.repeatMode==1){
+  cad=cadence::fixed(range[0],range[1],s.repeatCount,s.repeatPhase);
+ }else if(s.repeatMode==2){
+  if(auto cached=shotCadence(i,e,s,range,false))cad=cached->map;
+  else{
+   std::vector<double> diffs(size_t(range[1]-range[0]+1),0.);
+   std::vector<float> prev;
+   for(int t=range[0];t<=range[1];++t){
+    if(fx->abort(e)){cancelled=true;return result;}
+    const auto& cur=readFrame(t);
+    if(t>range[0])diffs[size_t(t-range[0])]=cadence::difference(prev.data(),cur.data(),w,h);
+    prev=cur;
+    cache.erase(t);
+   }
+   cad=cadence::detect(range[0],range[1],diffs,s.repeatTolerance);
+  }
+ }
+
+ const int count=cad.count();
+ const auto vrange=cad.virtualRange();
+ bool progressActive=false,progressIsV2=false;
+ if(progressV2&&progressV2->progressStart&&progressV2->progressUpdate&&progressV2->progressEnd){
+  progressIsV2=true;progressActive=progressV2->progressStart(e,"Generating Figue brushes","adr-figue-shot")==kOfxStatOK;
+ }else if(progressV1&&progressV1->progressStart&&progressV1->progressUpdate&&progressV1->progressEnd){
+  progressActive=progressV1->progressStart(e,"Generating Figue brushes")==kOfxStatOK;
+ }
+ struct EndProgress{OfxImageEffectHandle e;bool active,v2;~EndProgress(){if(active){if(v2)progressV2->progressEnd(e);else progressV1->progressEnd(e);}}} endProgress{e,progressActive,progressIsV2};
+
+ adr_figue* model=figueModel();
+ char diagnostic[1024]{};
+ std::array<adr_figue_box,ADR_FIGUE_MAX_BOXES> boxes{};
+ for(int k=0;k<count;++k){
+  if(fx->abort(e)){cancelled=true;return result;}
+  if(progressActive){
+   const double frac=double(k)/std::max(1,count);
+   const auto st=progressIsV2?progressV2->progressUpdate(e,frac):progressV1->progressUpdate(e,frac);
+   if(st==kOfxStatReplyNo){cancelled=true;return result;}
+  }
+  const int vf=vrange[0]+k;
+  const auto nb=recoveryNeighbours(vf,vrange[0],vrange[1]);
+  const int curT=cad.toHost(vf), prevT=cad.toHost(nb[0]), nextT=cad.toHost(nb[1]);
+  const auto& cur=readFrame(curT);
+  const auto& prev=readFrame(prevT);
+  const auto& next=readFrame(nextT);
+  const int nboxes=adr_figue_frame(model,prev.data(),cur.data(),next.data(),w,h,boxes.data(),diagnostic,sizeof diagnostic);
+  require(nboxes>=0,diagnostic);
+  const auto span=cad.hostSpan(vf,vf);
+  ++framesChecked;
+  bool limitHit=false;
+  for(int n=0;n<nboxes;++n){
+   if(result.strokes.size()>=4096){stoppedAtFrame=span[0];limitHit=true;break;}
+   const auto& box=boxes[n];
+   paint::Stroke stroke;
+   stroke.id=result.nextId++;stroke.first=span[0];stroke.last=span[1];stroke.shape=paint::Shape::Rectangle;
+   stroke.softness=kFigueBrushSoftness;
+   stroke.diameter=std::max(double(box.x1-box.x0)*result.width/w,double(box.y1-box.y0)*result.height/h);
+   stroke.points={{double(box.x0)/w,1.-double(box.y0)/h,1},{double(box.x1)/w,1.-double(box.y1)/h,1}};
+   result.strokes.push_back(std::move(stroke));
+  }
+  const int keepFrom=k>0?cad.toHost(vf):curT;
+  for(auto it=cache.begin();it!=cache.end();)if(it->first<keepFrom)it=cache.erase(it);else ++it;
+  if(limitHit)break;
+ }
+ if(progressActive){if(progressIsV2)progressV2->progressUpdate(e,1.0);else progressV1->progressUpdate(e,1.0);}
+ paint::validate(result);
+ adrlog::info(i.label()+" Figue shot "+std::to_string(range[0])+".."+std::to_string(range[1])+": "+std::to_string(result.strokes.size())+" brush proposals over "+std::to_string(framesChecked)+" frames");
  return result;
 }
 // Weight files are immutable during a host session; install updates with the
