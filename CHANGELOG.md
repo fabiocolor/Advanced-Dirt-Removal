@@ -38,6 +38,12 @@ Changed
   model metadata.
 
 Fixed
+- A 16 or 18 fps clip on a 24 fps timeline in DaVinci Resolve now renders
+  the right picture on every frame. Resolve gives the effect the clip's own
+  neighbouring frames, counted from the frame being rendered, so the shot's
+  running sequence drifted one film frame ahead and the last frame kept its
+  dirt. The effect now notices this and cleans each frame from the
+  neighbours fetched for it, which takes about four times longer (issue #10).
 - When a frame cannot be loaded onto the GPU, the error now gives the reason.
   It could end after "auto recovery:" or "Advanced Dirt Removal upload:" with
   no explanation. Running out of GPU memory is now named, with what to do.

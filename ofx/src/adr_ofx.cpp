@@ -375,6 +375,12 @@ struct Instance {
  int first=0;
  std::atomic<uint64_t> generation{0};
  std::map<int,uint64_t> sourcePrints; // validate local hits too, including after an upstream edit
+ // Frames fetched ahead of the frame being rendered, by host time. When the host later
+ // delivers a different picture at that time, its neighbouring frames depend on the
+ // frame being rendered (Resolve does this for a clip whose frame rate differs from the
+ // timeline), so every frame is cleaned from a window fetched during its own render.
+ std::map<int,uint64_t> fetchedPrints;
+ bool relativeNeighbours=false;
  int cachedFrame=std::numeric_limits<int>::min();
  std::atomic<int> frameW{0},frameH{0}; // last rendered size, so frames-needed can find a cached Spanish clean
  frame_cache::Cache::Frame cached;  // immutable shared output, top-down packed RGB
@@ -434,14 +440,14 @@ struct Instance {
   }
   rendered=servedCached=0;renderMs=0;sourceSeen=flatWarned=rangeWarned=false;
  }
- void close(){sourcePrints.clear();originalSource.clear();preparedFrames.clear();summary("closed");prefetchTime=std::numeric_limits<int>::min();const bool live=sequence!=nullptr;if(sequence)adr_sequence_destroy(sequence);sequence=nullptr;if(history)adr_history_destroy(history);history=nullptr;key.clear();cachedFrame=std::numeric_limits<int>::min();cached.reset();recentClear();clearPins();recoveryIdFor.clear();
+ void close(){sourcePrints.clear();fetchedPrints.clear();originalSource.clear();preparedFrames.clear();summary("closed");prefetchTime=std::numeric_limits<int>::min();const bool live=sequence!=nullptr;if(sequence)adr_sequence_destroy(sequence);sequence=nullptr;if(history)adr_history_destroy(history);history=nullptr;key.clear();cachedFrame=std::numeric_limits<int>::min();cached.reset();recentClear();clearPins();recoveryIdFor.clear();
   // A closed sequence (new settings or clip, error, instance gone) leaves its
   // buffers in the engine's reuse pool. Release them: the next sequence may use
   // other sizes, and on unified-memory Macs pooled buffers are system RAM.
   if(live&&engineContext)adr_context_trim(engineContext);}
  // Host memory purges drop frames and GPU buffers but keep the few-KB
  // motion-history checkpoints, which stay valid for the same key.
- void purge(){originalSource.clear();preparedFrames.clear();summary("host purged caches");prefetchTime=std::numeric_limits<int>::min();prefetch.clear();prefetch.shrink_to_fit();if(sequence)adr_sequence_destroy(sequence);sequence=nullptr;if(engineContext)adr_context_trim(engineContext);cachedFrame=std::numeric_limits<int>::min();cached.reset();paintLayers.clear();recentClear();clearPins();scratch.clear();scratch.shrink_to_fit();}
+ void purge(){fetchedPrints.clear();originalSource.clear();preparedFrames.clear();summary("host purged caches");prefetchTime=std::numeric_limits<int>::min();prefetch.clear();prefetch.shrink_to_fit();if(sequence)adr_sequence_destroy(sequence);sequence=nullptr;if(engineContext)adr_context_trim(engineContext);cachedFrame=std::numeric_limits<int>::min();cached.reset();paintLayers.clear();recentClear();clearPins();scratch.clear();scratch.shrink_to_fit();}
  ~Instance(){recentClear();auto preparation=std::atomic_load(&prepareFeedback);if(preparation){preparation->cancel=true;if(preparation->phase<recovery_feedback::State::Complete)preparation->phase=recovery_feedback::State::Cancelled;}auto feedback=std::atomic_load(&recoveryFeedback);if(feedback){int busy=recovery_feedback::State::Queued;if(!feedback->phase.compare_exchange_strong(busy,recovery_feedback::State::Cancelled)){busy=recovery_feedback::State::Running;feedback->phase.compare_exchange_strong(busy,recovery_feedback::State::Cancelled);}feedback->cancel=true;}close();}
 };
 // All nodes' frame windows share one budget, so many nodes cannot add up to
@@ -913,6 +919,8 @@ bool spanishWindow(OfxImageEffectHandle e,int time){
  auto&i=instance(e);
  return paintHost()&&paint_ui::getInt(e,"paint_source_kind")==0&&!i.prepareRequested&&readSettings(i,time).maskMode==2;
 }
+// Frames cleaned from a fresh window around them instead of the shot's sequence.
+bool cleansByWindow(OfxImageEffectHandle e,int time){return instance(e).relativeNeighbours||spanishWindow(e,time);}
 // Key of a cleaned frame in the shared cache and per-node LRU window (without strokes).
 std::string cleanKeyFor(Instance&i,const std::string&identity,const std::array<int,2>&range,int w,int h,int encoding,bool windowed,int time){
  std::ostringstream ck;ck<<i.id<<'|'<<i.generation<<'|'<<identity<<'|'<<range[0]<<'|'<<range[1]<<'|'<<w<<'x'<<h<<"|enc"<<encoding<<(windowed?"|spanish-window":"")<<"|frame"<<time;return ck.str();
@@ -1520,8 +1528,10 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
   std::string identity;adr_controls c=readControls(i,time,identity);const Settings st=readSettings(i,time);if(st.encoding)c.extended_range=1;
   if(i.prepareRequested)prepareShot(e,i);
   // Windowed Spanish output is kept apart from full-shot output in the shared cache.
-  const bool windowed=spanishWindow(e,time);i.frameW=w;i.frameH=h;
-  std::ostringstream key;key<<identity<<'|'<<range[0]<<'|'<<range[1]<<'|'<<w<<'x'<<h<<'|'<<i.generation<<"|enc"<<st.encoding<<(windowed?"|spanish-window":"")<<"|cadence"<<cad.signature();
+  bool windowed=cleansByWindow(e,time);i.frameW=w;i.frameH=h;
+  std::ostringstream key;
+  auto makeKey=[&]{key.str("");key.clear();key<<identity<<'|'<<range[0]<<'|'<<range[1]<<'|'<<w<<'x'<<h<<'|'<<i.generation<<"|enc"<<st.encoding<<(windowed?"|spanish-window":"")<<"|cadence"<<cad.signature();};
+  makeKey();
   const int sourceKind=paint_ui::getInt(e,"paint_source_kind");
   const bool prepared=sourceKind!=0;
   require(!prepared||cad.identity(),"Repeated frames work with Clean this clip only. Set Repeated frames to Off to use an additional or prepared source.");
@@ -1551,12 +1561,19 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
    if(!haveCurrentSource){auto t0=std::chrono::steady_clock::now();packSource(i,e,source,time,w,h,currentSource,currentFetchMs);currentPrint=frame_cache::fingerprint(currentSource,h,[](int n,auto f){parallelRows(n,f);});haveCurrentSource=true;tShared+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();}
    return currentPrint;};
   if(!prepared&&!skipCleaning){
-   const auto print=sourcePrint();auto prior=i.sourcePrints.find(time);
+   const auto print=sourcePrint();
+   // An upstream edit changes the picture too, but then it matches neither picture of the
+   // previous frame; with relative neighbours it repeats or follows that frame.
+   auto seen=[&](const std::map<int,uint64_t>&m,int t){auto f=m.find(t);return f!=m.end()&&f->second==print;};
+   if(auto ahead=i.fetchedPrints.find(time);!i.relativeNeighbours&&cad.identity()&&ahead!=i.fetchedPrints.end()&&ahead->second!=print&&(seen(i.sourcePrints,time-1)||seen(i.fetchedPrints,time-1))){
+    i.relativeNeighbours=true;i.close();windowed=true;makeKey();traceWhat="render";
+    adrlog::info(i.label()+" frame "+std::to_string(time)+" differs from the copy fetched while rendering an earlier frame: the host gives neighbouring frames relative to the frame being rendered (for example a clip whose frame rate differs from the timeline). Each frame is now cleaned from its own neighbours, which is slower.");
+   }
+   auto prior=i.sourcePrints.find(time);
    if(prior!=i.sourcePrints.end()&&prior->second!=print){
     // Hosts may omit a Source-change notification. A changed current source
     // invalidates motion history and every local/shared frame for this instance.
-    i.close();++i.generation;key.str("");key.clear();
-    key<<identity<<'|'<<range[0]<<'|'<<range[1]<<'|'<<w<<'x'<<h<<'|'<<i.generation<<"|enc"<<st.encoding<<(windowed?"|spanish-window":"")<<"|cadence"<<cad.signature();
+    i.close();++i.generation;makeKey();
     traceWhat="render";adrlog::info(i.label()+" source changed; discarded cached cleaning and motion history");
    }
    i.sourcePrints[time]=print;
@@ -1651,7 +1668,28 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
     // A fresh sequence over this frame's window only; no motion history.
     if(i.sequence)adr_sequence_destroy(i.sequence);i.sequence=nullptr;
     if(i.history)adr_history_destroy(i.history);i.history=nullptr;
-    const int first=std::max(vrange[0],vtime-kSpanishBack),last=std::min(vrange[1],vtime+kSpanishAhead),target=vtime-first;
+    int first=std::max(vrange[0],vtime-kSpanishBack),last=std::min(vrange[1],vtime+kSpanishAhead);
+    // Relative neighbours: the host repeats the clip's first or last picture for times
+    // beyond it, and a repeated picture beside this frame would hide its dirt. Fetch the
+    // window first and leave out the repeats at either end.
+    std::vector<std::vector<float>> held;
+    if(i.relativeNeighbours){
+     const int n=last-first+1,t=vtime-first;held.resize(size_t(n));std::vector<uint64_t> prints(static_cast<size_t>(n));
+     for(int k=0;k<n;++k){
+      require(!fx->abort(e),"render aborted",kOfxStatFailed);
+      if(k==t){prints[size_t(k)]=sourcePrint();continue;}
+      auto tf=std::chrono::steady_clock::now();
+      readSource(i,e,cad.toHost(first+k),w,h,source.b,held[size_t(k)]);
+      tFetch+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tf).count();
+      prints[size_t(k)]=frame_cache::fingerprint(held[size_t(k)],h,[](int rows,auto f){parallelRows(rows,f);});
+     }
+     int a=0,b=n-1;
+     while(a<t&&prints[size_t(a)]==prints[size_t(a+1)])++a;
+     while(b>t&&prints[size_t(b)]==prints[size_t(b-1)])--b;
+     held.erase(held.begin()+b+1,held.end());held.erase(held.begin(),held.begin()+a);
+     last=first+b;first+=a;
+    }
+    const int target=vtime-first;
     std::unique_ptr<adr_sequence,void(*)(adr_sequence*)> seq(adr_sequence_create(context(),&c,w,h,last-first+1,error,sizeof(error)),adr_sequence_destroy);
     require(seq!=nullptr,std::string("Advanced Dirt Removal sequence: ")+error,kOfxStatFailed);
     i.key=key.str();i.first=range[0];
@@ -1670,6 +1708,7 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
      // always describe the pixels that were cleaned.
      const float* pixels=nullptr;
      if(first+pending==vtime){sourcePrint();pixels=currentSource.data();}
+     else if(!held.empty())pixels=held[size_t(pending)].data();
      else{readSource(i,e,cad.toHost(first+pending),w,h,source.b,rgb);pixels=rgb.data();}
      tFetch+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tf).count();
      hashFrame("in",cad.toHost(first+pending),pixels,size_t(w)*h*3);
@@ -1746,6 +1785,11 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
     if(srcTime==vtime){sourcePrint();pixels=currentSource.data();if(i.prefetchTime==srcTime)i.prefetchTime=std::numeric_limits<int>::min();}
     else if(i.prefetchTime==srcTime&&i.prefetchKey==i.key){pixels=i.prefetch.data();i.prefetchTime=std::numeric_limits<int>::min();}
     else{readSource(i,e,cad.toHost(srcTime),w,h,source.b,rgb);pixels=rgb.data();}
+    if(srcTime!=vtime&&cad.identity()&&!i.relativeNeighbours){
+     const auto& fetched=pixels==i.prefetch.data()?i.prefetch:rgb;
+     i.fetchedPrints[srcTime]=frame_cache::fingerprint(fetched,h,[](int n,auto f){parallelRows(n,f);});
+     while(!i.fetchedPrints.empty()&&i.fetchedPrints.begin()->first<time-kWarmupBack)i.fetchedPrints.erase(i.fetchedPrints.begin());
+    }
     tFetch+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tf).count();
     hashFrame("in",cad.toHost(srcTime),pixels,size_t(w)*h*3);
     std::vector<float> raw,lin;if(st.encoding){raw.assign(pixels,pixels+size_t(w)*h*3);toLinear(raw,lin);pixels=lin.data();}
@@ -1974,7 +2018,7 @@ ss(p,kOfxPropLabel,ADR_PLUGIN_LABEL);ss(p,kOfxImageEffectPluginPropGrouping,"Fab
    // first frame. Before Detect has compared the shot, it needs the whole shot.
    const auto entry=shotCadence(i,e,readSettings(i,t),r,false);
    const bool wholeShot=!entry||i.prepareRequested||i.calculateRequested||i.recoveryState==Instance::Queued||i.recoveryState==Instance::Running;
-   const bool windowed=spanishWindow(e,t);
+   const bool windowed=cleansByWindow(e,t);
    auto span=[&](int back,int ahead){const auto&m=entry->map;const auto vr=m.virtualRange();const int vt=m.toVirtual(t);
     v[0]=std::min(m.toHost(std::max(vr[0],vt-back)),t);v[1]=std::max(m.toHost(std::min(vr[1],vt+ahead)),t);};
    if(wholeShot){v[0]=r[0];v[1]=r[1];}

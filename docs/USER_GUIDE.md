@@ -50,11 +50,13 @@ both copies looks like part of the picture and is left. Only the frames without
 a copy are cleaned, and on playback the dirt flickers on and off, so the export
 can look as if it was not cleaned at all.
 
-In DaVinci Resolve, clean the clip on a timeline that runs at the clip's own
-frame rate (the scan rate, for example 18 fps for much Super 8 film), render it
-there, and do the frame rate conversion afterwards. If only a converted file is
-available, remove the repeated frames before cleaning, or use **Repeated
-frames** (below).
+In DaVinci Resolve, a clip at its scan rate (for example 18 fps for much
+Super 8 film) can go straight onto a 24 fps timeline. Resolve repeats its
+frames after the effect, and the effect cleans each film frame from the film
+frames around it, so every copy is clean. This takes about four times longer
+than cleaning on a timeline at the clip's own frame rate, which is still the
+fastest way. If only a converted file is available, remove the repeated frames
+before cleaning, or use **Repeated frames** (below).
 
 ### Repeated frames
 
