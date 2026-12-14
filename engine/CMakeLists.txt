@@ -131,6 +131,17 @@ add_library(adr_engine_static STATIC $<TARGET_OBJECTS:adr_engine_objects>)
 target_link_libraries(adr_engine_static PUBLIC ${ADR_LINK_LIBS})
 target_include_directories(adr_engine_static PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
+# Engine unit tests (CTest).
+option(ADR_BUILD_ENGINE_TESTS "Build the engine unit tests" ON)
+if(ADR_BUILD_ENGINE_TESTS)
+  enable_testing()
+  # High frequency view against the spec's golden fixture (tests/high_frequency).
+  add_executable(adr_high_frequency_test tests/high_frequency_test.cpp)
+  target_link_libraries(adr_high_frequency_test PRIVATE adr_engine_static)
+  add_test(NAME adr_high_frequency COMMAND adr_high_frequency_test
+           ${CMAKE_CURRENT_SOURCE_DIR}/../tests/high_frequency/high_frequency_golden.json)
+endif()
+
 if(ADR_GROUPS STREQUAL "all")
   file(GLOB ADR_TOOL_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/*.cpp)
 else()

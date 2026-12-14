@@ -44,6 +44,13 @@ adr clean -i /scans/reel1 -o /out/reel1 --frames 1004-1006 \
 
 # Review: grey picture with every repair in red
 adr clean -i /scans/reel1 -o /out/review --frames 1001-1010 --view red_difference
+
+# Review: High frequency view of the restored frames
+adr clean -i /scans/reel1 -o /out/review --frames 1001-1010 --view high_frequency
+
+# High frequency view of frames cleaned elsewhere (no cleaning), as 8-bit DPX stills
+adr high-frequency -i /restored/reel1 -o /out/hf --frames 1001-1010 \
+    --format dpx --dpx-bits 8
 ```
 
 `adr help` documents every option. `adr params` lists every control as JSON,
@@ -96,7 +103,8 @@ channels and format across the sequence.
   the samples whose code the clipping changed. With Cineon log, repairs in
   very dark or very bright areas can land outside the 10-bit range; the plugin
   delivers the same values to its host, which clips them the same way when it
-  writes DPX. Alpha is passed through.
+  writes DPX. Alpha is passed through (written opaque in the High frequency
+  view).
 - Each file is written under a temporary name and renamed when complete, so a
   failed or interrupted run never leaves a half-written frame.
 
@@ -123,10 +131,57 @@ are refused (exit code 2).
 | Safeguards | `motion_guard`, `shot_changes`, `shot_guard`, `flash_guard` |
 | Input | `encoding` (`video`, `cineon_log`) |
 | Recovery | `mask_mode` (`recovery`, `spanish_dirt_removal`), `auto_recovery`, `recovery_confidence` |
-| View | `view` (`restored`, `red_difference`, `true_difference`, `auto_recovery_matte`), `difference_threshold`, `red_intensity`, `red_opacity`, `gray_background`, `difference_gain` |
+| View | `view` (`restored`, `red_difference`, `true_difference`, `auto_recovery_matte`, `high_frequency`), `difference_threshold`, `red_intensity`, `red_opacity`, `gray_background`, `difference_gain`, `hf_sigma`, `hf_gain` |
 
 What each control does is described in the [user guide](USER_GUIDE.md).
 `adr params` prints the full table (type, default, range, choices, help).
+
+## High frequency view
+
+The **High frequency** view is the same picture as the plugin's High frequency
+view and the Experiment Review Hub's (Fabiocolor High frequency view spec v1;
+the plugin and the tool call the same engine function,
+`adr_high_frequency`). Per channel, on the frame's code values:
+
+    out = 0.5 + (picture - Gaussian(picture, sigma)) * gain
+
+Flat areas are mid grey; specks, scratches, stains and soft or smeared repairs
+stand out. It is display only and never changes the cleaning.
+
+| Option | Control | Default | Range | Meaning |
+| --- | --- | --- | --- | --- |
+| `--hf-sigma S` | `hf_sigma` | 6 | 0.5–50 | Blur size in full-resolution pixels. Smaller shows only grain and dust; larger also shows stains and soft smears. |
+| `--hf-gain G` | `hf_gain` | 4 | 0–20 | Amplification of the detail around mid grey. |
+
+Two ways to use it:
+
+- `adr clean ... --view high_frequency [--hf-sigma S] [--hf-gain G]` writes the
+  view of the restored frames (after masks and auto recovery), exactly as the
+  plugin shows it.
+- `adr high-frequency -i INPUT -o DIR [--frames A-B] [--hf-sigma S] [--hf-gain G]`
+  renders the view of frames as they are on disk, with no cleaning: for
+  checking frames cleaned with DustBuster+, Phoenix or by hand. Each frame is
+  filtered on its own (no neighbouring frames are read, no GPU is used). It
+  takes the same input, `--frames`, `--single`, output (`--format`,
+  `--dpx-bits`, `--exr-type`, `--exr-compression`, `--output-pattern`,
+  `--overwrite`), `--json`, `--dry-run`, `--quiet` and `--no-hash` options as
+  `adr clean`, with the same safety rules (never the input folder or an input
+  file). Cleaning options and controls are refused (exit code 2). Its JSON
+  summary has `input`, `view` (`hf_sigma`, `hf_gain`), `output`, `frames`
+  (`status`, `source`, `output`, `ms`, `clipped_samples`, `output_sha256`),
+  `totals`, `warnings` and `ok`.
+
+```sh
+adr high-frequency -i /restored/reel1 -o /out/hf --frames 1001-1010 --hf-sigma 3
+adr high-frequency -i /restored/reel1/reel1.00001005.dpx -o /out/hf \
+    --format dpx --dpx-bits 8 --output-pattern hf.%08d.dpx
+```
+
+The output keeps the input format by default. The view is not clamped:
+OpenEXR keeps values below 0 and above 1, and DPX clips them to 0–1 as a
+display would (`clipped_samples` counts them). Alpha is written opaque. There
+is no PNG output; for review stills use 8-bit DPX
+(`--format dpx --dpx-bits 8`), which most viewers and Resolve open.
 
 ## Auto recovery
 

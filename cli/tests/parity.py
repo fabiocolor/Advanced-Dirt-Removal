@@ -175,6 +175,8 @@ def main():
              cli=["--warmup", "all"]),
         dict(name="dpx-red-difference", input=dpx, folder=a.dpx, clip=dpx_clip, frames=t[:2], controls={"view": 1, "red_intensity": 12, "red_opacity": 0.6, "gray_background": 0.5, "difference_threshold": 0.2}),
         dict(name="dpx-true-difference", input=dpx, folder=a.dpx, clip=dpx_clip, frames=t[:2], controls={"view": 2, "difference_gain": 10}),
+        dict(name="dpx-high-frequency", input=dpx, folder=a.dpx, clip=dpx_clip, frames=t[:2], controls={"view": 4, "hf_sigma": 2.5, "hf_gain": 12}),
+        dict(name="dpx-cineon-high-frequency-defaults", input=dpx, folder=a.dpx, clip=dpx_clip, frames=t[:1], controls={"view": 4, "encoding": 1}),
         dict(name="dpx-spanish-boxes-resolve", input=dpx, folder=a.dpx, clip=dpx_clip, frames=t, controls={"mask_mode": 1, "encoding": 1},
              cli=["--boxes", boxes_path], host="resolve", strokes=True),
         dict(name="dpx-recovery-boxes-resolve", input=dpx, folder=a.dpx, clip=dpx_clip, frames=t, controls={"encoding": 1},

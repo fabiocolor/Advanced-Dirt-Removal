@@ -13,7 +13,17 @@ Added
 - **High frequency** view: the restored picture minus a Gaussian blur, amplified
   around 0.5 grey, for checking repairs. New **High frequency sigma** and
   **High frequency gain** view options for reviewing manual cleanup in Spanish dirt removal.
-  Display only.
+  Display only. It follows the Fabiocolor High frequency view spec v1, the
+  same definition as the Experiment Review Hub, and is checked against the
+  spec's golden fixture (`tests/high_frequency`, CTest `adr_high_frequency`).
+- Command-line tool: `adr clean --view high_frequency --hf-sigma S --hf-gain G`,
+  and `adr high-frequency -i FRAMES -o DIR` renders the High frequency view of
+  existing frames without cleaning (to check frames cleaned with DustBuster+,
+  Phoenix or by hand). The plugin and the tool use one engine function,
+  `adr_high_frequency`, so their pictures are identical.
+- Engine API: `adr_high_frequency`, `ADR_VIEW_HIGH_FREQUENCY` and the
+  `hf_sigma`/`hf_gain` fields of `adr_finish_settings` (appended; rebuild hosts
+  that link the shared engine library).
 - **Figue brushes** generate editable Spanish dirt removal strokes from the
   current frame and its neighbours locally in Resolve.
 - **Figue check** in Ringo auto recovery: Figue looks at the restored picture and
