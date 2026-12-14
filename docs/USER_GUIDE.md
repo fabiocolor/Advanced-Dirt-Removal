@@ -247,7 +247,11 @@ keep the repair on dirt that auto recovery would give back:
   spot auto recovery would give back, the check looks for what the spot holds
   in both neighbouring frames, around the frames' overall movement. When
   neither has it, the spot keeps its repair. This catches large blobs, hairs
-  and fibres.
+  and fibres. Water spray, rain and sparks are in neither frame either. The
+  test leaves a spot to auto recovery when the picture around it changes from
+  frame to frame, or when several such spots are close together. Most spray
+  is caught that way, but not all of it: on shots with spray or rain, check
+  the **Auto recovery matte** view, or turn **Dirt check** off.
 - **Dirt detection model.** A second model, which recognises dirt, looks at
   the picture auto recovery produced, together with the neighbouring frames,
   and keeps the repair on up to six small spots per frame that it recognises.

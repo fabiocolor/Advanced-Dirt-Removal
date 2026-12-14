@@ -25,7 +25,8 @@ Added
   would give back, with two checks. The neighbour test looks for each sizeable
   spot's content in the previous and next frames, around the frames' overall
   movement; one-frame dirt (blobs, hairs, fibres) is in neither, while real
-  picture that moved is. The dirt detection model recognises small dirt in the
+  picture that moved is. Spots in moving texture (spray, rain) or in showers
+  of such spots are left to auto recovery. The dirt detection model recognises small dirt in the
   restored picture (builds with the model). On the command line:
   `--dirt-check on` and `--find-dirt`.
 - **Find dirt** also adds a brush for every spot the neighbour test finds, so

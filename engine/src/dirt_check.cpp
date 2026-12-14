@@ -219,9 +219,39 @@ std::vector<Found> unmatched(const Plane& raw, const float* prev, const float* n
     if (np < 0) np = nn;
     if (nn < 0) nn = np;
     if (np < 0) continue;  // nothing around the spot lines up with either neighbour
-    if (bp > std::max(1.6 * np, 0.04) && bn > std::max(1.6 * nn, 0.04)) out.push_back({box, members});
+    if (!(bp > std::max(1.6 * np, 0.04) && bn > std::max(1.6 * nn, 0.04))) continue;
+    // Moving texture (water spray, rain, sparkle) is also in neither neighbour.
+    // Unlike dirt, the picture around it changes against both neighbours.
+    const int ring = std::max(24, int(std::lround(48 * std::sqrt(scale))));
+    size_t changed = 0, total = 0;
+    for (int y = std::max(0, b.y0 - ring); y < std::min(h, b.y1 + ring); y += 2)
+      for (int x = std::max(0, b.x0 - ring); x < std::min(w, b.x1 + ring); x += 2) {
+        if (x >= b.x0 && x < b.x1 && y >= b.y0 && y < b.y1) continue;
+        const int px = std::clamp(x + psx, 0, w - 1), py = std::clamp(y + psy, 0, h - 1);
+        const int qx = std::clamp(x + nsx, 0, w - 1), qy = std::clamp(y + nsy, 0, h - 1);
+        const float v = c.at(x, y);
+        changed += std::fabs(v - p.at(px, py)) > 0.06f && std::fabs(v - n.at(qx, qy)) > 0.06f;
+        ++total;
+      }
+    if (total && changed > 0.03 * double(total)) continue;
+    out.push_back({box, members});
   }
-  return out;
+  // ... and it comes in showers: a spot with three or more others close by is
+  // taken as moving texture too. Dirt is scattered.
+  const double near = 210 * std::sqrt(scale);
+  std::vector<uint8_t> crowded(out.size(), 0);
+  for (size_t i = 0; i < out.size(); ++i) {
+    const double xi = 0.5 * (out[i].box.x0 + out[i].box.x1), yi = 0.5 * (out[i].box.y0 + out[i].box.y1);
+    int others = 0;
+    for (size_t j = 0; j < out.size(); ++j)
+      if (j != i && std::hypot(0.5 * (out[j].box.x0 + out[j].box.x1) - xi, 0.5 * (out[j].box.y0 + out[j].box.y1) - yi) < near)
+        ++others;
+    crowded[i] = others >= 3;
+  }
+  std::vector<Found> kept;
+  for (size_t i = 0; i < out.size(); ++i)
+    if (!crowded[i]) kept.push_back(std::move(out[i]));
+  return kept;
 }
 
 // Pixels that differ from both neighbours, aligned at the overall shift, in the
