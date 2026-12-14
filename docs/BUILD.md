@@ -17,6 +17,8 @@ opened at run time.
 - `ofx/resources/recovery-model.bin`: bundled auto-recovery weights.
 - `installers/{mac,win,linux}`: platform packages.
 - `tests/engine_hashes.json`: deterministic synthetic fixtures and hashes.
+- `tests/high_frequency/`: the High frequency view spec's reference
+  implementation and golden fixture, shared with the Experiment Review Hub.
 - `tools/check_release.py`: engine and contract checks, local sanitization.
 - `tools/stage_release.py`: hash-verified local download assembly.
 
@@ -54,6 +56,7 @@ bundle to your host's OFX plugin folder (see [INSTALL.md](INSTALL.md)).
 | `ADR_WITH_CUDA` | OFF | CUDA backend (NVIDIA, compute capability 7.5 and newer); needs the CUDA toolkit (`nvcc`) at build time |
 | `ADR_WITH_CPU` | ON | CPU fallback, used when no GPU backend can start |
 | `ADR_BUILD_TESTS` | ON | OFX contract test host (`adr_ofx_contract`) |
+| `ADR_BUILD_ENGINE_TESTS` | ON | Engine unit tests run by `ctest` (`adr_high_frequency`: the High frequency view against `tests/high_frequency/high_frequency_golden.json`) |
 | `ADR_BUILD_CLI` | ON | The `adr` command-line tool (`build/cli/adr`) |
 | `ADR_BUILD_CLI_TESTS` | ON (OFF on Windows) | Parity host that loads the built plugin (`adr_plugin_parity`) |
 | `CMAKE_OSX_ARCHITECTURES` | `arm64;x86_64` | macOS universal binary; set `arm64` for a faster local build |
