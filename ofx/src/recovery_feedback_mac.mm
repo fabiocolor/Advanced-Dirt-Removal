@@ -1,5 +1,6 @@
 #include "recovery_feedback.h"
 #import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
 #include <chrono>
 #include <algorithm>
 #include <cstdio>
@@ -36,11 +37,7 @@ static std::atomic<bool> presentationUsed{false};
  const double elapsed=busy?std::chrono::duration<double>(std::chrono::steady_clock::now()-opened).count():snapshot->seconds.load();
  self.bar.indeterminate=phase==S::Queued||total<=0;
  if(self.bar.indeterminate)[self.bar startAnimation:nil];else{[self.bar stopAnimation:nil];self.bar.doubleValue=100.*done/std::max(1,total);}
- if(phase==S::Queued)self.status.stringValue=snapshot->cancel?@"Cancelling…":@"Waiting for Resolve to start calculation…";
- else if(phase==S::Running)self.status.stringValue=[NSString stringWithFormat:@"%@ %d / %d frames (%.0f%%)",snapshot->cancel?@"Cancelling":@"Calculating",done,total,100.*done/std::max(1,total)];
- else if(phase==S::Complete)self.status.stringValue=[NSString stringWithFormat:@"Complete — %d frames",done];
- else if(phase==S::Cancelled)self.status.stringValue=[NSString stringWithFormat:@"Cancelled — %d / %d frames saved",done,total];
- else self.status.stringValue=@"Calculation failed — see the plugin error";
+ self.status.stringValue=[NSString stringWithUTF8String:recovery_feedback::statusText(*snapshot).c_str()];
  self.detail.stringValue=[NSString stringWithFormat:@"Elapsed: %.1f seconds%@",elapsed,busy&&snapshot->cancel?@" · stopping at a safe boundary":@""];
  const char*hint=recovery_feedback::queuedHint(*snapshot,elapsed);
  self.hint.stringValue=hint?[NSString stringWithUTF8String:hint]:@"";
@@ -95,6 +92,27 @@ void show(const std::shared_ptr<State>&state){
  ui.timer=[NSTimer timerWithTimeInterval:.1 repeats:YES block:^(NSTimer*){[ui tick];}];
  [[NSRunLoop mainRunLoop]addTimer:ui.timer forMode:NSRunLoopCommonModes];
  [ui.panel center];[ui.panel orderFront:nil];state->presented=ui.panel.visible;[ui tick];
+}
+// Work running on the main thread (inside a host UI callback) calls this between
+// steps. It redraws the panels and takes clicks on them, in a private run-loop
+// mode so no host timer or event handler runs inside the callback. Events for
+// other windows stay queued for the host.
+void pump(){
+ if(!NSApp||![NSThread isMainThread]||!controllers.count)return;
+ NSString *mode=@"FBCADRProgressPump";
+ const NSEventMask mouse=NSEventMaskLeftMouseDown|NSEventMaskLeftMouseUp|NSEventMaskLeftMouseDragged;
+ for(int n=0;n<32;++n){
+  NSEvent *event=[NSApp nextEventMatchingMask:mouse untilDate:nil inMode:mode dequeue:NO];
+  FBCADRRecoveryProgress *target=nil;
+  for(FBCADRRecoveryProgress *ui in controllers)if(event&&event.window==ui.panel)target=ui;
+  if(!target)break;
+  event=[NSApp nextEventMatchingMask:mouse untilDate:nil inMode:mode dequeue:YES];
+  if(event.type!=NSEventTypeLeftMouseDown)continue;
+  const NSPoint at=[target.button convertPoint:event.locationInWindow fromView:nil];
+  if(NSPointInRect(at,target.button.bounds))[target cancelOrClose:target.button];
+ }
+ for(FBCADRRecoveryProgress *ui in [controllers copy]){[ui tick];[ui.panel displayIfNeeded];}
+ [CATransaction flush];
 }
 void shutdown(){
  if(!presentationUsed.load())return;

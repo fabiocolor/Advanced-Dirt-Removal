@@ -58,23 +58,8 @@ void refresh(Panel& panel) {
   ? std::chrono::duration<double>(std::chrono::steady_clock::now() - panel.opened).count()
   : state.seconds.load();
 
- wchar_t status[128]{};
- switch (phase) {
-  case State::Queued:
-   std::swprintf(status, 128, L"%ls", cancelling ? L"Cancelling..." : L"Waiting for Resolve to start calculation...");
-   break;
-  case State::Running:
-   std::swprintf(status, 128, L"%ls %d / %d frames (%d%%)", cancelling ? L"Cancelling" : L"Calculating", done, total, percent);
-   break;
-  case State::Complete:
-   std::swprintf(status, 128, L"Complete: %d frames", done);
-   break;
-  case State::Cancelled:
-   std::swprintf(status, 128, L"Cancelled: %d / %d frames saved", done, total);
-   break;
-  default:
-   std::swprintf(status, 128, L"Calculation failed. See the plug-in error.");
- }
+ wchar_t status[192]{};
+ MultiByteToWideChar(CP_UTF8, 0, statusText(state).c_str(), -1, status, 192);
  wchar_t details[128]{};
  std::swprintf(details, 128, L"Elapsed: %.1f seconds%ls", elapsed, cancelling ? L" (stopping at a safe boundary)" : L"");
 

@@ -214,7 +214,9 @@ The model's weights are under CC BY-NC 4.0, not the MIT licence of the code
   **Cancel calculation**, which stops a queued or running calculation
   immediately (including when **Bypass** is on or the node is cached). If
   Resolve has not started a full render yet, the status says so. Maps that are
-  already saved are reused. On Windows a small panel also shows the progress.
+  already saved are reused. A small panel also shows the progress, with its own
+  **Cancel** (on Linux it is the desktop's zenity progress dialog; without
+  zenity only **Calculation** shows the progress).
 - Saved mattes are reused automatically while the shot and cleaning settings
   stay the same. Changing **Confidence** updates the result immediately without
   recalculating.
@@ -264,6 +266,12 @@ frame and its neighbours on your machine and adds the resulting rectangles
 as ordinary paint strokes on that frame. **Show strokes** and **Next stroke**
 let you review, resize, disable or delete them. **Undo paint** reverses the
 addition in one step. The project saves the brushes with the rest of the node.
+
+**Generate Figue brushes (shot)** checks every frame of the clip the same way
+and adds all the brushes at once (with **Repeated frames** on, each film frame
+is checked once and its brushes cover all its copies). Resolve's controls wait
+while it works; a progress panel shows how far it has got, and its **Cancel**
+stops the check without adding any brushes.
 
 Use **High frequency** while you paint or review Figue brushes. It makes fine
 detail and residual dirt easier to see. Switch to **Restored** to check the

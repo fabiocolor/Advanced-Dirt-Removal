@@ -1066,6 +1066,21 @@ paint::Document calculateFigueShot(OfxImageEffectHandle e,Instance& i,bool& canc
  paint::Document result;
  result.width=int(std::lround(width));result.height=int(std::lround(height));
 
+ // A native panel shows progress and takes Cancel while this runs on the
+ // host's UI thread, which cannot redraw the inspector until it returns.
+ auto feedback=std::make_shared<recovery_feedback::State>();
+ feedback->title="Advanced Dirt Removal — Figue brushes";feedback->action="Checking";
+ feedback->cancelledText="Cancelled: no Figue brushes added";feedback->waitsForRender=false;
+ feedback->total=range[1]-range[0]+1;feedback->phase=recovery_feedback::State::Running;
+ struct FinishFeedback{
+  recovery_feedback::State&s;std::chrono::steady_clock::time_point t0;
+  ~FinishFeedback(){s.seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
+   int running=recovery_feedback::State::Running;s.phase.compare_exchange_strong(running,recovery_feedback::State::Failed);recovery_feedback::pump();}
+ } finishFeedback{*feedback,std::chrono::steady_clock::now()};
+ if(paintHost())recovery_feedback::show(feedback);
+ auto stopRequested=[&]{recovery_feedback::pump();return fx->abort(e)||feedback->cancel.load();};
+ auto stop=[&]{cancelled=true;feedback->phase=recovery_feedback::State::Cancelled;return result;};
+
  int w=0,h=0;
  std::array<int,4> bounds{};
  std::array<double,2> scale{};
@@ -1101,7 +1116,8 @@ paint::Document calculateFigueShot(OfxImageEffectHandle e,Instance& i,bool& canc
    std::vector<double> diffs(size_t(range[1]-range[0]+1),0.);
    std::vector<float> prev;
    for(int t=range[0];t<=range[1];++t){
-    if(fx->abort(e)){cancelled=true;return result;}
+    if(stopRequested())return stop();
+    feedback->done=t-range[0];
     const auto& cur=readFrame(t);
     if(t>range[0])diffs[size_t(t-range[0])]=cadence::difference(prev.data(),cur.data(),w,h);
     prev=cur;
@@ -1113,6 +1129,7 @@ paint::Document calculateFigueShot(OfxImageEffectHandle e,Instance& i,bool& canc
 
  const int count=cad.count();
  const auto vrange=cad.virtualRange();
+ feedback->done=0;feedback->total=count;
  bool progressActive=false,progressIsV2=false;
  if(progressV2&&progressV2->progressStart&&progressV2->progressUpdate&&progressV2->progressEnd){
   progressIsV2=true;progressActive=progressV2->progressStart(e,"Generating Figue brushes","adr-figue-shot")==kOfxStatOK;
@@ -1125,11 +1142,12 @@ paint::Document calculateFigueShot(OfxImageEffectHandle e,Instance& i,bool& canc
  char diagnostic[1024]{};
  std::array<adr_figue_box,ADR_FIGUE_MAX_BOXES> boxes{};
  for(int k=0;k<count;++k){
-  if(fx->abort(e)){cancelled=true;return result;}
+  feedback->done=k;
+  if(stopRequested())return stop();
   if(progressActive){
    const double frac=double(k)/std::max(1,count);
    const auto st=progressIsV2?progressV2->progressUpdate(e,frac):progressV1->progressUpdate(e,frac);
-   if(st==kOfxStatReplyNo){cancelled=true;return result;}
+   if(st==kOfxStatReplyNo)return stop();
   }
   const int vf=vrange[0]+k;
   const auto nb=recoveryNeighbours(vf,vrange[0],vrange[1]);
@@ -1157,6 +1175,7 @@ paint::Document calculateFigueShot(OfxImageEffectHandle e,Instance& i,bool& canc
   if(limitHit)break;
  }
  if(progressActive){if(progressIsV2)progressV2->progressUpdate(e,1.0);else progressV1->progressUpdate(e,1.0);}
+ feedback->done=framesChecked;feedback->total=framesChecked;feedback->phase=recovery_feedback::State::Complete;
  paint::validate(result);
  adrlog::info(i.label()+" Figue shot "+std::to_string(range[0])+".."+std::to_string(range[1])+": "+std::to_string(result.strokes.size())+" brush proposals over "+std::to_string(framesChecked)+" frames");
  return result;

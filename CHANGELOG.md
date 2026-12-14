@@ -15,7 +15,12 @@ Added
   **High frequency gain** view options for reviewing manual cleanup in Spanish dirt removal.
   Display only.
 - **Figue brushes** generate editable Spanish dirt removal strokes from the
-  current frame and its neighbours locally in Resolve.
+  current frame and its neighbours locally in Resolve, for one frame or the
+  whole shot. The shot check shows a progress panel with **Cancel**.
+- Linux: the progress panel for **Calculate recovery** and the Figue shot check
+  (the desktop's zenity dialog). Before, Linux showed progress only in the
+  **Calculation** field, which Resolve did not refresh until another control
+  changed.
 - **Figue check** in Ringo auto recovery: Figue looks at the restored picture and
   its neighbours and keeps the repair on spots it recognises as dirt, so auto
   recovery cannot give them back. Needs a build with the Figue model.
