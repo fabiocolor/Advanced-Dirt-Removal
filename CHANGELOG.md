@@ -48,6 +48,17 @@ Changed
   for dirt detection) only in model metadata and build files.
 
 Fixed
+- DaVinci Resolve: **Detect** (Repeated frames), **Calculate recovery** and
+  **Dirt check** could read the wrong frames on shots longer than about 200
+  frames. Resolve keeps every frame an effect reads during one render in GPU
+  memory, and once that was full it returned the frame being rendered instead
+  of the one asked for. These whole-shot passes now run as soon as you choose
+  **Detect**, click **Calculate recovery** or turn **Dirt check** on, outside
+  the render, with the progress panel and **Cancel** (like **Find dirt
+  (shot)**). Detect's groups are saved with the project. If a pass must still
+  run inside a render and Resolve returns wrong frames, it stops and asks you
+  to run it from the Inspector instead of saving a wrong result. Auto recovery
+  mattes saved by earlier versions are calculated again once.
 - A 16 or 18 fps clip on a 24 fps timeline in DaVinci Resolve now renders
   the right picture on every frame. Resolve gives the effect the clip's own
   neighbouring frames, counted from the frame being rendered, so the shot's

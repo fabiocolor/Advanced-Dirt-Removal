@@ -78,7 +78,13 @@ cleaned frames again.
 - **Detect** reads every frame of the shot once, before the first frame is
   cleaned, to find the copies; the diagnostic log lists the groups it found
   (for example `48 distinct of 64 frames; groups 2,1,1,2,1,1,...`). Changing the
-  shot or the tolerance looks again.
+  shot or the tolerance looks again. The groups are saved with the project, so
+  reopening it does not compare the shot again.
+- In DaVinci Resolve, choosing **Detect** (or changing **Copy tolerance**)
+  compares the shot straight away, with a progress panel and **Cancel**. If
+  Resolve could only reach the shot while rendering and could not supply all
+  of it, the viewer shows a warning and copies are treated as **Off**: set
+  **Repeated frames** to **Off** and back to **Detect**.
 - A copy always shows the cleaned picture of the first frame of its group. If
   the copies are not identical in the source (a compressed file), the other
   copies are replaced by that picture too.

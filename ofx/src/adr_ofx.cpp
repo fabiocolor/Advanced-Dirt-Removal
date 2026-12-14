@@ -197,6 +197,18 @@ uint16_t encodeHalf(float value){
  require(exponent<31u,"Half output rounds to infinity");
  return uint16_t(sign|(exponent<<10)|rounded);
 }
+// Whole-shot passes in Resolve run on its UI thread, outside any render. Inside
+// one render Resolve keeps every frame fetched on the GPU until the render ends;
+// when that memory runs out (about 220 frames at 2K on a 24 GB card) it returns
+// the frame being rendered instead of the frame asked for. Fetches made on the UI
+// thread are host images, released one by one. This flag marks such a pass.
+thread_local bool uiFetch=false;
+struct UiFetchScope {
+ bool previous;
+ UiFetchScope():previous(uiFetch){uiFetch=true;}
+ ~UiFetchScope(){uiFetch=previous;}
+ UiFetchScope(const UiFetchScope&)=delete;
+};
 struct Image {
  OfxPropertySetHandle handle=nullptr; char*data=nullptr; std::array<int,4>b{};int stride=0,channels=0,sampleBytes=0;PixelDepth depth=PixelDepth::Float;bool premult=false;
 #if ADR_HOST_METAL_TRANSPORT
@@ -208,6 +220,9 @@ struct Image {
 #if ADR_HOST_GPU_TRANSPORT
   adr_host::HostContextScope hostContext;
 #endif
+  // Outside a render the host needs the region: ask for the whole frame.
+  OfxRectD wholeFrame{};
+  if(uiFetch&&!region){check(fx->clipGetRegionOfDefinition(clip,t,&wholeFrame),"source region");region=&wholeFrame;}
   if(auto status=fx->clipGetImage(clip,t,region,&handle);status!=kOfxStatOK)throw Error(status,std::string("host failed to provide required in-range image: ")+role+" frame "+std::to_string(t)+" (OFX status="+std::to_string(status)+")");
   try {
    require(handle,"null host image");
@@ -408,9 +423,12 @@ struct Instance {
  std::string prefetchKey;
  std::mutex lock;            // serializes this instance's actions
  std::string recoveryId,recoveryIdFor; // auto-recovery shot folder and what it was computed for
+ std::mutex recoveryIdLock;           // a UI-thread calculation may read them beside a render
  // Repeated frames: the shot's grouping (cadence.h) and the settings it was
  // made for. Frames-needed reads it without the render lock: swapped atomically.
- struct CadenceEntry{std::string key;cadence::Map map;};
+ // stale: Detect could not read the shot inside a render; shown as Off until
+ // Detect runs again from the Inspector (see shotCadence).
+ struct CadenceEntry{std::string key;cadence::Map map;bool stale=false;};
  std::shared_ptr<const CadenceEntry> cadenceCache;
  // UI callbacks must never wait for the render lock: fetching an image can
  // itself need the UI thread. Analysis requests/status cross that boundary
@@ -421,6 +439,8 @@ struct Instance {
  std::atomic<double> recoverySeconds{0};
  std::atomic<int> recoveryPreviousAuto{0};
  std::atomic<bool> restoreAutoOnCancel{false};
+ // Dirt check needs a whole-shot calculation that Resolve could not serve inside a render.
+ std::atomic<bool> dirtCheckPending{false};
  std::shared_ptr<recovery_feedback::State> recoveryFeedback;
  std::shared_ptr<recovery_feedback::State> prepareFeedback;
  std::atomic<bool> prepareRequested{false};
@@ -440,7 +460,7 @@ struct Instance {
   }
   rendered=servedCached=0;renderMs=0;sourceSeen=flatWarned=rangeWarned=false;
  }
- void close(){sourcePrints.clear();fetchedPrints.clear();originalSource.clear();preparedFrames.clear();summary("closed");prefetchTime=std::numeric_limits<int>::min();const bool live=sequence!=nullptr;if(sequence)adr_sequence_destroy(sequence);sequence=nullptr;if(history)adr_history_destroy(history);history=nullptr;key.clear();cachedFrame=std::numeric_limits<int>::min();cached.reset();recentClear();clearPins();recoveryIdFor.clear();
+ void close(){sourcePrints.clear();fetchedPrints.clear();originalSource.clear();preparedFrames.clear();summary("closed");prefetchTime=std::numeric_limits<int>::min();const bool live=sequence!=nullptr;if(sequence)adr_sequence_destroy(sequence);sequence=nullptr;if(history)adr_history_destroy(history);history=nullptr;key.clear();cachedFrame=std::numeric_limits<int>::min();cached.reset();recentClear();clearPins();{std::lock_guard<std::mutex> g(recoveryIdLock);recoveryIdFor.clear();}
   // A closed sequence (new settings or clip, error, instance gone) leaves its
   // buffers in the engine's reuse pool. Release them: the next sequence may use
   // other sizes, and on unified-memory Macs pooled buffers are system RAM.
@@ -522,6 +542,8 @@ void packSource(Instance&i,OfxImageEffectHandle e,Image&image,int time,int w,int
  if(!finite.load())adrlog::error(i.label()+" source frame "+std::to_string(time)+" contains NaN or infinity");
  require(finite.load(),"Advanced Dirt Removal requires finite RGB input (NaN or infinity found)");
  // Diagnostics: a flat frame usually means the host delivered no picture (offline media, failed decode).
+ // A UI-thread pass may run beside a render, which owns these statistics.
+ if(uiFetch)return;
  if(!i.sourceSeen){
   i.sourceMin=lo;i.sourceMax=hi;i.sourceSeen=true;
   adrlog::info(i.label()+" source frames are "+(image.depth==PixelDepth::Float?"float":image.depth==PixelDepth::Half?"half":"16-bit")+(image.channels==4?" RGBA":" RGB")+(image.premult?" premultiplied":"")+", first fetch "+std::to_string(int(hostMs))+" ms from the host");
@@ -664,6 +686,7 @@ const Extra extras[]={
  {"repeat_count","Copies per frame","Every N frames: how many times each film frame appears in a row.","repeat_group",ExtraInt,2,2,8},
  {"repeat_phase","First new frame","Every N frames: the frame of the shot (counting from 0) where the first complete group of copies starts. 0 when the shot starts on a new film frame.","repeat_group",ExtraInt,0,0,7},
  {"repeat_tolerance","Copy tolerance (%)","Detect: largest average difference between a frame and the one before it for the two to count as copies. 0 finds it automatically. Raise it for compressed footage whose copies differ slightly.","repeat_group",ExtraDouble,0,0,5},
+ {"repeat_groups","Repeated frame groups","Internal: the copies Detect found, saved with the project so the shot is compared once.","repeat_group",ExtraString,0,0,0},
 };
 bool isExtraParam(const char*name){if(!std::strcmp(name,"encoding")||paint_ui::isParam(name))return true;for(auto&x:extras)if(!std::strcmp(x.name,name))return true;return false;}
 void defineEncodingParam(OfxParamSetHandle ps,const char*parent=nullptr){
@@ -687,10 +710,12 @@ void defineExtraParam(OfxParamSetHandle ps,const Extra&x,const char*parent,const
    const bool defaultStatus=!std::strcmp(x.name,"cleaning_default_status");
    const bool status=!std::strcmp(x.name,"recovery_status")||defaultStatus;
    const bool profiles=!std::strcmp(x.name,"cleaning_profiles");
-   ss(p,kOfxParamPropStringMode,status?kOfxParamStringIsLabel:profiles?kOfxParamStringIsMultiLine:kOfxParamStringIsDirectoryPath);
+   const bool groups=!std::strcmp(x.name,"repeat_groups");
+   ss(p,kOfxParamPropStringMode,status?kOfxParamStringIsLabel:profiles||groups?kOfxParamStringIsMultiLine:kOfxParamStringIsDirectoryPath);
    ss(p,kOfxParamPropDefault,defaultStatus?"Save or load defaults for the selected method":status?"Not calculated in this session":"");
    if(status){si(p,kOfxParamPropEvaluateOnChange,0);si(p,kOfxParamPropCanUndo,0);si(p,kOfxParamPropPersistant,0);}
    if(profiles){si(p,kOfxParamPropSecret,1);si(p,kOfxParamPropEvaluateOnChange,0);si(p,kOfxParamPropCanUndo,1);si(p,kOfxParamPropPersistant,1);}
+   if(groups){si(p,kOfxParamPropSecret,1);si(p,kOfxParamPropEvaluateOnChange,1);si(p,kOfxParamPropCanUndo,0);si(p,kOfxParamPropPersistant,1);}
   }
 }
 void defineExtraParams(OfxParamSetHandle ps,const char*group){
@@ -802,38 +827,97 @@ Settings readSettings(Instance&i,double time){
  s.encoding=s.encoding==1;s.mode=s.mode>0?1:0;s.view=std::max(0,std::min(8,s.view));s.hfSigma=std::max(.5,std::min(50.,s.hfSigma));s.hfGain=std::max(0.,std::min(20.,s.hfGain));s.confidence=std::max(.2,std::min(.99,s.confidence));
  return s;
 }
-// The shot's repeated-frame grouping. Off: every frame stands alone. Every N
-// frames: from the count and phase. Detect: one pass over the shot comparing
-// each frame with the one before it (each frame fetched once), kept until the
-// shot range, the tolerance or the source changes. With scan false (metadata
-// actions, which must not fetch images) an undetected shot returns null.
-std::shared_ptr<const Instance::CadenceEntry> shotCadence(Instance&i,OfxImageEffectHandle e,const Settings&s,const std::array<int,2>&range,bool scan){
+// Frames that Resolve swapped for the frame being rendered (see uiFetch).
+struct StaleFrames:Error{using Error::Error;};
+constexpr int kNoRenderTime=std::numeric_limits<int>::min();
+// Inside a render, a frame more than one group of copies away from the frame
+// being rendered that arrives as exactly that frame's picture was not the frame
+// asked for. Repeats are at most 8 copies, so nearer frames are not judged.
+// Only Resolve does this; a long held frame there that trips it only sends the
+// user to the Inspector, whose passes run outside the render without this check.
+void requireFetched(int time,int renderTime,const std::vector<float>&picture,const std::vector<float>&rendered,const char*what){
+ if(renderTime==kNoRenderTime||rendered.empty()||std::abs(time-renderTime)<=8||picture.size()!=rendered.size()||!paintHost())return;
+ if(std::memcmp(picture.data(),rendered.data(),picture.size()*sizeof(float)))return;
+ adrlog::warn(std::string(what)+": Resolve returned frame "+std::to_string(renderTime)+" when asked for frame "+std::to_string(time)+" (its GPU memory is full)");
+ throw StaleFrames(kOfxStatFailed,std::string(what)+": Resolve returned the wrong frames while reading this shot inside a render.");
+}
+// Detect's groups as saved with the project: "v1 first last tolerance" and the
+// first frame of every group (or "none" when nothing repeats).
+std::string encodeGroups(const std::array<int,2>&range,double tolerance,const cadence::Map&m){
+ std::ostringstream o;o<<"v1 "<<range[0]<<' '<<range[1]<<' ';char t[32];std::snprintf(t,sizeof t,"%.9g",tolerance);o<<t;
+ if(m.starts.empty())o<<" none";else for(int f:m.starts)o<<' '<<f;
+ return o.str();
+}
+bool decodeGroups(const char*text,const std::array<int,2>&range,double tolerance,cadence::Map&m){
+ std::istringstream in(text?text:"");std::string version,first;int a=0,b=0;double t=0;
+ if(!(in>>version>>a>>b>>t)||version!="v1"||a!=range[0]||b!=range[1]||float(t)!=float(tolerance))return false;
+ std::vector<int> starts;std::string word;
+ while(in>>word){
+  if(word=="none"){m=cadence::identity(a,b);return starts.empty();}
+  char*endp=nullptr;const long f=std::strtol(word.c_str(),&endp,10);
+  if(!endp||*endp||f<a||f>b||(!starts.empty()&&f<=starts.back())||(starts.empty()&&f!=a))return false;
+  starts.push_back(int(f));
+ }
+ if(starts.empty())return false;
+ m=cadence::fromStarts(a,b,starts);return true;
+}
+std::string cadenceKey(Instance&i,const Settings&s,const std::array<int,2>&range){
  std::ostringstream k;k<<s.repeatMode<<'|'<<range[0]<<'|'<<range[1];
  if(s.repeatMode==1)k<<'|'<<s.repeatCount<<'|'<<s.repeatPhase;
  if(s.repeatMode==2)k<<'|'<<float(s.repeatTolerance)<<'|'<<i.generation.load();
+ return k.str();
+}
+// The shot's repeated-frame grouping. Off: every frame stands alone. Every N
+// frames: from the count and phase. Detect: the groups saved with the project,
+// or one pass over the shot comparing each frame with the one before it (each
+// frame fetched once), kept until the shot range, the tolerance or the source
+// changes. With scan false (metadata actions, which must not fetch images) an
+// undetected shot returns null. On Resolve's UI thread progress shows the
+// pass (null when cancelled); inside a render, renderTime guards its frames.
+std::shared_ptr<const Instance::CadenceEntry> shotCadence(Instance&i,OfxImageEffectHandle e,const Settings&s,const std::array<int,2>&range,bool scan,recovery_feedback::State*progress=nullptr,int renderTime=kNoRenderTime){
+ const std::string key=cadenceKey(i,s,range);
  auto cached=std::atomic_load(&i.cadenceCache);
- if(cached&&cached->key==k.str())return cached;
- if(s.repeatMode==2&&!scan)return nullptr;
- auto entry=std::make_shared<Instance::CadenceEntry>();entry->key=k.str();
+ if(cached&&cached->key==key&&!(cached->stale&&uiFetch))return cached;
+ auto entry=std::make_shared<Instance::CadenceEntry>();entry->key=key;
  if(s.repeatMode==0)entry->map=cadence::identity(range[0],range[1]);
  else if(s.repeatMode==1){
   entry->map=cadence::fixed(range[0],range[1],s.repeatCount,s.repeatPhase);
   adrlog::info(i.label()+" repeated frames, every "+std::to_string(s.repeatCount)+" frames from frame "+std::to_string(s.repeatPhase)+": "+entry->map.summary());
  }else{
-  const auto t0=std::chrono::steady_clock::now();
-  std::array<int,4> bounds;int w,h;{Image first(i.source,range[0],e,"repeat detection");bounds=first.b;w=first.width();h=first.height();}
-  require(w>=256&&w<=16384&&h>=256&&h<=16384,"Advanced Dirt Removal needs full frames of 256 to 16384 pixels per side");
-  adrlog::info(i.label()+" repeated frames: comparing frames "+std::to_string(range[0])+".."+std::to_string(range[1])+" to find the copies");
-  std::vector<double> diffs(size_t(range[1]-range[0]+1),0.);std::vector<float> previous,current;
-  for(int t=range[0];t<=range[1];++t){
-   require(!fx->abort(e),"render aborted",kOfxStatFailed);
-   readSource(i,e,t,w,h,bounds,current);
-   if(t>range[0])diffs[size_t(t-range[0])]=cadence::difference(previous.data(),current.data(),w,h);
-   previous.swap(current);
+  char*saved=nullptr;cadence::Map m;
+  if(params->paramGetValue(i.parameters.at("repeat_groups"),&saved)==kOfxStatOK&&saved&&*saved&&decodeGroups(saved,range,s.repeatTolerance,m)){
+   entry->map=std::move(m);
+   adrlog::info(i.label()+" repeated frames, saved with the project: "+entry->map.summary());
+  }else{
+   if(!scan)return nullptr;
+   const auto t0=std::chrono::steady_clock::now();
+   std::array<int,4> bounds;int w,h;{Image first(i.source,range[0],e,"repeat detection");bounds=first.b;w=first.width();h=first.height();}
+   require(w>=256&&w<=16384&&h>=256&&h<=16384,"Advanced Dirt Removal needs full frames of 256 to 16384 pixels per side");
+   adrlog::info(i.label()+" repeated frames: comparing frames "+std::to_string(range[0])+".."+std::to_string(range[1])+" to find the copies"+(uiFetch?" (outside the render)":""));
+   std::vector<float> rendered;if(renderTime!=kNoRenderTime&&!uiFetch)readSource(i,e,renderTime,w,h,bounds,rendered);
+   if(progress){progress->done=0;progress->total=range[1]-range[0]+1;progress->phase=recovery_feedback::State::Running;}
+   std::vector<double> diffs(size_t(range[1]-range[0]+1),0.);std::vector<float> previous,current;
+   for(int t=range[0];t<=range[1];++t){
+    if(progress){progress->done=t-range[0];recovery_feedback::pump();if(progress->cancel)return nullptr;}
+    require(!fx->abort(e),"render aborted",kOfxStatFailed);
+    readSource(i,e,t,w,h,bounds,current);
+    // Resolve's GPU memory filled up: remember the failure for this shot so
+    // later renders do not read it again, and show copies as Off until Detect
+    // is chosen again in the Inspector (which compares outside the render).
+    try{requireFetched(t,renderTime,current,rendered,"Repeated frames");}
+    catch(const StaleFrames&){
+     entry->map=cadence::identity(range[0],range[1]);entry->stale=true;
+     adrlog::warn(i.label()+" repeated frames: shown as Off until Detect is chosen again in the Inspector");
+     std::shared_ptr<const Instance::CadenceEntry> failed=entry;std::atomic_store(&i.cadenceCache,failed);return failed;
+    }
+    if(t>range[0])diffs[size_t(t-range[0])]=cadence::difference(previous.data(),current.data(),w,h);
+    previous.swap(current);
+   }
+   double used=0;entry->map=cadence::detect(range[0],range[1],diffs,s.repeatTolerance,&used);
+   if(progress)progress->done=range[1]-range[0]+1;
+   char line[200];std::snprintf(line,sizeof line," repeated frames detected in %.1f s (copy threshold %.3g%%%s): ",std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count(),used<0?0.:used*100,s.repeatTolerance>0?", set by Copy tolerance":", automatic");
+   adrlog::info(i.label()+line+entry->map.summary());
   }
-  double used=0;entry->map=cadence::detect(range[0],range[1],diffs,s.repeatTolerance,&used);
-  char line[200];std::snprintf(line,sizeof line," repeated frames detected in %.1f s (copy threshold %.3g%%%s): ",std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count(),used<0?0.:used*100,s.repeatTolerance>0?", set by Copy tolerance":", automatic");
-  adrlog::info(i.label()+line+entry->map.summary());
  }
  std::shared_ptr<const Instance::CadenceEntry> result=entry;
  std::atomic_store(&i.cadenceCache,result);
@@ -892,7 +976,7 @@ void refreshRecoveryUI(OfxImageEffectHandle e){
   case Instance::Complete:std::snprintf(text,sizeof text,"Complete: %d frames in %.1f s (%.2f s/frame)",done,secs,secs/std::max(1,done));break;
   case Instance::Cancelled:std::snprintf(text,sizeof text,"Cancelled: %d/%d frames saved",done,total);break;
   case Instance::Failed:std::snprintf(text,sizeof text,"Calculation failed: see Resolve's error and the diagnostic log");break;
-  default:std::snprintf(text,sizeof text,"Not calculated in this session");break;
+  default:std::snprintf(text,sizeof text,"%s",i.dirtCheckPending?"Dirt check needs the whole shot: click Calculate recovery":"Not calculated in this session");break;
  }
  char*previous=nullptr;auto h=i.parameters.at("recovery_status");
  if(params->paramGetValue(h,&previous)==kOfxStatOK&&(!previous||std::strcmp(previous,text)))params->paramSetValue(h,text);
@@ -1253,14 +1337,26 @@ std::string recoveryShotFolder(Instance&i,OfxImageEffectHandle e,const Settings&
  std::ostringstream id;id<<identity<<'|'<<range[0]<<'|'<<range[1]<<'|'<<w<<'x'<<h<<"|enc"<<s.encoding<<"|model-sha256:"<<recoveryModelIdentity();
  // Figue check looks at the picture restored at this confidence.
  if(s.figue)id<<"|figue-sha256:"<<figueModelIdentity()<<"|confidence:"<<float(s.confidence);
- if(i.recoveryIdFor!=id.str()){
+ const std::string idText=id.str();std::string shot;
+ {std::lock_guard<std::mutex> g(i.recoveryIdLock);if(i.recoveryIdFor==idText)shot=i.recoveryId;}
+ if(shot.empty()){
+  // The shot's first frame, coarsely: Resolve delivers the same frame with
+  // differences of about 1e-5 inside and outside a render, so an exact hash
+  // would name a different folder for mattes calculated from the UI thread.
   std::vector<float> first;readSource(i,e,range[0],w,h,bounds,first);
-  adr_tools::Sha256 sh;sh.update(id.str().data(),id.str().size());sh.update(first.data(),first.size()*sizeof(float));
-  i.recoveryId=sh.hex().substr(0,20);i.recoveryIdFor=id.str();
+  adr_tools::Sha256 sh;sh.update(idText.data(),idText.size());sh.update("|first-frame-tiles-v2",21);
+  constexpr int tx=8,ty=6;
+  for(int b=0;b<ty;++b)for(int a=0;a<tx;++a){
+   const int x0=a*w/tx,x1=(a+1)*w/tx,y0=b*h/ty,y1=(b+1)*h/ty;double sum=0;
+   for(int y=y0;y<y1;++y){const float*row=first.data()+(size_t(y)*w+x0)*3;for(int x=0;x<(x1-x0)*3;++x)sum+=row[x];}
+   const int32_t level=int32_t(std::lround(sum/std::max<size_t>(1,size_t(x1-x0)*(y1-y0)*3)*64));sh.update(&level,sizeof level);
+  }
+  shot=sh.hex().substr(0,20);
+  std::lock_guard<std::mutex> g(i.recoveryIdLock);i.recoveryId=shot;i.recoveryIdFor=idText;
  }
  const std::string base=s.folder.empty()?defaultRecoveryFolder():s.folder;
  require(!base.empty(),"auto recovery: no folder for the matte",kOfxStatFailed);
- return base+"/shot-"+i.recoveryId;
+ return base+"/shot-"+shot;
 }
 std::string recoveryFile(const std::string&dir,int time){return dir+"/frame-"+std::to_string(time)+".adrp";}
 // Probability map file: "ADRP", width, height, then (run length uint32, value uint8) pairs.
@@ -1314,20 +1410,25 @@ struct RecoveryProgress {
    const auto result=v2?progressV2->progressUpdate(effect,value):progressV1->progressUpdate(effect,value);
    if(result==kOfxStatReplyNo)item.cancelCalculation=true;
   }
+  if(uiFetch)recovery_feedback::pump();  // a panel sharing the UI thread (macOS) takes its Cancel
   if(item.cancelCalculation||fx->abort(effect)){item.recoveryState=Instance::Cancelled;throw Error(kOfxStatFailed,"render aborted: recovery calculation cancelled");}
  }
  ~RecoveryProgress(){syncRecoveryFeedback(item);if(active){if(v2)progressV2->progressEnd(effect);else progressV1->progressEnd(effect);}}
 };
 // Whole-shot analysis is driven from a render, never from the UI's image-fetch
 // callback. Existing valid mattes avoid both classification and repair work.
-void calculateShot(OfxImageEffectHandle e,Instance&i){
+// renderTime: the frame being rendered when the pass runs inside a render.
+void calculateShot(OfxImageEffectHandle e,Instance&i,int renderTime=kNoRenderTime){
  const auto t0=std::chrono::steady_clock::now();
  auto range=sourceRange(i);
  std::array<int,4> bounds;int w,h;{Image first(i.source,range[0],e,"auto recovery");bounds=first.b;w=first.width();h=first.height();}
  require(w>=256&&w<=16384&&h>=256&&h<=16384,"Advanced Dirt Removal needs full frames of 256 to 16384 pixels per side");
+ // Inside a render, the frame being rendered: every other frame must differ from it (requireFetched).
+ std::vector<float> rendered;if(renderTime!=kNoRenderTime&&!uiFetch)readSource(i,e,renderTime,w,h,bounds,rendered);
  std::string identity;adr_controls c=readControls(i,range[0],identity);const Settings s=readSettings(i,range[0]);if(s.encoding)c.extended_range=1;
  // Repeated frames: one matte per distinct film frame, saved under its first frame.
- const auto cadenceEntry=shotCadence(i,e,s,range,true);const cadence::Map&cad=cadenceEntry->map;const int count=cad.count();
+ const auto cadenceEntry=shotCadence(i,e,s,range,true,nullptr,renderTime);const cadence::Map&cad=cadenceEntry->map;const int count=cad.count();
+ if(cadenceEntry->stale)throw StaleFrames(kOfxStatFailed,"Auto recovery: the repeated frames of this shot are not known yet. Choose Detect again in Repeated frames.");
  const std::string dir=recoveryShotFolder(i,e,s,identity,range,w,h,bounds);
  adrlog::info(i.label()+" auto recovery: calculating frames "+std::to_string(range[0])+".."+std::to_string(range[1])+" into "+dir);
  RecoveryProgress progress(e,i,count);progress.update(0);
@@ -1340,7 +1441,8 @@ void calculateShot(OfxImageEffectHandle e,Instance&i){
   adrlog::info(i.label()+" auto recovery: reused all "+std::to_string(count)+" saved mattes; no cleaning or classification");return;
  }
  char error[2048]={};adr_sequence* seq=adr_sequence_create(context(),&c,w,h,count,error,sizeof error);require(seq,std::string("auto recovery: ")+error,kOfxStatFailed);
- std::map<int,std::vector<float>> src;auto get=[&](int t)->const std::vector<float>&{auto&v=src[t];if(v.empty())readSource(i,e,t,w,h,bounds,v);return v;};
+ std::map<int,std::vector<float>> src;auto get=[&](int t)->const std::vector<float>&{auto&v=src[t];if(v.empty()){readSource(i,e,t,w,h,bounds,v);requireFetched(t,renderTime,v,rendered,"Auto recovery");}return v;};
+ std::vector<int> saved;auto save=[&](int t,const std::vector<uint8_t>&matte){saveProbability(dir,t,w,h,matte);saved.push_back(t);};
  std::vector<float> out(size_t(w)*h*3),lin,enc;p.resize(size_t(w)*h);
  // Figue check: each frame waits for its next neighbour's restored picture,
  // then Figue checks it (prev, frame, next; mirrored at the shot ends) and the
@@ -1350,7 +1452,7 @@ void calculateShot(OfxImageEffectHandle e,Instance&i){
  auto check=[&](size_t k){
   auto&cur=pending[k];const auto&prev=k>0?pending[k-1]:pending.size()>k+1?pending[k+1]:cur;const auto&next=pending.size()>k+1?pending[k+1]:k>0?pending[k-1]:cur;
   int vetoed=0;figueBoxes+=figueCheck(prev.picture.data(),cur.picture.data(),next.picture.data(),w,h,cur.p,vetoed);figueVetoed+=vetoed;
-  saveProbability(dir,cur.time,w,h,cur.p);
+  save(cur.time,cur.p);
  };
  try{
   while(adr_sequence_next_output(seq)>=0){
@@ -1370,7 +1472,7 @@ void calculateShot(OfxImageEffectHandle e,Instance&i){
      require(kept>=0,std::string("Dirt check: ")+error,kOfxStatFailed);unmatchedSpots+=kept;unmatchedPixels+=px;
      pending.push_back({time,{},p});restoredPicture(get(time),cleaned,p,s.confidence,pending.back().picture);
      if(pending.size()>=2){check(pending.size()-2);if(pending.size()>2)pending.pop_front();}
-    }else saveProbability(dir,time,w,h,p);
+    }else save(time,p);
     ++done;
    }
    const int keepFrom=cad.toHost(std::max(range[0],range[0]+f-2));
@@ -1379,12 +1481,78 @@ void calculateShot(OfxImageEffectHandle e,Instance&i){
    if(!reuse&&done%10==0)adrlog::info(i.label()+" auto recovery: "+std::to_string(done)+"/"+std::to_string(count)+" frames");
   }
  if(s.figue&&!pending.empty())check(pending.size()-1);  // the last frame
+ }catch(const StaleFrames&){
+  // Frames next to the rendered one cannot be judged: their mattes may come from wrong pictures.
+  for(int t:saved)if(std::abs(t-renderTime)<=9)std::remove(recoveryFile(dir,t).c_str());
+  adr_sequence_destroy(seq);adr_context_trim(context());throw;
  }catch(...){adr_sequence_destroy(seq);adr_context_trim(context());throw;}
  adr_sequence_destroy(seq);adr_context_trim(context());  // the whole-shot pass's buffers
  if(s.figue)adrlog::info(i.label()+" Dirt check: "+std::to_string(unmatchedSpots)+" spots found in neither neighbouring frame ("+std::to_string(unmatchedPixels)+" pixels) and "+std::to_string(figueBoxes)+" dirt boxes over "+std::to_string(count)+" frames; "+std::to_string(figueVetoed)+" more pixels kept repaired that auto recovery would have given back or left eligible");
  const double secs=std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
  i.recoverySeconds=secs;i.restoreAutoOnCancel=false;i.recoveryState=Instance::Complete;
  char line[200];std::snprintf(line,sizeof line," auto recovery: %d frames calculated in %.0f s (%.2f s/frame)",done,secs,secs/std::max(1,done));adrlog::info(i.label()+line);
+}
+// Detect's groups, saved with the project (UI/interact actions only: they write a parameter).
+void saveGroups(Instance&i){
+ const auto range=sourceRange(i);const Settings s=readSettings(i,range[0]);if(s.repeatMode!=2)return;
+ auto entry=std::atomic_load(&i.cadenceCache);if(!entry||entry->stale||entry->key!=cadenceKey(i,s,range))return;
+ const std::string text=encodeGroups(range,s.repeatTolerance,entry->map);
+ char*old=nullptr;auto h=i.parameters.at("repeat_groups");
+ if(params->paramSetValue&&(params->paramGetValue(h,&old)!=kOfxStatOK||!old||text!=old))params->paramSetValue(h,text.c_str());
+}
+bool userEdited(OfxPropertySetHandle in){char*r=nullptr;return in&&prop->propGetString(in,kOfxPropChangeReason,0,&r)==kOfxStatOK&&r&&!std::strcmp(r,kOfxChangeUserEdited);}
+// Resolve: whole-shot passes run on its UI thread, outside any render (see
+// uiFetch), with the native progress panel; Resolve's controls wait meanwhile.
+void calculateShotOnUiThread(OfxImageEffectHandle e,Instance&i){
+ i.cancelCalculation=false;i.recoveryDone=0;i.recoveryTotal=0;i.recoveryState=Instance::Queued;i.calculateRequested=false;
+ auto feedback=std::make_shared<recovery_feedback::State>();feedback->waitsForRender=false;
+ std::atomic_store(&i.recoveryFeedback,feedback);recovery_feedback::show(feedback);
+ refreshRecoveryUI(e);
+ adrlog::info(i.label()+" auto recovery: whole-shot calculation runs now, outside the render");
+ {
+  UiFetchScope ui;
+  try{calculateShot(e,i);i.dirtCheckPending=false;}
+  catch(const std::exception&ex){
+   const bool cancelled=std::strstr(ex.what(),"render aborted")!=nullptr||i.cancelCalculation;
+   i.recoveryState=cancelled?Instance::Cancelled:Instance::Failed;
+   if(cancelled)adrlog::info(i.label()+" auto recovery: cancelled");
+   else{adrlog::error(i.label()+" auto recovery: "+ex.what());if(messages)messages->message(e,kOfxMessageError,"adr","%s",ex.what());}
+  }
+ }
+ syncRecoveryFeedback(i);recovery_feedback::pump();
+ saveGroups(i);
+ // Render again: the viewer picks up the new mattes.
+ int n=0;params->paramGetValue(i.parameters.at("recovery_request"),&n);if(params->paramSetValue)params->paramSetValue(i.parameters.at("recovery_request"),(n+1)%1000000);
+ refreshRecoveryUI(e);
+}
+// Resolve: Repeated frames set to Detect (or a new Copy tolerance) compares the shot now.
+void detectRepeatsOnUiThread(OfxImageEffectHandle e,Instance&i){
+ const auto range=sourceRange(i);const Settings s=readSettings(i,range[0]);if(s.repeatMode!=2)return;
+ auto feedback=std::make_shared<recovery_feedback::State>();
+ feedback->title="Advanced Dirt Removal — Repeated frames";feedback->action="Comparing";
+ feedback->cancelledText="Cancelled: the shot is compared when Resolve renders it";feedback->waitsForRender=false;
+ feedback->total=range[1]-range[0]+1;feedback->phase=recovery_feedback::State::Running;
+ const auto t0=std::chrono::steady_clock::now();
+ recovery_feedback::show(feedback);
+ try{
+  UiFetchScope ui;
+  const auto entry=shotCadence(i,e,s,range,true,feedback.get());
+  if(!entry)feedback->phase=recovery_feedback::State::Cancelled;
+  else{feedback->done=feedback->total.load();feedback->phase=recovery_feedback::State::Complete;}
+ }catch(const std::exception&ex){
+  feedback->phase=recovery_feedback::State::Failed;adrlog::error(i.label()+" repeated frames: "+ex.what());
+  if(messages)messages->message(e,kOfxMessageError,"adr","%s",ex.what());
+ }
+ feedback->seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();recovery_feedback::pump();
+ saveGroups(i);
+}
+// Resolve: turning Dirt check (or Auto recovery with Dirt check) on calculates the shot now.
+void dirtCheckChanged(OfxImageEffectHandle e,Instance&i){
+ int on=0,figue=0,spanish=0;
+ params->paramGetValue(i.parameters.at("auto_recovery"),&on);params->paramGetValue(i.parameters.at("figue_check"),&figue);params->paramGetValue(i.parameters.at("mask_mode"),&spanish);
+ if(!figue||!on){i.dirtCheckPending=false;refreshRecoveryUI(e);return;}
+ if(spanish==1||i.recoveryState==Instance::Queued||i.recoveryState==Instance::Running)return;
+ calculateShotOnUiThread(e,i);
 }
 // The optional Mask input as coverage m and stroke colour s (white 1, black 0) per source pixel, top-down.
 bool readMask(Instance&i,int time,int w,int h,const std::array<int,4>&bounds,std::vector<float>&m,std::vector<float>&s){
@@ -1518,7 +1686,8 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
   // (same source, strokes, mask and matte), so all copies get identical
   // pixels; the engine sees each distinct film frame once (virtual times).
   const int hostTime=time;
-  const auto cadenceEntry=shotCadence(i,e,readSettings(i,time),range,true);const cadence::Map&cad=cadenceEntry->map;
+  const auto cadenceEntry=shotCadence(i,e,readSettings(i,time),range,true,nullptr,hostTime);const cadence::Map&cad=cadenceEntry->map;
+  if(cadenceEntry->stale&&persistentMessages)persistentMessages->setPersistentMessage(e,kOfxMessageWarning,"adr","%s","Repeated frames: Resolve could not read the whole shot during playback, so copies are treated as Off. Set Repeated frames to Off and back to Detect to compare the shot.");
   time=cad.representative(hostTime);
   const int vtime=cad.toVirtual(time);const auto vrange=cad.virtualRange();
   const auto fetchStart=std::chrono::steady_clock::now();
@@ -1538,7 +1707,7 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
   const bool prepared=sourceKind!=0;
   require(!prepared||cad.identity(),"Repeated frames work with Clean this clip only. Set Repeated frames to Off to use an additional or prepared source.");
   if(!prepared&&st.mode&&st.maskMode!=2&&!dropCancelledRequest(i)&&i.calculateRequested.exchange(false)){
-   try{calculateShot(e,i);}catch(const Error&ex){i.recoveryState=std::strstr(ex.what(),"render aborted")?Instance::Cancelled:Instance::Failed;syncRecoveryFeedback(i);throw;}catch(...){i.recoveryState=Instance::Failed;syncRecoveryFeedback(i);throw;}
+   try{calculateShot(e,i,hostTime);}catch(const Error&ex){i.recoveryState=std::strstr(ex.what(),"render aborted")?Instance::Cancelled:Instance::Failed;syncRecoveryFeedback(i);throw;}catch(...){i.recoveryState=Instance::Failed;syncRecoveryFeedback(i);throw;}
   }
   const int index=time-range[0],count=range[1]-range[0]+1;
   const auto traceStart=std::chrono::steady_clock::now();double tFetch=0,tEngine=0;
@@ -1851,11 +2020,20 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
     if(st.mode&&st.maskMode!=2){  // Spanish dirt removal repairs only inside the mask: nothing to give back
      const std::string dir=recoveryShotFolder(i,e,st,identity,range,w,h,source.b);
      std::vector<uint8_t> prob;bool have=loadProbability(dir,time,w,h,prob);
+     bool keep=true;  // a per-frame matte is saved for reuse unless Dirt check still owes this shot its pass
      if(!have&&st.figue){
       // Figue check needs the neighbours' restored pictures: calculate the whole shot once.
-      calculateShot(e,i);have=loadProbability(dir,time,w,h,prob);require(have,"auto recovery: Dirt check could not save its matte",kOfxStatFailed);
+      // While Calculate recovery runs on Resolve's UI thread, or after Resolve
+      // could not serve the shot inside a render, show this frame without it.
+      if(i.recoveryState==Instance::Running||i.dirtCheckPending)keep=false;
+      else try{
+       calculateShot(e,i,hostTime);have=loadProbability(dir,time,w,h,prob);require(have,"auto recovery: Dirt check could not save its matte",kOfxStatFailed);
+      }catch(const StaleFrames&){
+       i.recoveryState=Instance::Idle;i.dirtCheckPending=true;keep=false;syncRecoveryFeedback(i);
+       adrlog::warn(i.label()+" Dirt check: Resolve could not serve the whole shot inside a render; frames show without Dirt check until Calculate recovery");
+      }
      }
-     if(!have){computeProbability(i,e,time,cad,w,h,source.b,src,rep,prob);saveProbability(dir,time,w,h,prob);have=true;}
+     if(!have){computeProbability(i,e,time,cad,w,h,source.b,src,rep,prob);if(keep)saveProbability(dir,time,w,h,prob);have=true;}
      if(have){const uint8_t cut=uint8_t(1+std::nearbyint(st.confidence*254));matte.resize(prob.size());for(size_t k=0;k<prob.size();++k)matte[k]=prob[k]>=cut;}
     }
     auto layers=painted?i.paintLayers.get(strokes,time,w,h):nullptr;
@@ -1931,6 +2109,10 @@ OfxStatus entry(const char*action,const void*handle,OfxPropertySetHandle in,OfxP
   }
   if(prop->propGetString(in,kOfxPropName,0,&name)==kOfxStatOK&&name&&!std::strcmp(name,"mask_mode"))updateRecoveryEnabled(instance(e));
   cleaning_ui::changed(e,in);
+  if(paintHost()&&name&&userEdited(in)){
+   if(!std::strcmp(name,"repeat_mode")||!std::strcmp(name,"repeat_tolerance"))detectRepeatsOnUiThread(e,instance(e));
+   else if(!std::strcmp(name,"figue_check")||!std::strcmp(name,"auto_recovery"))dirtCheckChanged(e,instance(e));
+  }
   if(name&&!std::strcmp(name,"prepare_shot")){
    require(paint_ui::preparationAvailable(),"Shot preparation is experimental and disabled in this build configuration");
    auto&i=instance(e);auto old=std::atomic_load(&i.prepareFeedback);
@@ -1950,7 +2132,8 @@ OfxStatus entry(const char*action,const void*handle,OfxPropertySetHandle in,OfxP
   if(prop->propGetString(in,kOfxPropType,0,&type)==kOfxStatOK&&type&&!std::strcmp(type,kOfxTypeParameter)&&prop->propGetString(in,kOfxPropName,0,&name)==kOfxStatOK&&name&&paint_ui::isParam(name)){paint_ui::changed(e,in);return kOfxStatOK;}
   if(prop->propGetString(in,kOfxPropType,0,&type)==kOfxStatOK&&type&&!std::strcmp(type,kOfxTypeParameter)&&prop->propGetString(in,kOfxPropName,0,&name)==kOfxStatOK&&name&&!std::strcmp(name,"mask_mode")){paint_ui::changed(e,in);updateRecoveryEnabled(instance(e));refreshRecoveryUI(e);return kOfxStatOK;}
   if(prop->propGetString(in,kOfxPropType,0,&type)==kOfxStatOK&&type&&!std::strcmp(type,kOfxTypeParameter)&&prop->propGetString(in,kOfxPropName,0,&name)==kOfxStatOK&&name&&!std::strcmp(name,"recovery_calculate")){
-   // Never fetch frames here: in some hosts this runs on the UI thread, which the image fetch waits for.
+   // Never fetch frames here in other hosts: this may run on the UI thread, which their image fetch waits for.
+   // Resolve serves UI-thread fetches, and only there can it read a whole shot (see uiFetch).
    auto&i=instance(e);
    {int spanish=0;if(params->paramGetValue(i.parameters.at("mask_mode"),&spanish)==kOfxStatOK&&spanish==1){if(messages)messages->message(e,kOfxMessageError,"adr","%s",spanishRecoveryError);return kOfxStatOK;}}
    if(i.recoveryState==Instance::Queued||i.recoveryState==Instance::Running){
@@ -1959,6 +2142,11 @@ OfxStatus entry(const char*action,const void*handle,OfxPropertySetHandle in,OfxP
     refreshRecoveryUI(e);return kOfxStatOK;
    }
    int previousAuto=0;params->paramGetValue(i.parameters.at("auto_recovery"),&previousAuto);i.recoveryPreviousAuto=previousAuto;i.restoreAutoOnCancel=true;
+   if(paintHost()){
+    i.recoveryState=Instance::Queued;  // before Auto recovery turns on: that change must not start a second pass
+    if(params->paramSetValue)params->paramSetValue(i.parameters.at("auto_recovery"),1);
+    calculateShotOnUiThread(e,i);return kOfxStatOK;
+   }
    i.cancelCalculation=false;i.recoveryDone=0;i.recoveryTotal=0;i.recoveryState=Instance::Queued;i.calculateRequested=true;
    auto feedback=std::make_shared<recovery_feedback::State>();std::atomic_store(&i.recoveryFeedback,feedback);
    if(paintHost()){
