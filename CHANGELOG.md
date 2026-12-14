@@ -44,6 +44,11 @@ Fixed
   running sequence drifted one film frame ahead and the last frame kept its
   dirt. The effect now notices this and cleans each frame from the
   neighbours fetched for it, which takes about four times longer (issue #10).
+- Windows: **Cancel** on the Figue shot check's progress panel now works. The
+  panel belonged to Resolve's window, so it shared Resolve's input while the
+  check kept Resolve busy, and the click waited until the check ended. The
+  panel now stays on top by itself. It also opens when another window has the
+  focus, and the log says why it closed.
 - When a frame cannot be loaded onto the GPU, the error now gives the reason.
   It could end after "auto recovery:" or "Advanced Dirt Removal upload:" with
   no explanation. Running out of GPU memory is now named, with what to do.
