@@ -36,6 +36,10 @@ Fixed
 - When a frame cannot be loaded onto the GPU, the error now gives the reason.
   It could end after "auto recovery:" or "Advanced Dirt Removal upload:" with
   no explanation. Running out of GPU memory is now named, with what to do.
+- Linux: **Previous stroke** and **Next stroke** now move the Resolve playhead
+  to the stroke's frame on the Color and Edit pages. The plugin looked for
+  Resolve's script interpreter in the wrong folder, so the stroke was selected
+  but the viewer stayed on the current frame.
 
 ## 2.1.1
 
