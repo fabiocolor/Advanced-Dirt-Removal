@@ -1,4 +1,6 @@
-# Build the Windows installer: CMake Release build of the OFX plugin, then Inno Setup.
+# Build the Windows installer: CMake Release build of the OFX plugin, then Inno Setup,
+# then the command-line tool archive (installers\adr-cli-VERSION-win64.zip) when the
+# dirt detection model is at build\models\figue-model.bin.
 # Run from the repo root:
 #   powershell -ExecutionPolicy Bypass -File installers\win\build_installer.ps1 [-Version 2.0.0] [-NoCuda]
 # Needs Visual Studio 2022 (C++), CMake 3.21+, Inno Setup 6 (iscc), and the CUDA
@@ -21,7 +23,10 @@ if (-not $iscc) {
 }
 
 $cuda = if ($NoCuda) { "OFF" } else { "ON" }
-cmake -S $root -B $build -G "Visual Studio 17 2022" -A x64 -DADR_WITH_CUDA=$cuda -DADR_WITH_OPENCL=ON
+$figue = Join-Path $root "build\models\figue-model.bin"
+$model = @()
+if (Test-Path $figue) { $model = @("-DADR_FIGUE_MODEL_FILE=$figue") }
+cmake -S $root -B $build -G "Visual Studio 17 2022" -A x64 -DADR_WITH_CUDA=$cuda -DADR_WITH_OPENCL=ON @model
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 cmake --build $build --config Release --parallel
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -33,4 +38,20 @@ if (-not (Test-Path (Join-Path $bundle "Contents\Win64\AdvancedDirtRemoval.ofx")
 }
 $path = if ($iscc.Source) { $iscc.Source } else { $iscc.FullName }
 & $path "/DMyAppVersion=$Version" "/DBundleDir=$bundle" (Join-Path $PSScriptRoot "AdvancedDirtRemoval.iss")
-exit $LASTEXITCODE
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+$cli = Join-Path $build "cli\Release\adr.exe"
+$res = Join-Path $bundle "Contents\Resources"
+if ((Test-Path $cli) -and (Test-Path (Join-Path $res "figue-model.bin"))) {
+    $python = Get-Command python -ErrorAction SilentlyContinue
+    $pyArgs = @()
+    if (-not $python) { $python = Get-Command py -ErrorAction Stop; $pyArgs = @("-3") }
+    $out = Join-Path $root "installers"
+    Remove-Item (Join-Path $out "adr-cli-$Version-win64.zip") -ErrorAction SilentlyContinue
+    & $python.Source @pyArgs (Join-Path $root "tools\package_cli.py") --version $Version --platform win64 `
+        --program $cli --recovery-model (Join-Path $res "recovery-model.bin") `
+        --dirt-model (Join-Path $res "figue-model.bin") --output-dir $out
+    exit $LASTEXITCODE
+}
+Write-Host "Command-line tool archive skipped: needs $cli and the dirt detection model in the bundle" -ForegroundColor Yellow
+exit 0

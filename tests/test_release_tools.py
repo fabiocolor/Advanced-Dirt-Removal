@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import subprocess
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -112,6 +113,60 @@ class ReleaseTools(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     stage.stage(manifest, inputs, root / 'bad-release')
                 self.assertFalse((root / 'bad-release').exists())
+
+    def test_cli_archives_required_from_2_2_0(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'docs').mkdir()
+            for name in ('INSTALL.md', 'RELEASE_NOTES.md'):
+                (root / 'docs' / name).write_text('notes')
+            (root / 'LICENSE').write_text('Code licence')
+            (root / 'WEIGHTS_LICENSE').write_text('Weights licence')
+            weights = root / 'ofx/resources/recovery-model.bin'
+            weights.parent.mkdir(parents=True)
+            weights.write_bytes(b'model weights')
+            inputs = root / 'inputs'
+            inputs.mkdir()
+            assets = []
+            for platform, ext in [('macos', 'pkg'), ('windows', 'exe'), ('linux', 'tar.gz')]:
+                data = (platform + ' installer').encode()
+                (inputs / f'installer.{ext}').write_bytes(data)
+                assets.append({'platform': platform, 'filename': f'installer.{ext}',
+                               'sha256': hashlib.sha256(data).hexdigest()})
+            manifest = root / 'manifest.json'
+            manifest.write_text(json.dumps({'version': '2.2.0', 'assets': assets}))
+            with patch.object(stage, 'ROOT', root):
+                with self.assertRaises(ValueError):
+                    stage.stage(manifest, inputs, root / 'no-tools')
+            for platform, suffix in stage.CLI_ARCHIVES.items():
+                name = f'adr-cli-2.2.0-{suffix}'
+                top = name.rsplit('.zip', 1)[0].rsplit('.tar.gz', 1)[0]
+                program = 'adr.exe' if platform == 'windows' else 'adr'
+                members = [program, 'recovery-model.bin', 'figue-model.bin']
+                if platform == 'windows':
+                    with zipfile.ZipFile(inputs / name, 'w') as archive:
+                        for member in members:
+                            archive.writestr(f'{top}/{member}', member)
+                else:
+                    with tarfile.open(inputs / name, 'w:gz') as archive:
+                        for member in members:
+                            info = tarfile.TarInfo(f'{top}/{member}')
+                            info.size = len(member)
+                            archive.addfile(info, io.BytesIO(member.encode()))
+                assets.append({'platform': platform, 'kind': 'cli', 'filename': name,
+                               'sha256': stage.digest(inputs / name)})
+            manifest.write_text(json.dumps({'version': '2.2.0', 'assets': assets}))
+            with patch.object(stage, 'ROOT', root):
+                output = root / 'release'
+                stage.stage(manifest, inputs, output)
+                for suffix in stage.CLI_ARCHIVES.values():
+                    self.assertTrue((output / f'adr-cli-2.2.0-{suffix}').is_file())
+                    self.assertIn(f'adr-cli-2.2.0-{suffix}', (output / 'SHA256SUMS').read_text())
+                assets[-1]['filename'] = 'adr-cli-2.2.0-linux.tar.gz'
+                manifest.write_text(json.dumps({'version': '2.2.0', 'assets': assets}))
+                (inputs / 'adr-cli-2.2.0-linux.tar.gz').write_bytes((inputs / 'adr-cli-2.2.0-linux-x86_64.tar.gz').read_bytes())
+                with self.assertRaises(ValueError):
+                    stage.stage(manifest, inputs, root / 'misnamed')
 
 
 if __name__ == '__main__':

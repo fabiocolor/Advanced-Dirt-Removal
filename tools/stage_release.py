@@ -7,10 +7,13 @@ import hashlib
 import json
 import re
 import shutil
+import tarfile
 import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+# Command-line tool archives (tools/package_cli.py), required from 2.2.0 on.
+CLI_ARCHIVES = {'linux': 'linux-x86_64.tar.gz', 'macos': 'macos-universal.tar.gz', 'windows': 'win64.zip'}
 
 
 def digest(path: Path) -> str:
@@ -19,6 +22,26 @@ def digest(path: Path) -> str:
         for block in iter(lambda: stream.read(1024 * 1024), b''):
             sha.update(block)
     return sha.hexdigest()
+
+
+def check_cli_archive(path: Path, version: str, platform: str) -> None:
+    """The archive holds one adr-cli-VERSION-PLATFORM folder with the program and both models."""
+    expected = f'adr-cli-{version}-{CLI_ARCHIVES[platform]}'
+    if path.name != expected:
+        raise ValueError(f'command-line tool archive must be named {expected}')
+    top = expected.rsplit('.zip', 1)[0].rsplit('.tar.gz', 1)[0]
+    if platform == 'windows':
+        with zipfile.ZipFile(path) as archive:
+            if archive.testzip() is not None:
+                raise ValueError(f'archive verification failed: {path.name}')
+            names = archive.namelist()
+    else:
+        with tarfile.open(path, 'r:gz') as archive:
+            names = archive.getnames()
+    program = 'adr.exe' if platform == 'windows' else 'adr'
+    if any(not n.startswith(top + '/') for n in names) or not {
+            f'{top}/{program}', f'{top}/recovery-model.bin', f'{top}/figue-model.bin'} <= set(names):
+        raise ValueError(f'unexpected contents in {path.name}')
 
 
 def stage(manifest: Path, inputs: Path, output: Path) -> dict:
@@ -33,12 +56,21 @@ def stage(manifest: Path, inputs: Path, output: Path) -> dict:
         name = asset['filename']
         if Path(name).name != name or name in ('', '.', '..'):
             raise ValueError('asset filename must be a plain basename')
+        if asset.get('kind', 'installer') not in ('installer', 'cli'):
+            raise ValueError(f'unknown asset kind for {name}')
         source = inputs / name
         if digest(source) != asset['sha256']:
             raise ValueError(f'hash mismatch: {name}; do not ship an unverified rebuild')
         verified.append((asset, source))
+    tools = [(a, s) for a, s in verified if a.get('kind') == 'cli']
+    verified = [(a, s) for a, s in verified if a.get('kind', 'installer') == 'installer']
     if {a['platform'] for a, _ in verified} != {'macos', 'windows', 'linux'} or len(verified) != 3:
         raise ValueError('expected one verified installer for each platform')
+    if tools or tuple(map(int, version.split('.'))) >= (2, 2, 0):
+        if {a['platform'] for a, _ in tools} != set(CLI_ARCHIVES) or len(tools) != 3:
+            raise ValueError('expected one verified command-line tool archive for each platform')
+        for asset, source in tools:
+            check_cli_archive(source, version, asset['platform'])
     weights = ROOT / 'ofx' / 'resources' / 'recovery-model.bin'
     weights_hash = digest(weights)
     if spec.get('weights_sha256', weights_hash) != weights_hash:
@@ -63,6 +95,8 @@ def stage(manifest: Path, inputs: Path, output: Path) -> dict:
                     raise ValueError(f'archive verification failed: {name}')
                 if hashlib.sha256(archive.read(source.name)).hexdigest() != asset['sha256']:
                     raise ValueError(f'archive payload changed: {name}')
+    for _, source in tools:
+        shutil.copyfile(source, output / source.name)
     # Standalone release attachments need links that work outside the repository.
     for name in ('INSTALL.md', 'RELEASE_NOTES.md'):
         text = (ROOT / 'docs' / name).read_text()
@@ -94,7 +128,7 @@ def main() -> None:
     parser.add_argument('--output-dir', type=Path, required=True)
     args = parser.parse_args()
     report = stage(args.manifest, args.input_dir, args.output_dir)
-    print(f"Verified {len(report['inputs'])} installers; staged downloads and SHA256SUMS in {args.output_dir}")
+    print(f"Verified {len(report['inputs'])} installers and tool archives; staged downloads and SHA256SUMS in {args.output_dir}")
 
 
 if __name__ == '__main__':

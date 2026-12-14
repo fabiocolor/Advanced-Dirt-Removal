@@ -190,7 +190,8 @@ adr clean -i /scans/reel1 -o /out/reel1 --frames 1004-1006 \
     --mask-mode spanish --boxes boxes.json
 ```
 
-It is built with the plugin (`build/cli/adr`). See [docs/CLI.md](docs/CLI.md)
+Each release has a download of the tool for macOS, Windows and Linux, and it
+is built with the plugin (`build/cli/adr`). See [docs/CLI.md](docs/CLI.md)
 for every option, the JSON summary and the exit codes.
 
 ## Limits

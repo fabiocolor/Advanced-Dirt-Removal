@@ -30,6 +30,8 @@ Added
   `--dirt-check on` and `--find-dirt`.
 - **Find dirt** also adds a brush for every spot the neighbour test finds, so
   it catches large blobs and hairs that the dirt detection model misses.
+- The `adr` command-line tool is a release download for macOS (universal),
+  Windows and Linux, with both models (`adr-cli-<version>-<platform>`).
 - Build option `ADR_RECOVERY_MODEL_FILE` (with `ADR_RECOVERY_MODEL_JSON`) to
   bundle a newer converted recovery model, such as the Ringo recovery model
   recorded in `ofx/resources/ringo-r23m.json`, without changing the weights in

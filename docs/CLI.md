@@ -23,7 +23,26 @@ build/cli/adr version
 The engine is linked in statically, so `build/cli/adr` stands alone. The
 auto-recovery model (`recovery-model.bin`) and its licence are copied next to
 it. ZIP-compressed OpenEXR needs zlib at build time (`-DADR_BUILD_CLI=OFF`
-leaves the tool out of the build). The installers do not include the tool yet.
+leaves the tool out of the build).
+
+## Download
+
+Each release has a command-line tool archive per platform, next to the plugin
+installers: `adr-cli-<version>-linux-x86_64.tar.gz`,
+`adr-cli-<version>-macos-universal.tar.gz` and `adr-cli-<version>-win64.zip`.
+Each holds one folder with the program, both models (`recovery-model.bin`,
+`figue-model.bin`), the licences and this guide. Keep the models next to the
+program and put the folder on your `PATH`, or call the program by its path:
+
+```sh
+tar -xzf adr-cli-<version>-linux-x86_64.tar.gz
+adr-cli-<version>-linux-x86_64/adr version
+```
+
+On macOS the program is not notarized: after downloading with a browser, run
+`xattr -dr com.apple.quarantine adr-cli-<version>-macos-universal` once.
+The tool does not need the plugin to be installed. It uses the same GPU
+backends (CUDA, OpenCL, Metal) and falls back to the CPU.
 
 ## Quick start
 
