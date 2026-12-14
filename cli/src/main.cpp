@@ -134,9 +134,9 @@ void set_control(Values& values, const std::string& raw_name, const std::string&
       usage_error(m.str());
     }
   }
-  values.v[name] = v;
-  if (v != c->initial) values.changed.insert(name);
-  else values.changed.erase(name);
+  values.v[c->name] = v;
+  if (v != c->initial) values.changed.insert(c->name);
+  else values.changed.erase(c->name);
 }
 
 adr_controls engine_controls(const Values& values, std::string& identity) {
@@ -626,13 +626,13 @@ CONTROLS (same names, defaults and ranges as the OFX plugin; 'adr params')
   in log, so untouched pixels keep their exact code values.
 
 AUTO RECOVERY (neural-network recovery)
-  --auto-recovery on [--recovery-confidence 0.5] [--figue-check on]
+  --auto-recovery on [--recovery-confidence 0.5] [--dirt-check on]
   --recovery-model PATH  the recovery model (default: $ADR_RECOVERY_MODEL, then
                        recovery-model.bin next to this program, then the source tree)
-  --figue-model PATH   the Figue dirt-detection model (default: $ADR_FIGUE_MODEL,
+  --dirt-model PATH    the dirt detection model (default: $ADR_FIGUE_MODEL,
                        then figue-model.bin next to this program or in models/)
-  --figue-brushes      in Spanish dirt removal, run Figue on the requested frames
-                       and add its detections as editable soft rectangle strokes
+  --find-dirt          in Spanish dirt removal, find dirt on the requested frames
+                       and add each spot found as editable soft rectangle strokes
   --recovery-maps DIR  also save each frame's probability map as an 8-bit PGM
                        (0 = not repaired, else 1 + p * 254)
 
@@ -725,7 +725,7 @@ std::string help_text() {
       for (size_t n = 0; n < k.choices.size(); ++n) range << (n ? " | " : "") << slug(k.choices[n]);
       range << ", default " << slug(k.choices[size_t(k.initial)]);
     } else range << k.minimum << ".." << k.maximum << ", default " << k.initial;
-    std::string name = k.name;
+    std::string name = k.name == std::string("figue_check") ? "dirt_check" : k.name;
     c << "    " << name << std::string(name.size() < 22 ? 22 - name.size() : 1, ' ') << range.str() << "\n";
   }
   const size_t at = text.find("%CONTROLS%\n");
@@ -794,8 +794,8 @@ Options parse_args(int argc, char** argv, std::string& command) {
     else if (a == "--export-strokes") o.export_strokes = next();
     else if (a == "--spanish-route") o.spanish_route = lower(next());
     else if (a == "--recovery-model") o.recovery_model = next();
-    else if (a == "--figue-model") o.figue_model = next();
-    else if (a == "--figue-brushes") o.figue_brushes = true;
+    else if (a == "--dirt-model" || a == "--figue-model") o.figue_model = next();
+    else if (a == "--find-dirt" || a == "--figue-brushes") o.figue_brushes = true;
     else if (a == "--recovery-maps") { o.maps_dir = next(); o.save_maps = true; }
     else if (a == "--backend") o.backend = next();
     else if (a == "--reciprocal-table") o.reciprocal_table = lower(next());
@@ -1099,15 +1099,15 @@ int Runner::run(const std::string& exe, bool info_only) {
   if (spanish && auto_recovery)
     usage_error("Auto recovery cannot be used with Spanish dirt removal. Set Auto recovery to Off, or turn Spanish dirt removal off.");
   if (figue_check && !auto_recovery)
-    usage_error("--figue-check requires --auto-recovery on");
+    usage_error("--dirt-check requires --auto-recovery on");
   if (o.figue_brushes && !spanish)
-    usage_error("--figue-brushes requires --mask-mode spanish");
+    usage_error("--find-dirt requires --mask-mode spanish");
   if (o.figue_brushes && !o.mask.empty())
-    usage_error("--figue-brushes cannot be combined with --mask");
+    usage_error("--find-dirt cannot be combined with --mask");
   if (!o.mask.empty() && (!o.boxes_file.empty() || !o.paint_file.empty()))
     usage_error("--mask cannot be combined with --boxes/--paint (in the plugin the painted strokes replace the Mask input)");
   if (spanish && o.mask.empty() && o.boxes_file.empty() && o.paint_file.empty() && !o.figue_brushes)
-    warn("Spanish dirt removal without --mask, --boxes, --paint or --figue-brushes repairs nothing: every frame is written unchanged");
+    warn("Spanish dirt removal without --mask, --boxes, --paint or --find-dirt repairs nothing: every frame is written unchanged");
   if (o.spanish_route != "auto" && o.spanish_route != "window" && o.spanish_route != "sequence")
     usage_error("--spanish-route must be auto, window or sequence");
   const bool strokes_given = !o.boxes_file.empty() || !o.paint_file.empty() || o.figue_brushes;
@@ -1155,7 +1155,7 @@ int Runner::run(const std::string& exe, bool info_only) {
     doc.height = h;
   }
   if (!o.export_strokes.empty() && !o.figue_brushes) {
-    if (!have_doc) usage_error("--export-strokes needs --boxes, --paint or --figue-brushes");
+    if (!have_doc) usage_error("--export-strokes needs --boxes, --paint or --find-dirt");
     std::ofstream out(o.export_strokes, std::ios::binary | std::ios::trunc);
     out << paint::encode(doc);
     if (!out) output_error("cannot write " + o.export_strokes);
@@ -1456,7 +1456,7 @@ int Runner::run(const std::string& exe, bool info_only) {
     fpath = figue_model_path(o, exe);
     std::error_code ec;
     if (fpath.empty() || !fs::is_regular_file(fpath, ec))
-      throw Failure(kEngine, "engine", "Figue model not found (" + (fpath.empty() ? std::string("no path") : fpath) + "); use --figue-model");
+      throw Failure(kEngine, "engine", "dirt detection model not found (" + (fpath.empty() ? std::string("no path") : fpath) + "); use --dirt-model");
     Json fm = Json::object();
     fm["path"] = fpath;
     fm["sha256"] = file_sha256(fpath);
@@ -1515,7 +1515,7 @@ int Runner::run(const std::string& exe, bool info_only) {
   std::unique_ptr<adr_figue, void (*)(adr_figue*)> figue(nullptr, adr_figue_destroy);
   if (figue_check || o.figue_brushes) {
     figue.reset(adr_figue_create(context.get(), fpath.c_str(), error, sizeof error));
-    if (!figue) throw Failure(kEngine, "engine", std::string("Figue model unavailable (") + fpath + "): " + error);
+    if (!figue) throw Failure(kEngine, "engine", std::string("dirt detection model unavailable (") + fpath + "): " + error);
   }
 
   // ---- render
@@ -1537,7 +1537,7 @@ int Runner::run(const std::string& exe, bool info_only) {
       std::array<adr_figue_box, ADR_FIGUE_MAX_BOXES> boxes{};
       const int nboxes = adr_figue_frame(figue.get(), prev->rgb.data(), cur->rgb.data(), next->rgb.data(), w, h,
                                          boxes.data(), error, sizeof error);
-      if (nboxes < 0) throw Failure(kProcessing, "figue", std::string("Figue brushes frame ") + std::to_string(cad.toHost(vf)) + ": " + error);
+      if (nboxes < 0) throw Failure(kProcessing, "dirt_detection", std::string("finding dirt, frame ") + std::to_string(cad.toHost(vf)) + ": " + error);
       const auto span = cad.hostSpan(vf, vf);
       for (int n = 0; n < nboxes; ++n) {
         if (doc.strokes.size() >= 4096) break;
@@ -1555,7 +1555,7 @@ int Runner::run(const std::string& exe, bool info_only) {
       }
       if (doc.strokes.size() >= 4096) break;
     }
-    note("Figue brushes: added " + std::to_string(added) + " strokes across " + std::to_string(v_targets.size()) + " frames");
+    note("find dirt: added " + std::to_string(added) + " strokes across " + std::to_string(v_targets.size()) + " frames");
     if (!o.export_strokes.empty()) {
       std::ofstream out(o.export_strokes, std::ios::binary | std::ios::trunc);
       out << paint::encode(doc);
@@ -1849,7 +1849,7 @@ int Runner::run(const std::string& exe, bool info_only) {
           const int nboxes = adr_figue_frame(figue.get(), ia->second.picture.data(), cur.picture.data(),
                                              ib->second.picture.data(), w, h, boxes.data(), error, sizeof error);
           if (nboxes < 0)
-            throw Failure(kProcessing, "figue", std::string("Figue check frame ") + std::to_string(cad.toHost(cur.vf)) + ": " + error);
+            throw Failure(kProcessing, "dirt_detection", std::string("dirt check, frame ") + std::to_string(cad.toHost(cur.vf)) + ": " + error);
           uint64_t vetoed = 0;
           for (int n = 0; n < nboxes; ++n) {
             const auto& b = boxes[size_t(n)];

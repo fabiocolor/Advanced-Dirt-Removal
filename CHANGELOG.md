@@ -14,16 +14,17 @@ Added
   around 0.5 grey, for checking repairs. New **High frequency sigma** and
   **High frequency gain** view options for reviewing manual cleanup in Spanish dirt removal.
   Display only.
-- **Figue brushes** generate editable Spanish dirt removal strokes from the
+- **Dirt brushes**: **Find dirt** generates editable Spanish dirt removal strokes from the
   current frame and its neighbours locally in Resolve, for one frame or the
   whole shot. The shot check shows a progress panel with **Cancel**.
-- Linux: the progress panel for **Calculate recovery** and the Figue shot check
+- Linux: the progress panel for **Calculate recovery** and **Find dirt (shot)**
   (the desktop's zenity dialog). Before, Linux showed progress only in the
   **Calculation** field, which Resolve did not refresh until another control
   changed.
-- **Figue check** in Ringo auto recovery: Figue looks at the restored picture and
-  its neighbours and keeps the repair on spots it recognises as dirt, so auto
-  recovery cannot give them back. Needs a build with the Figue model.
+- **Dirt check** in Auto recovery: a dirt detection model looks at the restored
+  picture and its neighbours and keeps the repair on spots it recognises as
+  dirt, so auto recovery cannot give them back. Needs a build with the dirt
+  detection model. On the command line: `--dirt-check on` and `--find-dirt`.
 - Build option `ADR_RECOVERY_MODEL_FILE` (with `ADR_RECOVERY_MODEL_JSON`) to
   bundle a newer converted recovery model, such as the Ringo recovery model
   recorded in `ofx/resources/ringo-r23m.json`, without changing the weights in
@@ -34,8 +35,9 @@ Changed
 - Auto recovery **Confidence** now starts at 0.50 (was 0.80) and goes down to
   0.20 (was 0.50). The lower default gives back more real picture that cleaning
   removed; raise it on footage where dirt comes back.
-- The bundled recovery model is identified as **Ringo** in the controls and
-  model metadata.
+- Controls and messages use plain names: **Auto recovery**, **Dirt check**,
+  **Dirt brushes**. The models keep their codenames (Ringo for recovery, Figue
+  for dirt detection) only in model metadata and build files.
 
 Fixed
 - A 16 or 18 fps clip on a 24 fps timeline in DaVinci Resolve now renders
@@ -44,7 +46,7 @@ Fixed
   running sequence drifted one film frame ahead and the last frame kept its
   dirt. The effect now notices this and cleans each frame from the
   neighbours fetched for it, which takes about four times longer (issue #10).
-- Windows: **Cancel** on the Figue shot check's progress panel now works. The
+- Windows: **Cancel** on the **Find dirt (shot)** progress panel now works. The
   panel belonged to Resolve's window, so it shared Resolve's input while the
   check kept Resolve busy, and the click waited until the check ended. The
   panel now stays on top by itself. It also opens when another window has the

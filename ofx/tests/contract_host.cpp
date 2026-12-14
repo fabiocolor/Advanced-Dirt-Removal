@@ -665,7 +665,7 @@ int main(int argc,char**argv){
   verify(std::vector<int>(fetched.begin()+firstFetch,fetched.end())==std::vector<int>({105,104,106}),
          "one Figue button action fetches the current and adjacent frames");
   verify(paint_ui::getText(handle,"paint_data")==after&&
-         paint_ui::getText(handle,"paint_figue_status").find("Figue next frame 106")!=std::string::npos,
+         paint_ui::getText(handle,"paint_figue_status").find("Dirt detection next frame 106")!=std::string::npos,
          "a missing Figue neighbour leaves all existing strokes intact");
   paint_ui::setText(handle,"paint_data","");
   paint_ui::setText(handle,"paint_figue_file","");

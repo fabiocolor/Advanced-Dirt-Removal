@@ -201,7 +201,7 @@ has no alpha), so a Mask Paint, Magic Mask, roto shape or plain alpha all work.
 
 ### Auto recovery
 
-Ringo is the model behind **Ringo auto recovery**. It looks at every spot the
+**Auto recovery** uses a trained model that looks at every spot the
 effect repaired and estimates the probability that it is real picture detail. Spots at or above **Confidence** are
 given back. It gets a lot right, but only up to a point: some real detail stays
 repaired and some dirt comes back. Check the matte and paint over the mistakes.
@@ -238,14 +238,14 @@ to Recovery, the mask edits the matte: unpainted areas follow the matte,
 back something the model gave back). Use **View: Auto recovery matte** to see the
 matte.
 
-**Figue check.** With **Figue check** on (next to Ringo auto recovery), a second
-model, Figue, which recognises dirt, looks at the picture auto recovery
+**Dirt check.** With **Dirt check** on (next to Auto recovery), a second
+model, which recognises dirt, looks at the picture auto recovery
 produced, together with the neighbouring frames, and keeps the repair on every
-spot it recognises as dirt, even where Ringo would give the original back. It
-needs a build that includes the Figue model. The matte is then calculated for
+spot it recognises as dirt, even where auto recovery would give the original back. It
+needs a build that includes the dirt detection model. The matte is then calculated for
 the whole shot at once (the first render, or **Calculate recovery**), and again
-when **Confidence** changes, because Figue looks at the picture restored at that
-confidence. Figue proposes at most six boxes per frame and does not handle
+when **Confidence** changes, because the check looks at the picture restored at that
+confidence. It finds at most six spots per frame and does not handle
 scratches, hair or large damage. Use the **Auto recovery matte** view to see
 the result.
 
@@ -261,21 +261,21 @@ auto recovery pauses while Spanish is selected and returns when you switch back
 to Recovery; in other hosts, turn Auto recovery off first. With nothing painted,
 Spanish dirt removal leaves the picture untouched.
 
-**Figue brushes in Resolve.** In **Paint**, use **Spanish dirt removal** with
-**Clean this clip**. Open **Figue brushes** and click **Generate Figue brushes**
-on the frame you want to check. A build with the Figue model analyzes that
+**Dirt brushes in Resolve.** In **Paint**, use **Spanish dirt removal** with
+**Clean this clip**. Open **Dirt brushes** and click **Find dirt (frame)**
+on the frame you want to check. A build with the dirt detection model analyzes that
 frame and its neighbours on your machine and adds the resulting rectangles
 as ordinary paint strokes on that frame. **Show strokes** and **Next stroke**
 let you review, resize, disable or delete them. **Undo paint** reverses the
 addition in one step. The project saves the brushes with the rest of the node.
 
-**Generate Figue brushes (shot)** checks every frame of the clip the same way
+**Find dirt (shot)** checks every frame of the clip the same way
 and adds all the brushes at once (with **Repeated frames** on, each film frame
 is checked once and its brushes cover all its copies). Resolve's controls wait
 while it works; a progress panel shows how far it has got, and its **Cancel**
 stops the check without adding any brushes.
 
-Use **High frequency** while you paint or review Figue brushes. It makes fine
+Use **High frequency** while you paint or review dirt brushes. It makes fine
 detail and residual dirt easier to see. Switch to **Restored** to check the
 cleaned image and before exporting.
 

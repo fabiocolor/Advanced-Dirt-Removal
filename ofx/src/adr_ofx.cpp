@@ -642,8 +642,8 @@ const Extra extras[]={
  {"recovery_calculate","Calculate recovery","Calculate the auto-recovery matte for the whole shot. Progress is shown during calculation; click again to cancel. Valid saved mattes are reused.","auto_recovery_group",ExtraButton,0,0,0},
  {"recovery_status","Calculation","Status and timing of this instance's whole-shot recovery calculation.","auto_recovery_group",ExtraString,0,0,0},
  {"recovery_request","Recovery request","Internal: changed by Calculate recovery so the host renders again.","auto_recovery_group",ExtraInt,0,0,1000000},
- {"auto_recovery","Ringo auto recovery","On: use Ringo to give back repaired spots the model judges to be real picture detail. The matte is calculated once per shot and cleaning settings, and recalculated automatically when Input encoding or any cleaning control changes (Calculate recovery does the whole shot at once).","auto_recovery_group",ExtraChoice,0,0,1,recoveryModeChoices,2},
- {"figue_check","Figue check","On: after Ringo has given detail back, Figue (the dirt detection model) looks at the result with its neighbouring frames and keeps the repair on the spots it recognises as dirt. Needs a build that includes the Figue model. The matte is then calculated for the whole shot at once.","auto_recovery_group",ExtraChoice,0,0,1,recoveryModeChoices,2},
+ {"auto_recovery","Auto recovery","On: give back repaired spots the model judges to be real picture detail. The matte is calculated once per shot and cleaning settings, and recalculated automatically when Input encoding or any cleaning control changes (Calculate recovery does the whole shot at once).","auto_recovery_group",ExtraChoice,0,0,1,recoveryModeChoices,2},
+ {"figue_check","Dirt check","On: after auto recovery has given detail back, a second model that recognises dirt looks at the result with its neighbouring frames and keeps the repair on the spots it recognises as dirt. Needs a build that includes the dirt detection model. The matte is then calculated for the whole shot at once.","auto_recovery_group",ExtraChoice,0,0,1,recoveryModeChoices,2},
  {"recovery_confidence","Confidence","Give back only spots the model is at least this sure were real picture detail. Higher gives back less. Lower it if real picture is being removed; raise it if dirt comes back.","auto_recovery_group",ExtraDouble,.5,.2,.99},
  {"recovery_folder","Matte folder","Where calculated mattes are stored. Empty: the user's application data folder.","auto_recovery_group",ExtraString,0,0,0},
  {"cleaning_profiles","Saved cleaning configurations","Internal: independent Automatic/Recovery and Spanish cleaning settings.","auto_recovery_group",ExtraString,0,0,0},
@@ -694,7 +694,7 @@ void defineExtraParam(OfxParamSetHandle ps,const Extra&x,const char*parent,const
   }
 }
 void defineExtraParams(OfxParamSetHandle ps,const char*group){
- if(group){OfxPropertySetHandle p;check(params->paramDefine(ps,kOfxParamTypeGroup,group,&p),"define group");ss(p,kOfxPropLabel,!std::strcmp(group,"auto_recovery_group")?"Ringo auto recovery":!std::strcmp(group,"repeat_group")?"Repeated frames":"View options");si(p,kOfxParamPropGroupOpen,!std::strcmp(group,"auto_recovery_group"));}
+ if(group){OfxPropertySetHandle p;check(params->paramDefine(ps,kOfxParamTypeGroup,group,&p),"define group");ss(p,kOfxPropLabel,!std::strcmp(group,"auto_recovery_group")?"Auto recovery":!std::strcmp(group,"repeat_group")?"Repeated frames":"View options");si(p,kOfxParamPropGroupOpen,!std::strcmp(group,"auto_recovery_group"));}
  for(auto&x:extras){const bool top=!x.group;if(group?(top||std::strcmp(x.group,group)):!top)continue;defineExtraParam(ps,x,x.group);}
 }
 void defineUserDefaults(OfxParamSetHandle ps,const char*parent=nullptr){
@@ -757,7 +757,7 @@ void defineControlPresentation(OfxParamSetHandle ps){
   if(c.group&&definedGroups.insert(c.group).second)for(auto&g:groups)if(!std::strcmp(g.name,c.group))group(g.name,g.label,!std::strcmp(g.name,"detection"),cleaningGroup);
   defineCleaningControl(ps,c,c.group);
  }
- group("auto_recovery_group","Ringo auto recovery",false,cleaningGroup);
+ group("auto_recovery_group","Auto recovery",false,cleaningGroup);
  for(auto name:{"auto_recovery","figue_check","recovery_confidence","recovery_calculate","recovery_status","recovery_request","recovery_folder","cleaning_profiles"})extra(name,"auto_recovery_group");
  defineUserDefaults(ps,cleaningGroup);
  group("paint_group","Paint",true);
@@ -1005,14 +1005,14 @@ constexpr double kFigueBrushSoftness = .25;
 // without holding an adapter or engine lock: the host may reenter OFX here.
 paint::Document calculateFigue(Instance& i,int time) {
  OfxRectD region{};
- check(fx->clipGetRegionOfDefinition(i.source,time,&region),"Figue source region");
+ check(fx->clipGetRegionOfDefinition(i.source,time,&region),"Dirt detection source region");
  OfxPropertySetHandle clipProps=nullptr;
- check(fx->clipGetPropertySet(i.source,&clipProps),"Figue source properties");
+ check(fx->clipGetPropertySet(i.source,&clipProps),"Dirt detection source properties");
  double par=1;
  prop->propGetDouble(clipProps,kOfxImagePropPixelAspectRatio,0,&par);
- require(std::isfinite(par)&&par>0,"Invalid Figue source pixel aspect ratio");
+ require(std::isfinite(par)&&par>0,"Invalid source pixel aspect ratio for dirt detection");
  const double width=(region.x2-region.x1)/par,height=region.y2-region.y1;
- require(width>=1&&width<=16384&&height>=1&&height<=16384,"Invalid Figue source picture size");
+ require(width>=1&&width<=16384&&height>=1&&height<=16384,"Invalid source picture size for dirt detection");
  paint::Document result;
  result.width=int(std::lround(width));result.height=int(std::lround(height));
 
@@ -1026,8 +1026,8 @@ paint::Document calculateFigue(Instance& i,int time) {
   if(frame==time){
    w=image.width();h=image.height();bounds=image.b;scale=imageScale;
    require(std::abs(w-width*scale[0])<=2&&std::abs(h-height*scale[1])<=2,
-           "Figue needs the full source picture");
-  }else require(image.b==bounds&&imageScale==scale,"Figue needs neighbours at the same picture size");
+           "Dirt detection needs the full source picture");
+  }else require(image.b==bounds&&imageScale==scale,"Dirt detection needs neighbours at the same picture size");
   std::vector<float> out(size_t(w)*h*3);
   parallelRows(h,[&](int first,int end){
    for(int y=first;y<end;++y)for(int x=0;x<w;++x)for(int c=0;c<3;++c)
@@ -1035,9 +1035,9 @@ paint::Document calculateFigue(Instance& i,int time) {
   });
   return out;
  };
- const auto current=pixels(time,"Figue current");
- const auto previous=pixels(time-1,"Figue previous");
- const auto next=pixels(time+1,"Figue next");
+ const auto current=pixels(time,"Dirt detection current");
+ const auto previous=pixels(time-1,"Dirt detection previous");
+ const auto next=pixels(time+1,"Dirt detection next");
 
  char diagnostic[1024]{};
  std::array<adr_figue_box,ADR_FIGUE_MAX_BOXES> boxes{};
@@ -1054,31 +1054,31 @@ paint::Document calculateFigue(Instance& i,int time) {
   result.strokes.push_back(std::move(stroke));
  }
  paint::validate(result);
- adrlog::info(i.label()+" Figue frame "+std::to_string(time)+": "+std::to_string(count)+" brush proposals");
+ adrlog::info(i.label()+" Dirt detection frame "+std::to_string(time)+": "+std::to_string(count)+" brush proposals");
  return result;
 }
 
 paint::Document calculateFigueShot(OfxImageEffectHandle e,Instance& i,bool& cancelled,int& framesChecked,int& stoppedAtFrame) {
  cancelled=false;framesChecked=0;stoppedAtFrame=-1;
  const auto range=sourceRange(i);
- require(range[1]>range[0],"Figue needs at least two frames in this clip.");
+ require(range[1]>range[0],"Dirt detection needs at least two frames in this clip.");
  OfxRectD region{};
- check(fx->clipGetRegionOfDefinition(i.source,range[0],&region),"Figue source region");
+ check(fx->clipGetRegionOfDefinition(i.source,range[0],&region),"Dirt detection source region");
  OfxPropertySetHandle clipProps=nullptr;
- check(fx->clipGetPropertySet(i.source,&clipProps),"Figue source properties");
+ check(fx->clipGetPropertySet(i.source,&clipProps),"Dirt detection source properties");
  double par=1;
  prop->propGetDouble(clipProps,kOfxImagePropPixelAspectRatio,0,&par);
- require(std::isfinite(par)&&par>0,"Invalid Figue source pixel aspect ratio");
+ require(std::isfinite(par)&&par>0,"Invalid source pixel aspect ratio for dirt detection");
  const double width=(region.x2-region.x1)/par,height=region.y2-region.y1;
- require(width>=1&&width<=16384&&height>=1&&height<=16384,"Invalid Figue source picture size");
+ require(width>=1&&width<=16384&&height>=1&&height<=16384,"Invalid source picture size for dirt detection");
  paint::Document result;
  result.width=int(std::lround(width));result.height=int(std::lround(height));
 
  // A native panel shows progress and takes Cancel while this runs on the
  // host's UI thread, which cannot redraw the inspector until it returns.
  auto feedback=std::make_shared<recovery_feedback::State>();
- feedback->title="Advanced Dirt Removal — Figue brushes";feedback->action="Checking";
- feedback->cancelledText="Cancelled: no Figue brushes added";feedback->waitsForRender=false;
+ feedback->title="Advanced Dirt Removal — Finding dirt";feedback->action="Checking";
+ feedback->cancelledText="Cancelled: no dirt brushes added";feedback->waitsForRender=false;
  feedback->total=range[1]-range[0]+1;feedback->phase=recovery_feedback::State::Running;
  struct FinishFeedback{
   recovery_feedback::State&s;std::chrono::steady_clock::time_point t0;
@@ -1096,14 +1096,14 @@ paint::Document calculateFigueShot(OfxImageEffectHandle e,Instance& i,bool& canc
  auto readFrame=[&](int frame)->const std::vector<float>& {
   auto it=cache.find(frame);
   if(it!=cache.end())return it->second;
-  Image image(i.source,frame,nullptr,"Figue shot",true,&region);
+  Image image(i.source,frame,nullptr,"Dirt detection shot",true,&region);
   const std::array<double,2> imageScale{number(image.handle,kOfxImageEffectPropRenderScale,0),
                                         number(image.handle,kOfxImageEffectPropRenderScale,1)};
   if(w==0){
    w=image.width();h=image.height();bounds=image.b;scale=imageScale;
    require(std::abs(w-width*scale[0])<=2&&std::abs(h-height*scale[1])<=2,
-           "Figue needs the full source picture");
-  }else require(image.b==bounds&&imageScale==scale,"Figue needs frames at the same picture size");
+           "Dirt detection needs the full source picture");
+  }else require(image.b==bounds&&imageScale==scale,"Dirt detection needs frames at the same picture size");
   std::vector<float> out(size_t(w)*h*3);
   parallelRows(h,[&](int first,int end){
    for(int y=first;y<end;++y)for(int x=0;x<w;++x)for(int c=0;c<3;++c)
@@ -1140,9 +1140,9 @@ paint::Document calculateFigueShot(OfxImageEffectHandle e,Instance& i,bool& canc
  feedback->done=0;feedback->total=count;
  bool progressActive=false,progressIsV2=false;
  if(progressV2&&progressV2->progressStart&&progressV2->progressUpdate&&progressV2->progressEnd){
-  progressIsV2=true;progressActive=progressV2->progressStart(e,"Generating Figue brushes","adr-figue-shot")==kOfxStatOK;
+  progressIsV2=true;progressActive=progressV2->progressStart(e,"Finding dirt","adr-figue-shot")==kOfxStatOK;
  }else if(progressV1&&progressV1->progressStart&&progressV1->progressUpdate&&progressV1->progressEnd){
-  progressActive=progressV1->progressStart(e,"Generating Figue brushes")==kOfxStatOK;
+  progressActive=progressV1->progressStart(e,"Finding dirt")==kOfxStatOK;
  }
  struct EndProgress{OfxImageEffectHandle e;bool active,v2;~EndProgress(){if(active){if(v2)progressV2->progressEnd(e);else progressV1->progressEnd(e);}}} endProgress{e,progressActive,progressIsV2};
 
@@ -1185,7 +1185,7 @@ paint::Document calculateFigueShot(OfxImageEffectHandle e,Instance& i,bool& canc
  if(progressActive){if(progressIsV2)progressV2->progressUpdate(e,1.0);else progressV1->progressUpdate(e,1.0);}
  feedback->done=framesChecked;feedback->total=framesChecked;feedback->phase=recovery_feedback::State::Complete;
  paint::validate(result);
- adrlog::info(i.label()+" Figue shot "+std::to_string(range[0])+".."+std::to_string(range[1])+": "+std::to_string(result.strokes.size())+" brush proposals over "+std::to_string(framesChecked)+" frames");
+ adrlog::info(i.label()+" Dirt detection shot "+std::to_string(range[0])+".."+std::to_string(range[1])+": "+std::to_string(result.strokes.size())+" brush proposals over "+std::to_string(framesChecked)+" frames");
  return result;
 }
 // Weight files are immutable during a host session; install updates with the
@@ -1201,13 +1201,13 @@ std::string modelIdentity(const std::string&path,const char*what){
  const auto digest=hash.hex();identities.emplace(path,digest);return digest;
 }
 std::string recoveryModelIdentity(){return modelIdentity(recoveryModelPath(),"auto recovery model");}
-std::string figueModelIdentity(){return modelIdentity(figueModelPath(),"Figue model (this build has none; turn Figue check off)");}
+std::string figueModelIdentity(){return modelIdentity(figueModelPath(),"Dirt detection model (this build has none; turn Dirt check off)");}
 std::mutex figueMutex;adr_figue* figueEngine=nullptr;
 adr_figue* figueModel(){
  std::lock_guard<std::mutex> g(figueMutex);
  if(!figueEngine){char error[1024]={};const auto path=figueModelPath();figueEngine=adr_figue_create(context(),path.c_str(),error,sizeof error);
-  require(figueEngine,std::string("Figue check: the Figue model is unavailable (")+path+"): "+error+". Use a build that includes the Figue model, or turn Figue check off.",kOfxStatFailed);
-  adrlog::info("Figue model loaded: "+path+", sha256 "+figueModelIdentity());}
+  require(figueEngine,std::string("Dirt check: the dirt detection model is unavailable (")+path+"): "+error+". Use a build that includes the dirt detection model, or turn Dirt check off.",kOfxStatFailed);
+  adrlog::info("Dirt detection model loaded: "+path+", sha256 "+figueModelIdentity());}
  return figueEngine;
 }
 // Figue check: Figue looks at the picture auto recovery produced (this frame
@@ -1217,7 +1217,7 @@ adr_figue* figueModel(){
 int figueCheck(const float*prev,const float*cur,const float*next,int w,int h,std::vector<uint8_t>&p,int&vetoed){
  std::array<adr_figue_box,ADR_FIGUE_MAX_BOXES> boxes{};char error[1024]={};
  const int count=adr_figue_frame(figueModel(),prev,cur,next,w,h,boxes.data(),error,sizeof error);
- require(count>=0,std::string("Figue check: ")+error,kOfxStatFailed);
+ require(count>=0,std::string("Dirt check: ")+error,kOfxStatFailed);
  vetoed=0;
  for(int n=0;n<count;++n){const auto&b=boxes[size_t(n)];
   for(int y=std::max(0,b.y0);y<std::min(h,b.y1);++y)for(int x=std::max(0,b.x0);x<std::min(w,b.x1);++x){
@@ -1379,7 +1379,7 @@ void calculateShot(OfxImageEffectHandle e,Instance&i){
  if(s.figue&&!pending.empty())check(pending.size()-1);  // the last frame
  }catch(...){adr_sequence_destroy(seq);adr_context_trim(context());throw;}
  adr_sequence_destroy(seq);adr_context_trim(context());  // the whole-shot pass's buffers
- if(s.figue)adrlog::info(i.label()+" Figue check: "+std::to_string(figueBoxes)+" dirt boxes over "+std::to_string(count)+" frames; "+std::to_string(figueVetoed)+" pixels kept repaired that auto recovery would have given back or left eligible");
+ if(s.figue)adrlog::info(i.label()+" Dirt check: "+std::to_string(figueBoxes)+" dirt boxes over "+std::to_string(count)+" frames; "+std::to_string(figueVetoed)+" pixels kept repaired that auto recovery would have given back or left eligible");
  const double secs=std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
  i.recoverySeconds=secs;i.restoreAutoOnCancel=false;i.recoveryState=Instance::Complete;
  char line[200];std::snprintf(line,sizeof line," auto recovery: %d frames calculated in %.0f s (%.2f s/frame)",done,secs,secs/std::max(1,done));adrlog::info(i.label()+line);
@@ -1851,7 +1851,7 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
      std::vector<uint8_t> prob;bool have=loadProbability(dir,time,w,h,prob);
      if(!have&&st.figue){
       // Figue check needs the neighbours' restored pictures: calculate the whole shot once.
-      calculateShot(e,i);have=loadProbability(dir,time,w,h,prob);require(have,"auto recovery: Figue check could not save its matte",kOfxStatFailed);
+      calculateShot(e,i);have=loadProbability(dir,time,w,h,prob);require(have,"auto recovery: Dirt check could not save its matte",kOfxStatFailed);
      }
      if(!have){computeProbability(i,e,time,cad,w,h,source.b,src,rep,prob);saveProbability(dir,time,w,h,prob);have=true;}
      if(have){const uint8_t cut=uint8_t(1+std::nearbyint(st.confidence*254));matte.resize(prob.size());for(size_t k=0;k<prob.size();++k)matte[k]=prob[k]>=cut;}

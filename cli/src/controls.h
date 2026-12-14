@@ -63,8 +63,8 @@ inline const std::vector<Control>& controls() {
        "Recovery keeps original detail inside the mask. Spanish dirt removal repairs only inside the mask (manual, frame by frame).", false},
       {"auto_recovery", "Auto recovery", Kind::Choice, 0, 0, 1, {"Off", "On"}, "recovery",
        "On: give back repaired spots the model judges to be real picture detail (neural-network recovery).", false},
-      {"figue_check", "Figue check", Kind::Choice, 0, 0, 1, {"Off", "On"}, "recovery",
-       "On: after Ringo has given detail back, Figue (the dirt detection model) looks at the result with its neighbouring frames and keeps the repair on the spots it recognises as dirt.",
+      {"figue_check", "Dirt check", Kind::Choice, 0, 0, 1, {"Off", "On"}, "recovery",
+       "On: after auto recovery has given detail back, a second model that recognises dirt looks at the result with its neighbouring frames and keeps the repair on the spots it recognises as dirt.",
        false},
       {"recovery_confidence", "Confidence", Kind::Double, .5, .2, .99, {}, "recovery",
        "Give back only spots the model is at least this sure were real picture detail. Higher gives back less. Lower it if real picture is being removed; raise it if dirt comes back.", false},
@@ -95,8 +95,10 @@ inline const std::vector<Control>& controls() {
 }
 
 inline const Control* find_control(const std::string& name) {
+  // Plain-language name for the plugin's figue_check control.
+  const std::string key = name == "dirt_check" ? std::string("figue_check") : name;
   for (auto& c : controls())
-    if (name == c.name) return &c;
+    if (key == c.name) return &c;
   return nullptr;
 }
 
