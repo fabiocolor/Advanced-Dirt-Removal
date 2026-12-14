@@ -21,10 +21,15 @@ Added
   (the desktop's zenity dialog). Before, Linux showed progress only in the
   **Calculation** field, which Resolve did not refresh until another control
   changed.
-- **Dirt check** in Auto recovery: a dirt detection model looks at the restored
-  picture and its neighbours and keeps the repair on spots it recognises as
-  dirt, so auto recovery cannot give them back. Needs a build with the dirt
-  detection model. On the command line: `--dirt-check on` and `--find-dirt`.
+- **Dirt check** in Auto recovery keeps the repair on dirt that auto recovery
+  would give back, with two checks. The neighbour test looks for each sizeable
+  spot's content in the previous and next frames, around the frames' overall
+  movement; one-frame dirt (blobs, hairs, fibres) is in neither, while real
+  picture that moved is. The dirt detection model recognises small dirt in the
+  restored picture (builds with the model). On the command line:
+  `--dirt-check on` and `--find-dirt`.
+- **Find dirt** also adds a brush for every spot the neighbour test finds, so
+  it catches large blobs and hairs that the dirt detection model misses.
 - Build option `ADR_RECOVERY_MODEL_FILE` (with `ADR_RECOVERY_MODEL_JSON`) to
   bundle a newer converted recovery model, such as the Ringo recovery model
   recorded in `ofx/resources/ringo-r23m.json`, without changing the weights in

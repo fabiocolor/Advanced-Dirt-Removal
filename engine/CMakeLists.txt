@@ -66,6 +66,7 @@ set(ADR_SOURCES
     src/api.cpp
     src/controls.cpp
     src/finish.cpp
+    src/dirt_check.cpp
     src/rcpss.cpp
     src/gpu/device.cpp
     ${ADR_STAGE_SOURCES}

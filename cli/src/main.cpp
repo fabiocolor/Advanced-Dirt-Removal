@@ -902,7 +902,8 @@ struct FrameStats {
   double read_ms = 0, engine_ms = 0, recovery_ms = 0, finish_ms = 0, write_ms = 0, total_ms = 0;
   uint64_t repaired_pixels = 0, changed_pixels = 0, clipped_samples = 0, mask_pixels = 0, matte_pixels = 0,
            figue_vetoed = 0;
-  int spots_scored = -1, figue_boxes = -1;
+  int spots_scored = -1, figue_boxes = -1, unmatched_spots = -1;
+  uint64_t unmatched_pixels = 0;
   double max_change = 0;
   std::string sha;
 };
@@ -937,6 +938,10 @@ Json stats_json(const FrameStats& s, uint64_t pixels) {
     if (s.figue_boxes >= 0) {
       j["figue_boxes"] = s.figue_boxes;
       j["figue_vetoed_pixels"] = s.figue_vetoed;
+    }
+    if (s.unmatched_spots >= 0) {
+      j["dirt_unmatched_spots"] = s.unmatched_spots;
+      j["dirt_unmatched_pixels"] = s.unmatched_pixels;
     }
     j["clipped_samples"] = s.clipped_samples;
     if (!s.sha.empty()) j["output_sha256"] = s.sha;
@@ -1534,9 +1539,9 @@ int Runner::run(const std::string& exe, bool info_only) {
       const FramePtr cur = cache.get(cad.toHost(vf));
       const FramePtr prev = cache.get(cad.toHost(va));
       const FramePtr next = cache.get(cad.toHost(vb));
-      std::array<adr_figue_box, ADR_FIGUE_MAX_BOXES> boxes{};
-      const int nboxes = adr_figue_frame(figue.get(), prev->rgb.data(), cur->rgb.data(), next->rgb.data(), w, h,
-                                         boxes.data(), error, sizeof error);
+      std::array<adr_figue_box, ADR_FIND_DIRT_MAX_BOXES> boxes{};
+      const int nboxes = adr_find_dirt(figue.get(), prev->rgb.data(), cur->rgb.data(), next->rgb.data(), w, h,
+                                       boxes.data(), int(boxes.size()), error, sizeof error);
       if (nboxes < 0) throw Failure(kProcessing, "dirt_detection", std::string("finding dirt, frame ") + std::to_string(cad.toHost(vf)) + ": " + error);
       const auto span = cad.hostSpan(vf, vf);
       for (int n = 0; n < nboxes; ++n) {
@@ -1732,7 +1737,7 @@ int Runner::run(const std::string& exe, bool info_only) {
                             const std::vector<float>& enc, const std::vector<uint8_t>& probability,
                             const std::vector<uint8_t>& matte, bool have_matte, bool cleaned_frame,
                             double engine_ms, double recovery_ms, int spots, int fboxes, uint64_t fvetoed,
-                            const std::string& route) {
+                            const std::string& route, int unmatched = -1, uint64_t unmatched_px = 0) {
     const auto& group_targets = v_to_targets.at(vf);
     for (size_t gi = 0; gi < group_targets.size(); ++gi) {
       const int t = group_targets[gi];
@@ -1748,6 +1753,10 @@ int Runner::run(const std::string& exe, bool info_only) {
       if (fboxes >= 0) {
         st.figue_boxes = fboxes;
         st.figue_vetoed = fvetoed;
+      }
+      if (unmatched >= 0) {
+        st.unmatched_spots = unmatched;
+        st.unmatched_pixels = unmatched_px;
       }
       if (o.save_maps && have_matte) {
         std::string name = "probability." + std::to_string(t) + ".pgm";
@@ -1829,7 +1838,7 @@ int Runner::run(const std::string& exe, bool info_only) {
         FramePtr src;
         std::vector<float> cleaned, enc, picture;
         std::vector<uint8_t> prob;
-        int spots = -1;
+        int spots = -1, unmatched = 0, unmatched_px = 0;
         double engine_ms = 0, recovery_ms = 0;
         bool dispatched = false;
       };
@@ -1864,7 +1873,7 @@ int Runner::run(const std::string& exe, bool info_only) {
           cur.recovery_ms += ms_since(tf);
           cur.dispatched = true;
           dispatch_group(cur.vf, cur.src, cur.cleaned, cur.enc, cur.prob, matte, true, true, cur.engine_ms,
-                         cur.recovery_ms, cur.spots, nboxes, vetoed, "sequence");
+                         cur.recovery_ms, cur.spots, nboxes, vetoed, "sequence", cur.unmatched, uint64_t(cur.unmatched_px));
         }
         // Evict frames no longer needed by any undispatched target in this pass.
         std::set<int> needed;
@@ -1937,6 +1946,11 @@ int Runner::run(const std::string& exe, bool info_only) {
                                            size_t(w) * 12, ADR_RECOVERY_INPUT_VIDEO, entry.prob.data(), error, sizeof error);
           if (entry.spots < 0)
             throw Failure(kProcessing, "recovery", std::string("auto recovery frame ") + std::to_string(rep_frame) + ": " + error);
+          // Dirt check, neighbour test: spots found in neither neighbouring frame keep their repair.
+          entry.unmatched = adr_dirt_unmatched(prev->rgb.data(), entry.src->rgb.data(), next->rgb.data(), rep, w, h,
+                                               entry.prob.data(), &entry.unmatched_px, error, sizeof error);
+          if (entry.unmatched < 0)
+            throw Failure(kProcessing, "dirt_check", std::string("dirt check, frame ") + std::to_string(rep_frame) + ": " + error);
           entry.picture.resize(samples);
           for (size_t k = 0; k < size_t(pixels); ++k)
             for (int c = 0; c < 3; ++c)

@@ -136,11 +136,13 @@ to be real picture detail, as **Calculate recovery** does in the plugin, with
 saves each frame's probability map as an 8-bit PGM (0 = not repaired, else
 1 + p × 254), the same values as the plugin's matte folder.
 
-`--dirt-check on` adds the plugin's **Dirt check**: a dirt detection model
-keeps the repair on spots it recognises as dirt. In Spanish dirt removal,
-`--find-dirt` finds dirt on the requested frames and adds each spot as an
-editable rectangle stroke, like **Find dirt** in the plugin. Both need the dirt
-detection model (`--dirt-model PATH`, `$ADR_FIGUE_MODEL`, or `figue-model.bin`
+`--dirt-check on` adds the plugin's **Dirt check**: spots whose content is in
+neither neighbouring frame keep their repair (the neighbour test; the JSON
+summary reports `dirt_unmatched_spots` and `dirt_unmatched_pixels` per frame),
+and so do the spots the dirt detection model recognises. In Spanish dirt
+removal, `--find-dirt` finds dirt on the requested frames with both and adds
+each spot as an editable rectangle stroke, like **Find dirt** in the plugin.
+Both need the dirt detection model (`--dirt-model PATH`, `$ADR_FIGUE_MODEL`, or `figue-model.bin`
 next to the program).
 
 The model is found in this order: `--recovery-model PATH`,

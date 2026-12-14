@@ -1040,9 +1040,9 @@ paint::Document calculateFigue(Instance& i,int time) {
  const auto next=pixels(time+1,"Dirt detection next");
 
  char diagnostic[1024]{};
- std::array<adr_figue_box,ADR_FIGUE_MAX_BOXES> boxes{};
- const int count=adr_figue_frame(figueModel(),previous.data(),current.data(),next.data(),w,h,
-                                boxes.data(),diagnostic,sizeof diagnostic);
+ std::array<adr_figue_box,ADR_FIND_DIRT_MAX_BOXES> boxes{};
+ const int count=adr_find_dirt(figueModel(),previous.data(),current.data(),next.data(),w,h,
+                               boxes.data(),int(boxes.size()),diagnostic,sizeof diagnostic);
  require(count>=0,diagnostic);
  for(int n=0;n<count;++n){
   const auto& box=boxes[n];
@@ -1148,7 +1148,7 @@ paint::Document calculateFigueShot(OfxImageEffectHandle e,Instance& i,bool& canc
 
  adr_figue* model=figueModel();
  char diagnostic[1024]{};
- std::array<adr_figue_box,ADR_FIGUE_MAX_BOXES> boxes{};
+ std::array<adr_figue_box,ADR_FIND_DIRT_MAX_BOXES> boxes{};
  for(int k=0;k<count;++k){
   feedback->done=k;
   if(stopRequested())return stop();
@@ -1163,7 +1163,7 @@ paint::Document calculateFigueShot(OfxImageEffectHandle e,Instance& i,bool& canc
   const auto& cur=readFrame(curT);
   const auto& prev=readFrame(prevT);
   const auto& next=readFrame(nextT);
-  const int nboxes=adr_figue_frame(model,prev.data(),cur.data(),next.data(),w,h,boxes.data(),diagnostic,sizeof diagnostic);
+  const int nboxes=adr_find_dirt(model,prev.data(),cur.data(),next.data(),w,h,boxes.data(),int(boxes.size()),diagnostic,sizeof diagnostic);
   require(nboxes>=0,diagnostic);
   const auto span=cad.hostSpan(vf,vf);
   ++framesChecked;
@@ -1346,7 +1346,7 @@ void calculateShot(OfxImageEffectHandle e,Instance&i){
  // then Figue checks it (prev, frame, next; mirrored at the shot ends) and the
  // matte is saved. At most three restored frames are held.
  struct Restored{int time;std::vector<float> picture;std::vector<uint8_t> p;};
- std::deque<Restored> pending;int figueBoxes=0,figueVetoed=0;
+ std::deque<Restored> pending;int figueBoxes=0,figueVetoed=0,unmatchedSpots=0,unmatchedPixels=0;
  auto check=[&](size_t k){
   auto&cur=pending[k];const auto&prev=k>0?pending[k-1]:pending.size()>k+1?pending[k+1]:cur;const auto&next=pending.size()>k+1?pending[k+1]:k>0?pending[k-1]:cur;
   int vetoed=0;figueBoxes+=figueCheck(prev.picture.data(),cur.picture.data(),next.picture.data(),w,h,cur.p,vetoed);figueVetoed+=vetoed;
@@ -1366,6 +1366,8 @@ void calculateShot(OfxImageEffectHandle e,Instance&i){
     const int spots=adr_recovery_frame(recoveryModel(),get(nb[0]).data(),get(time).data(),get(nb[1]).data(),cleaned,w,h,size_t(w)*12,ADR_RECOVERY_INPUT_VIDEO,p.data(),error,sizeof error);
     require(spots>=0,std::string("auto recovery: ")+error,kOfxStatFailed);
     if(s.figue){
+     int px=0;const int kept=adr_dirt_unmatched(get(nb[0]).data(),get(time).data(),get(nb[1]).data(),cleaned,w,h,p.data(),&px,error,sizeof error);
+     require(kept>=0,std::string("Dirt check: ")+error,kOfxStatFailed);unmatchedSpots+=kept;unmatchedPixels+=px;
      pending.push_back({time,{},p});restoredPicture(get(time),cleaned,p,s.confidence,pending.back().picture);
      if(pending.size()>=2){check(pending.size()-2);if(pending.size()>2)pending.pop_front();}
     }else saveProbability(dir,time,w,h,p);
@@ -1379,7 +1381,7 @@ void calculateShot(OfxImageEffectHandle e,Instance&i){
  if(s.figue&&!pending.empty())check(pending.size()-1);  // the last frame
  }catch(...){adr_sequence_destroy(seq);adr_context_trim(context());throw;}
  adr_sequence_destroy(seq);adr_context_trim(context());  // the whole-shot pass's buffers
- if(s.figue)adrlog::info(i.label()+" Dirt check: "+std::to_string(figueBoxes)+" dirt boxes over "+std::to_string(count)+" frames; "+std::to_string(figueVetoed)+" pixels kept repaired that auto recovery would have given back or left eligible");
+ if(s.figue)adrlog::info(i.label()+" Dirt check: "+std::to_string(unmatchedSpots)+" spots found in neither neighbouring frame ("+std::to_string(unmatchedPixels)+" pixels) and "+std::to_string(figueBoxes)+" dirt boxes over "+std::to_string(count)+" frames; "+std::to_string(figueVetoed)+" more pixels kept repaired that auto recovery would have given back or left eligible");
  const double secs=std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
  i.recoverySeconds=secs;i.restoreAutoOnCancel=false;i.recoveryState=Instance::Complete;
  char line[200];std::snprintf(line,sizeof line," auto recovery: %d frames calculated in %.0f s (%.2f s/frame)",done,secs,secs/std::max(1,done));adrlog::info(i.label()+line);

@@ -142,6 +142,19 @@ ADR_API void adr_recovery_neighbours(int f, int first, int last, int* previous, 
  * probability reaches confidence (clamped to 0.2..0.99; plugin default 0.5), else 0. */
 ADR_API void adr_recovery_matte(const unsigned char* probability, size_t count, double confidence,
                                 unsigned char* matte);
+/* Dirt check, neighbour test: dirt that lasts one frame is in neither neighbouring frame,
+ * while real picture the cleaning took away (usually something that moved) is still in one
+ * of them, a little way off. For each sizeable spot that the repair changed and that auto
+ * recovery would give back (probability above 1), the spot's content is searched for in
+ * prev and next around the frames' overall shift; when neither has it while the spot's
+ * surroundings line up, the spot keeps its repair (its probability becomes 1).
+ * prev/current/next: source frames; cleaned: the repair of current in the same encoding.
+ * Tightly packed float32 RGB, top-down. probability: from adr_recovery_frame, changed in
+ * place. Returns the number of spots kept repaired (kept_pixels: their pixels, may be NULL),
+ * or -1 on error. */
+ADR_API int adr_dirt_unmatched(const float* prev, const float* current, const float* next, const float* cleaned,
+                               int width, int height, unsigned char* probability, int* kept_pixels, char* error,
+                               int error_bytes);
 
 /* Mask modes: Recovery keeps the repair except where the mask (or the auto-recovery
  * matte) gives the original back; Spanish dirt removal applies the repair only
@@ -215,6 +228,18 @@ ADR_API adr_figue* adr_figue_create(adr_context* context, const char* model_path
 ADR_API void adr_figue_destroy(adr_figue* model);
 ADR_API int adr_figue_frame(adr_figue* model, const float* prev, const float* current, const float* next,
                            int width, int height, adr_figue_box* boxes, char* error, int error_bytes);
+/* Find dirt, neighbour test: spots that stand out from both neighbouring frames (darker or
+ * lighter than both, aligned at the frames' overall shift) and whose content is in neither
+ * of them nearby: dirt that lasts one frame. Same frames as adr_figue_frame. Writes at most
+ * capacity boxes, largest spots first; returns the count, or -1 on error. */
+ADR_API int adr_dirt_find(const float* prev, const float* current, const float* next, int width, int height,
+                          adr_figue_box* boxes, int capacity, char* error, int error_bytes);
+/* Find dirt: the dirt detection model's boxes (model may be NULL), then the neighbour test's
+ * boxes that overlap none of them. capacity: at least ADR_FIGUE_MAX_BOXES (ADR_FIND_DIRT_MAX_BOXES
+ * holds every box). Returns the count, or -1 on error. */
+#define ADR_FIND_DIRT_MAX_BOXES 32
+ADR_API int adr_find_dirt(adr_figue* model, const float* prev, const float* current, const float* next, int width,
+                          int height, adr_figue_box* boxes, int capacity, char* error, int error_bytes);
 
 #ifdef __cplusplus
 }

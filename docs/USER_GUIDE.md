@@ -238,16 +238,25 @@ to Recovery, the mask edits the matte: unpainted areas follow the matte,
 back something the model gave back). Use **View: Auto recovery matte** to see the
 matte.
 
-**Dirt check.** With **Dirt check** on (next to Auto recovery), a second
-model, which recognises dirt, looks at the picture auto recovery
-produced, together with the neighbouring frames, and keeps the repair on every
-spot it recognises as dirt, even where auto recovery would give the original back. It
-needs a build that includes the dirt detection model. The matte is then calculated for
-the whole shot at once (the first render, or **Calculate recovery**), and again
-when **Confidence** changes, because the check looks at the picture restored at that
-confidence. It finds at most six spots per frame and does not handle
-scratches, hair or large damage. Use the **Auto recovery matte** view to see
-the result.
+**Dirt check.** With **Dirt check** on (next to Auto recovery), two checks
+keep the repair on dirt that auto recovery would give back:
+
+- **Neighbour test.** Real picture that the cleaning took away is almost always
+  something that moved, so it is still in the previous or the next frame, a
+  little way off. Dirt that lasts one frame is in neither. For every sizeable
+  spot auto recovery would give back, the check looks for what the spot holds
+  in both neighbouring frames, around the frames' overall movement. When
+  neither has it, the spot keeps its repair. This catches large blobs, hairs
+  and fibres.
+- **Dirt detection model.** A second model, which recognises dirt, looks at
+  the picture auto recovery produced, together with the neighbouring frames,
+  and keeps the repair on up to six small spots per frame that it recognises.
+  It needs a build that includes the dirt detection model.
+
+The matte is then calculated for the whole shot at once (the first render, or
+**Calculate recovery**), and again when **Confidence** changes, because the model
+looks at the picture restored at that confidence. Use the **Auto recovery
+matte** view to see the result.
 
 ### Spanish dirt removal
 
@@ -263,9 +272,11 @@ Spanish dirt removal leaves the picture untouched.
 
 **Dirt brushes in Resolve.** In **Paint**, use **Spanish dirt removal** with
 **Clean this clip**. Open **Dirt brushes** and click **Find dirt (frame)**
-on the frame you want to check. A build with the dirt detection model analyzes that
-frame and its neighbours on your machine and adds the resulting rectangles
-as ordinary paint strokes on that frame. **Show strokes** and **Next stroke**
+on the frame you want to check. It analyses that frame and its neighbours on
+your machine with the dirt detection model (in builds that include it) and the
+neighbour test described under **Dirt check**, which finds spots that appear in
+neither neighbouring frame, such as large blobs and hairs. Each spot becomes an
+ordinary rectangle paint stroke on that frame. **Show strokes** and **Next stroke**
 let you review, resize, disable or delete them. **Undo paint** reverses the
 addition in one step. The project saves the brushes with the rest of the node.
 
