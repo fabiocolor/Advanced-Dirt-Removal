@@ -34,9 +34,8 @@ Added
 - The `adr` command-line tool is a release download for macOS (universal),
   Windows and Linux, with both models (`adr-cli-<version>-<platform>`).
 - Build option `ADR_RECOVERY_MODEL_FILE` (with `ADR_RECOVERY_MODEL_JSON`) to
-  bundle a newer converted recovery model, such as the Ringo recovery model
-  recorded in `ofx/resources/ringo-r23m.json`, without changing the weights in
-  the repository. The default build still bundles the 2.1.0 weights. See
+  bundle a newer converted recovery model without changing the weights in the
+  repository. The default build still bundles the 2.1.0 weights. See
   [docs/BUILD.md](docs/BUILD.md).
 
 Changed
@@ -44,8 +43,7 @@ Changed
   0.20 (was 0.50). The lower default gives back more real picture that cleaning
   removed; raise it on footage where dirt comes back.
 - Controls and messages use plain names: **Auto recovery**, **Dirt check**,
-  **Dirt brushes**. The models keep their codenames (Ringo for recovery, Figue
-  for dirt detection) only in model metadata and build files.
+  **Dirt brushes**.
 
 Fixed
 - DaVinci Resolve: **Detect** (Repeated frames), **Calculate recovery** and

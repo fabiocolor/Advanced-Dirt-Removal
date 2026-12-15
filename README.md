@@ -9,9 +9,11 @@ Free, open-source OFX plugin that removes dust and dirt from film scans, for
 DaVinci Resolve, Nuke and other OFX hosts. Built for archives, educators and
 small restoration projects.
 
-![Advanced Dirt Removal 2.2 in DaVinci Resolve](assets/documentation/demo-2.2.gif)
+![Advanced Dirt Removal 2.2](assets/documentation/demo-2.2.gif)
 
-[Full-quality MP4 (1080p60, 59 s)](assets/documentation/demo-2.2.mp4)
+[Full-quality MP4 (1080p60, 59 s)](assets/documentation/demo-2.2.mp4). The
+pictures are real 2.2 output; the Resolve control panels and the terminal are
+redrawn so they stay readable.
 
 It looks for dirt, dust and sparkle that appear in a single frame and fills
 those spots from the neighbouring frames with motion compensation. It masks
