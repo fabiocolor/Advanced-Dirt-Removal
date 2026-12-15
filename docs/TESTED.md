@@ -8,10 +8,26 @@ Anything not listed has not been tried. Please report results from other hosts,
 systems and GPUs in [GitHub Issues](https://github.com/fabiocolor/Advanced-Dirt-Removal/issues),
 with the diagnostic log.
 
-## Unreleased: Repeated frames
+## Version 2.2.0
+
+December 2026. Built from commit `55ab519` across macOS (universal
+`arm64`/`x86_64`), Windows (MSVC 2022 + CUDA + OpenCL, Inno Setup 6) and Linux
+(`manylinux_2_28` glibc 2.28 container with CUDA + OpenCL), bundling the 2.2.0
+auto-recovery weights (`f1e0b7a6…`) and dirt-detection weights (`a9ff7c3d…`)
+in both the OFX plugin packages and the matching `adr` command-line archives.
+
+| System | Checks | Result |
+| --- | --- | --- |
+| macOS 27, Apple M5 Pro | Universal `arm64`/`x86_64` `.pkg` and `adr-cli-2.2.0-macos-universal.tar.gz`; `tools/check_release.py build --backends metal,opencl,cpu` (58 engine cases + OFX contract on Metal, OpenCL and CPU) | Passed (`build: passed`). Live Resolve Studio test on macOS pending host licence |
+| Windows 11, NVIDIA RTX GPU | MSVC 2022 + CUDA + OpenCL `.exe` installer and `adr-cli-2.2.0-win64.zip`; `tools/check_release.py build --backends cuda,opencl,cpu` (58 engine cases + OFX contract on CUDA, OpenCL and CPU) | Passed (`build: passed`). Live Resolve Studio 2.2 check pending owner test |
+| Linux (`manylinux_2_28` glibc 2.28 + Ubuntu 24.04, NVIDIA RTX 3090) | Portable `.tar.gz` and `adr-cli-2.2.0-linux-x86_64.tar.gz`; `tools/check_release.py build --backends cpu` (58 engine cases + OFX contract); live Resolve Studio 21 verification of Auto recovery, Dirt check, Find dirt and Repeated frames; CUDA CLI verification of Auto recovery, Dirt check, Find dirt and Repeated frames (16 fps on 24 fps, 21/21 duplicate pairs byte-identical) | Passed |
+
+### Repeated frames (2.2.0)
 
 Linux x86-64 (Ubuntu 24.04, CPU backend), the built plugin driven by the OFX
-parity host (`adr_plugin_parity`) with `ofx/tests/repeated_frames.py`.
+parity host (`adr_plugin_parity`) with `ofx/tests/repeated_frames.py`, plus
+CUDA CLI verification on 16 fps on 24 fps (`2,1,2,1`) real 35mm Technicolor
+footage (`21/21` duplicate pairs byte-identical on `Detect`, vs `8/21` on `Off`).
 Synthetic 640×360 film clips: a moving picture with fresh grain on every film
 frame and 28 dust specks per film frame, repeated as on a 24 fps timeline.
 **Two-pass** cleans the distinct film frames and then repeats the cleaned

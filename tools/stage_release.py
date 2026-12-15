@@ -39,12 +39,12 @@ def check_cli_archive(path: Path, version: str, platform: str) -> None:
         with tarfile.open(path, 'r:gz') as archive:
             names = archive.getnames()
     program = 'adr.exe' if platform == 'windows' else 'adr'
-    if any(not n.startswith(top + '/') for n in names) or not {
+    if any(n != top and not n.startswith(top + '/') for n in names) or not {
             f'{top}/{program}', f'{top}/recovery-model.bin', f'{top}/figue-model.bin'} <= set(names):
         raise ValueError(f'unexpected contents in {path.name}')
 
 
-def stage(manifest: Path, inputs: Path, output: Path) -> dict:
+def stage(manifest: Path, inputs: Path, output: Path, recovery_model: Path | None = None) -> dict:
     spec = json.loads(manifest.read_text())
     version = spec['version']
     if not re.fullmatch(r'\d+\.\d+\.\d+', version):
@@ -71,7 +71,7 @@ def stage(manifest: Path, inputs: Path, output: Path) -> dict:
             raise ValueError('expected one verified command-line tool archive for each platform')
         for asset, source in tools:
             check_cli_archive(source, version, asset['platform'])
-    weights = ROOT / 'ofx' / 'resources' / 'recovery-model.bin'
+    weights = recovery_model if recovery_model is not None else (ROOT / 'ofx' / 'resources' / 'recovery-model.bin')
     weights_hash = digest(weights)
     if spec.get('weights_sha256', weights_hash) != weights_hash:
         raise ValueError('weights hash differs from the release manifest')
@@ -126,8 +126,9 @@ def main() -> None:
     parser.add_argument('--manifest', type=Path, required=True)
     parser.add_argument('--input-dir', type=Path, required=True)
     parser.add_argument('--output-dir', type=Path, required=True)
+    parser.add_argument('--recovery-model', type=Path, default=None)
     args = parser.parse_args()
-    report = stage(args.manifest, args.input_dir, args.output_dir)
+    report = stage(args.manifest, args.input_dir, args.output_dir, recovery_model=args.recovery_model)
     print(f"Verified {len(report['inputs'])} installers and tool archives; staged downloads and SHA256SUMS in {args.output_dir}")
 
 
