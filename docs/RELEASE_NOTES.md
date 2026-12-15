@@ -1,5 +1,77 @@
 # Release notes
 
+## 2.2.0
+
+One-pass cleaning for repeated-frame footage, dirt-check and dirt-brush tools,
+a high-frequency inspection view, an updated auto-recovery model, and the
+standalone `adr` command-line tool for macOS, Windows and Linux.
+
+### New
+
+- **Repeated frames (Off, Every N frames, Detect).** Cleans footage whose film
+  frames were repeated to fit a higher frame rate (such as 16 or 18 fps film on
+  a 24 fps timeline, or 2–8 frame optical holds) in one pass. Each film frame is
+  cleaned once against the neighbouring film frames and every copy receives
+  byte-identical pixels
+  ([#10](https://github.com/fabiocolor/Advanced-Dirt-Removal/issues/10)).
+- **Dirt check (in Auto recovery).** Keeps the repair on one-frame dirt (blobs,
+  hairs, fibres, specks) that auto recovery would otherwise give back, combining
+  a neighbour-content test with the dirt detection model while leaving moving
+  texture (spray, rain) to auto recovery.
+- **Find dirt & dirt brushes (Spanish dirt removal).** Proposes editable
+  soft-edged Spanish dirt removal strokes for the current frame or the entire
+  shot directly inside DaVinci Resolve, with a progress panel and **Cancel**.
+  Designed for a two-node workflow: run automatic cleaning + Auto recovery on
+  node 1, then finalize remaining spots with **Find dirt (shot)** and manual
+  painting on node 2.
+- **High frequency view.** Displays the restored picture minus a Gaussian blur
+  amplified around 0.5 grey, with **High frequency sigma** and **High frequency
+  gain** controls, making residual dirt and grain easier to check during manual
+  cleanup.
+- **Updated auto-recovery model.** Updated recovery weights (CC BY-NC 4.0,
+  SHA-256 `f1e0b7a6…`) paired with the dirt detection model (CC BY-NC 4.0,
+  SHA-256 `a9ff7c3d…`).
+- **Command-line tool (`adr`).** Standalone headless binary for macOS
+  (universal), Windows and Linux (`adr-cli-2.2.0-<platform>`) with full feature
+  parity (automatic cleaning, Cineon log, Auto recovery, `--dirt-check on`,
+  `--find-dirt`, Repeated frames, masks and painted strokes).
+- **Linux progress panel.** **Calculate recovery**, **Dirt check**, **Detect**
+  and **Find dirt (shot)** now show a desktop progress dialog with **Cancel** on
+  Linux.
+
+### Changed
+
+- **Auto recovery Confidence default lowered to 0.50** (was 0.80), with the
+  slider range widened down to **0.20** (was 0.50) so real detail can be
+  recovered more easily on varied footage.
+- **Plain control names** throughout the UI and messages (**Auto recovery**,
+  **Dirt check**, **Dirt brushes**, **Find dirt**).
+
+### Fixed
+
+- **Whole-shot passes on long Resolve shots (>200 frames).** **Detect**
+  (Repeated frames), **Calculate recovery** and **Dirt check** now run outside
+  the render as soon as requested from the Inspector, avoiding Resolve's
+  in-render GPU frame cache limit that could return the wrong frame on long
+  shots.
+- **16/18 fps clips on 24 fps timelines in Resolve (#10).** The effect detects
+  Resolve's converted-frame-rate neighbour behaviour and cleans each frame from
+  its own neighbours so every frame renders cleanly, including the last frame.
+- **Grainy 4K auto-recovery memory use and speed.** Streams 64-crop batches
+  (~21 MB constant buffer instead of multi-GB allocations on grainy 4K scans)
+  and optimizes neural-network convolution kernels across Metal, CUDA, OpenCL
+  and CPU with bit-identical output.
+- **Windows Cancel on Find dirt (shot).** The progress window stays responsive
+  independently of Resolve's UI thread.
+- **Linux stroke navigation.** **Previous stroke** and **Next stroke** now move
+  the Resolve playhead on the Color and Edit pages.
+- **Repeated frames auto-detection across cuts and compressed codecs.**
+  **Detect** now handles up to 8× optical holds, mixed exact-zero and
+  compressed H.264 copies, and hard cuts from quiet scenes to bright moving
+  shots without falsely freezing the quiet shot.
+- **Clearer GPU upload errors.** Out-of-memory errors now report the cause and
+  what to do.
+
 ## 2.1.1
 
 Faster multi-node graphs and scrubbing in DaVinci Resolve, and a more reliable

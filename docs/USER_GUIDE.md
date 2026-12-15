@@ -1,4 +1,4 @@
-# Advanced Dirt Removal 2.1: user guide
+# Advanced Dirt Removal 2.2: user guide
 
 Advanced Dirt Removal is one OFX effect. It looks for dirt, dust and sparkle
 that appear in a single frame and fills them from the neighbouring frames. So it
@@ -8,6 +8,7 @@ mask and auto recovery), and views to check what changed.
 
 - [Adding the effect](#adding-the-effect)
   - [Clean at the original frame rate](#clean-at-the-original-frame-rate)
+  - [Repeated frames](#repeated-frames)
 - [Input encoding](#input-encoding)
 - [Cleaning controls](#cleaning-controls)
 - [Recovery](#recovery)
@@ -49,10 +50,48 @@ both copies looks like part of the picture and is left. Only the frames without
 a copy are cleaned, and on playback the dirt flickers on and off, so the export
 can look as if it was not cleaned at all.
 
-In DaVinci Resolve, clean the clip on a timeline that runs at the clip's own
-frame rate (the scan rate, for example 18 fps for much Super 8 film), render it
-there, and do the frame rate conversion afterwards. If only a converted file is
-available, remove the repeated frames before cleaning.
+In DaVinci Resolve, a clip at its scan rate (for example 18 fps for much
+Super 8 film) can go straight onto a 24 fps timeline. Resolve repeats its
+frames after the effect, and the effect cleans each film frame from the film
+frames around it, so every copy is clean. This takes about four times longer
+than cleaning on a timeline at the clip's own frame rate, which is still the
+fastest way. If only a converted file is available, remove the repeated frames
+before cleaning, or use **Repeated frames** (below).
+
+### Repeated frames
+
+**Repeated frames** (Cleaning page) cleans a clip that already repeats its film
+frames, in one pass, on a timeline at the higher frame rate. The effect works on
+the distinct film frames only: it finds the dirt on each film frame by comparing
+it with the neighbouring *film* frames, and every copy of a film frame gets
+exactly the same cleaned picture, byte for byte, so the copies cannot flicker.
+The result is the same as removing the copies, cleaning, and repeating the
+cleaned frames again.
+
+| Control | Default | What it does |
+| --- | --- | --- |
+| Repeated frames | Off | **Off**: every frame is a different picture. **Every N frames**: each film frame appears N times in a row (12 fps on 24 is 2). **Detect**: finds the copies automatically by comparing each frame with the one before it, for uneven patterns such as 16 fps on 24 (2, 1, 2, 1, ...), 18 fps on 24 (2, 1, 1, ...) and optical holds up to 8 frames. |
+| Copies per frame | 2 | Every N frames: how many times each film frame appears (2 to 8). |
+| First new frame | 0 | Every N frames: the frame of the shot (counting from 0) where the first complete group of copies starts. 0 when the shot starts on a new film frame. |
+| Copy tolerance (%) | 0 | Detect: the largest average difference between a frame and the one before it for the two to count as copies. 0 finds it automatically from the shot. Raise it only for compressed footage whose copies differ slightly. |
+
+- **Detect** reads every frame of the shot once, before the first frame is
+  cleaned, to find the copies; the diagnostic log lists the groups it found
+  (for example `48 distinct of 64 frames; groups 2,1,1,2,1,1,...`). Changing the
+  shot or the tolerance looks again. The groups are saved with the project, so
+  reopening it does not compare the shot again.
+- In DaVinci Resolve, choosing **Detect** (or changing **Copy tolerance**)
+  compares the shot straight away, with a progress panel and **Cancel**. If
+  Resolve could only reach the shot while rendering and could not supply all
+  of it, the viewer shows a warning and copies are treated as **Off**: set
+  **Repeated frames** to **Off** and back to **Detect**.
+- A copy always shows the cleaned picture of the first frame of its group. If
+  the copies are not identical in the source (a compressed file), the other
+  copies are replaced by that picture too.
+- Paint on any copy: a stroke applies to the whole group. Auto recovery uses the
+  neighbouring film frames as well.
+- Repeated frames work with **Clean this clip**; set them to **Off** to use an
+  additional or prepared source.
 
 ## Input encoding
 
@@ -110,7 +149,8 @@ In Resolve, **Method** is in the **Paint** group and the other controls are in
 | Method (Mode in other hosts) | Recovery | How painting and the Mask input are used: **Recovery** or **Spanish dirt removal** (below). |
 | Calculate recovery | button | Calculates the auto-recovery matte for the whole shot now and turns Auto recovery on. |
 | Auto recovery | Off | On: give back repaired spots the model judges to be real picture detail. |
-| Confidence | 0.80 | Give back only spots the model is at least this sure about (0.50 to 0.99). Higher gives back less. |
+| Dirt check | Off | On: keep the repair on one-frame dirt (blobs, hairs, fibres, specks) that auto recovery would otherwise give back ([below](#auto-recovery)). |
+| Confidence | 0.50 | Give back only spots the model is at least this sure about (0.20 to 0.99). Higher gives back less. If real picture is being removed, lower it; if dirt comes back, raise it. |
 | Matte folder | empty | Where calculated mattes are stored. Empty: the user's application data folder (below). |
 
 ### Painting in Resolve
@@ -168,8 +208,8 @@ has no alpha), so a Mask Paint, Magic Mask, roto shape or plain alpha all work.
 
 ### Auto recovery
 
-A small neural network looks at every spot the effect repaired and gives it a
-probability of being real picture detail. Spots at or above **Confidence** are
+**Auto recovery** uses a trained model that looks at every spot the
+effect repaired and estimates the probability that it is real picture detail. Spots at or above **Confidence** are
 given back. It gets a lot right, but only up to a point: some real detail stays
 repaired and some dirt comes back. Check the matte and paint over the mistakes.
 The model's weights are under CC BY-NC 4.0, not the MIT licence of the code
@@ -183,7 +223,9 @@ The model's weights are under CC BY-NC 4.0, not the MIT licence of the code
   **Cancel calculation**, which stops a queued or running calculation
   immediately (including when **Bypass** is on or the node is cached). If
   Resolve has not started a full render yet, the status says so. Maps that are
-  already saved are reused. On Windows a small panel also shows the progress.
+  already saved are reused. A small panel also shows the progress, with its own
+  **Cancel** (on Linux it is the desktop's zenity progress dialog; without
+  zenity only **Calculation** shows the progress).
 - Saved mattes are reused automatically while the shot and cleaning settings
   stay the same. Changing **Confidence** updates the result immediately without
   recalculating.
@@ -203,6 +245,30 @@ to Recovery, the mask edits the matte: unpainted areas follow the matte,
 back something the model gave back). Use **View: Auto recovery matte** to see the
 matte.
 
+**Dirt check.** With **Dirt check** on (next to Auto recovery), two checks
+keep the repair on dirt that auto recovery would give back:
+
+- **Neighbour test.** Real picture that the cleaning took away is almost always
+  something that moved, so it is still in the previous or the next frame, a
+  little way off. Dirt that lasts one frame is in neither. For every sizeable
+  spot auto recovery would give back, the check looks for what the spot holds
+  in both neighbouring frames, around the frames' overall movement. When
+  neither has it, the spot keeps its repair. This catches large blobs, hairs
+  and fibres. Water spray, rain and sparks are in neither frame either. The
+  test leaves a spot to auto recovery when the picture around it changes from
+  frame to frame, or when several such spots are close together. Most spray
+  is caught that way, but not all of it: on shots with spray or rain, check
+  the **Auto recovery matte** view, or turn **Dirt check** off.
+- **Dirt detection model.** A second model, which recognises dirt, looks at
+  the picture auto recovery produced, together with the neighbouring frames,
+  and keeps the repair on up to six small spots per frame that it recognises.
+  It needs a build that includes the dirt detection model.
+
+The matte is then calculated for the whole shot at once (the first render, or
+**Calculate recovery**), and again when **Confidence** changes, because the model
+looks at the picture restored at that confidence. Use the **Auto recovery
+matte** view to see the result.
+
 ### Spanish dirt removal
 
 Manual frame-by-frame dust cleaning, applied only where you paint or mask. Go through
@@ -214,6 +280,26 @@ painting is fast. Spanish dirt removal does not use auto recovery. In Resolve,
 auto recovery pauses while Spanish is selected and returns when you switch back
 to Recovery; in other hosts, turn Auto recovery off first. With nothing painted,
 Spanish dirt removal leaves the picture untouched.
+
+**Dirt brushes in Resolve.** In **Paint**, use **Spanish dirt removal** with
+**Clean this clip**. Open **Dirt brushes** and click **Find dirt (frame)**
+on the frame you want to check. It analyses that frame and its neighbours on
+your machine with the dirt detection model (in builds that include it) and the
+neighbour test described under **Dirt check**, which finds spots that appear in
+neither neighbouring frame, such as large blobs and hairs. Each spot becomes an
+ordinary rectangle paint stroke on that frame. **Show strokes** and **Next stroke**
+let you review, resize, disable or delete them. **Undo paint** reverses the
+addition in one step. The project saves the brushes with the rest of the node.
+
+**Find dirt (shot)** checks every frame of the clip the same way
+and adds all the brushes at once (with **Repeated frames** on, each film frame
+is checked once and its brushes cover all its copies). Resolve's controls wait
+while it works; a progress panel shows how far it has got, and its **Cancel**
+stops the check without adding any brushes.
+
+Use **High frequency** while you paint or review dirt brushes. It makes fine
+detail and residual dirt easier to see. Switch to **Restored** to check the
+cleaned image and before exporting.
 
 ## Views
 
@@ -231,6 +317,7 @@ of those views by mistake.
 | Red difference | the original picture in grey, with repairs marked in red |
 | True difference | the absolute change, multiplied by **Difference gain** |
 | Auto recovery matte | white where auto recovery gives the original back |
+| High frequency | fine detail of the restored picture: (picture − Gaussian blur) × **High frequency gain** + 0.5, per channel. Flat areas are 0.5 grey; leftover specks, smears and soft repairs stand out. Display only: it never changes cleaning or recovery. |
 
 **View options:**
 
@@ -241,6 +328,8 @@ of those views by mistake.
 | Red highlight opacity | 0.85 | Opacity of the red highlights. |
 | Grayscale background | 1 | Brightness of the grey picture behind the highlights (0 = black). |
 | Difference gain | 4 | Gain of the True difference view. |
+| High frequency sigma (px) | 6 | Size of the Gaussian blur the High frequency view subtracts, in full-resolution pixels (0.5 to 50). Smaller shows only the finest detail. |
+| High frequency gain | 4 | Gain of the High frequency view (0 to 20). |
 
 ## Diagnostics, speed and limits
 

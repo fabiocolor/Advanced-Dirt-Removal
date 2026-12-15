@@ -266,19 +266,39 @@ RecoveryFrame recovery_frame(Device& device, const RecoveryModel& model, const f
                              uint8_t* probability) {
   RecoveryFrame result;
   const int scale = w < 3000 ? 2 : 1, W = w * scale, H = h * scale;
-  const auto base = enlarge(to_codes(current, w, h, row_floats, encoding), w, h, scale);
-  const auto dry = enlarge(to_codes(cleaned, w, h, row_floats, encoding), w, h, scale);
-  const auto before = enlarge(to_codes(prev, w, h, row_floats, encoding), w, h, scale);
-  const auto after = enlarge(to_codes(next, w, h, row_floats, encoding), w, h, scale);
-  // Changed pixels and 8-connected spots (union-find, raster order).
   std::vector<uint8_t> red(size_t(W) * H);
-  parallel_rows(H, [&](int a, int b) {
-    for (size_t i = size_t(a) * W; i < size_t(b) * W; ++i) {
-      int m = 0;
-      for (int c = 0; c < 3; ++c) m = std::max(m, std::abs(int(base[i * 3 + c]) - int(dry[i * 3 + c])));
-      red[i] = m > kRedCodes;
-    }
-  });
+  // Pre-extract the 4 enlarged frames into 12 planar 8-bit buffers (code >> 2)
+  // so crop extraction copies rows with memcpy and releases the 16-bit frames.
+  const size_t plane_size = size_t(W) * H;
+  std::vector<uint8_t> planes(12 * plane_size);
+  {
+    auto base = enlarge(to_codes(current, w, h, row_floats, encoding), w, h, scale);
+    auto dry = enlarge(to_codes(cleaned, w, h, row_floats, encoding), w, h, scale);
+    parallel_rows(H, [&](int a, int b) {
+      for (size_t i = size_t(a) * W; i < size_t(b) * W; ++i) {
+        int m = 0;
+        for (int c = 0; c < 3; ++c) {
+          const uint16_t bv = base[i * 3 + c], dv = dry[i * 3 + c];
+          m = std::max(m, std::abs(int(bv) - int(dv)));
+          planes[size_t(c) * plane_size + i] = uint8_t(bv >> 2);
+          planes[size_t(3 + c) * plane_size + i] = uint8_t(dv >> 2);
+        }
+        red[i] = m > kRedCodes;
+      }
+    });
+  }
+  {
+    auto before = enlarge(to_codes(prev, w, h, row_floats, encoding), w, h, scale);
+    auto after = enlarge(to_codes(next, w, h, row_floats, encoding), w, h, scale);
+    parallel_rows(H, [&](int a, int b) {
+      for (size_t i = size_t(a) * W; i < size_t(b) * W; ++i) {
+        for (int c = 0; c < 3; ++c) {
+          planes[size_t(6 + c) * plane_size + i] = uint8_t(before[i * 3 + c] >> 2);
+          planes[size_t(9 + c) * plane_size + i] = uint8_t(after[i * 3 + c] >> 2);
+        }
+      }
+    });
+  }
   std::vector<int> label(size_t(W) * H, -1), parent;
   for (int y = 0; y < H; ++y)
     for (int x = 0; x < W; ++x) {
@@ -324,31 +344,46 @@ RecoveryFrame recovery_frame(Device& device, const RecoveryModel& model, const f
     if (spots[s].area >= kMinArea) scored.push_back(int(s));
   result.spots = int(spots.size());
   result.scored = int(scored.size());
-  // Crops: source, cleaned, previous, next (3 channels each, code >> 2) and the spot's mask.
-  std::vector<uint8_t> crops(scored.size() * kChannels * kCrop * kCrop, 0);
-  parallel_rows(int(scored.size()), [&](int a, int b) {
-    for (int k = a; k < b; ++k) {
-      const Spot& s = spots[size_t(scored[size_t(k)])];
-      const double cx = s.sx / s.area, cy = s.sy / s.area;
-      const int x0 = int(std::nearbyint(cx - kCrop / 2.0)), y0 = int(std::nearbyint(cy - kCrop / 2.0));
-      uint8_t* out = crops.data() + size_t(k) * kChannels * kCrop * kCrop;
-      const std::vector<uint16_t>* images[4] = {&base, &dry, &before, &after};
-      for (int yy = 0; yy < kCrop; ++yy) {
-        const int y = y0 + yy;
-        if (y < 0 || y >= H) continue;
-        for (int xx = 0; xx < kCrop; ++xx) {
-          const int x = x0 + xx;
-          if (x < 0 || x >= W) continue;
-          const size_t i = size_t(y) * W + x;
-          for (int im = 0; im < 4; ++im)
-            for (int c = 0; c < 3; ++c)
-              out[(size_t(im * 3 + c) * kCrop + yy) * kCrop + xx] = uint8_t((*images[im])[i * 3 + c] >> 2);
-          if (label[i] == scored[size_t(k)]) out[(size_t(12) * kCrop + yy) * kCrop + xx] = 255;
+  // Stream crops one batch (kBatch = 64 crops, ~21 MiB) at a time so grainy 4K
+  // scans with tens of thousands of spots never allocate multi-GiB crop buffers.
+  const size_t crop_bytes = size_t(kChannels) * kCrop * kCrop;
+  const size_t batch_cap = std::min<size_t>(size_t(kBatch), scored.size());
+  std::vector<uint8_t> batch_crops(batch_cap * crop_bytes);
+  std::vector<float> probs(scored.size());
+  for (size_t start = 0; start < scored.size(); start += size_t(kBatch)) {
+    const int used = int(std::min<size_t>(size_t(kBatch), scored.size() - start));
+    std::memset(batch_crops.data(), 0, size_t(used) * crop_bytes);
+    parallel_rows(used, [&](int a, int b) {
+      for (int bk = a; bk < b; ++bk) {
+        const int spot_id = scored[start + size_t(bk)];
+        const Spot& s = spots[size_t(spot_id)];
+        const double cx = s.sx / s.area, cy = s.sy / s.area;
+        const int x0 = int(std::nearbyint(cx - kCrop / 2.0)), y0 = int(std::nearbyint(cy - kCrop / 2.0));
+        const int xx_start = std::max(0, -x0), xx_end = std::min(kCrop, W - x0);
+        const int yy_start = std::max(0, -y0), yy_end = std::min(kCrop, H - y0);
+        if (xx_start >= xx_end || yy_start >= yy_end) continue;
+        const size_t copy_w = size_t(xx_end - xx_start);
+        uint8_t* out = batch_crops.data() + size_t(bk) * crop_bytes;
+        for (int ch = 0; ch < 12; ++ch) {
+          const uint8_t* src_plane = planes.data() + size_t(ch) * plane_size;
+          uint8_t* dst_plane = out + size_t(ch) * kCrop * kCrop;
+          for (int yy = yy_start; yy < yy_end; ++yy) {
+            std::memcpy(dst_plane + size_t(yy) * kCrop + size_t(xx_start),
+                        src_plane + size_t(y0 + yy) * W + size_t(x0 + xx_start), copy_w);
+          }
+        }
+        uint8_t* mask_plane = out + size_t(12) * kCrop * kCrop;
+        for (int yy = yy_start; yy < yy_end; ++yy) {
+          const int* lrow = label.data() + size_t(y0 + yy) * W + size_t(x0);
+          uint8_t* mrow = mask_plane + size_t(yy) * kCrop;
+          for (int xx = xx_start; xx < xx_end; ++xx)
+            if (lrow[xx] == spot_id) mrow[xx] = 255;
         }
       }
-    }
-  });
-  const std::vector<float> probs = recovery_forward(device, model, crops.data(), int(scored.size()));
+    });
+    const std::vector<float> bp = recovery_forward(device, model, batch_crops.data(), used);
+    std::copy(bp.begin(), bp.end(), probs.begin() + std::ptrdiff_t(start));
+  }
   std::vector<float> by_spot(spots.size(), -1.f);
   for (size_t k = 0; k < scored.size(); ++k) by_spot[size_t(scored[k])] = probs[k];
   result.spot_probability.resize(scored.size());

@@ -47,6 +47,12 @@ Release assets, packaged the same way as 1.x:
 - `AdvancedDirtRemoval-Setup-<version>-win64.zip` and the plain
   `AdvancedDirtRemoval-Setup-<version>.exe` (winget installs from the `.exe`)
 - `AdvancedDirtRemoval-<version>-linux-x86_64.tar.gz`
+- From 2.2.0, the command-line tool: `adr-cli-<version>-linux-x86_64.tar.gz`,
+  `adr-cli-<version>-macos-universal.tar.gz` and `adr-cli-<version>-win64.zip`.
+  The three installer scripts write them next to the installers when the
+  build has the dirt detection model (`build/models/figue-model.bin`, or
+  `-DADR_FIGUE_MODEL_FILE`). List them in the release manifest with
+  `"kind": "cli"`; staging refuses a 2.2.0 or later release without all three.
 - `recovery-model-<version>.bin` and `WEIGHTS_LICENSE.txt`: the auto-recovery
   weights as their own versioned file, under CC BY-NC 4.0
 - `LICENSE` (MIT, for the code), `INSTALL.md`, `RELEASE_NOTES.md`,

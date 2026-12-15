@@ -4,6 +4,10 @@
 # Ubuntu 20.04 and later. Needs Docker. CUDA 13 kernels are compiled with the
 # NVIDIA nvcc Python wheels inside the container.
 #   sh installers/linux/build_portable.sh [version]
+# The packed dirt detection model is taken from build/models/figue-model.bin
+# (tools/convert_figue_models.py); with it the command-line tool archive is built too.
+# The Ringo recovery model is bundled when build/models/ringo-r23m.bin exists (its
+# metadata is ofx/resources/ringo-r23m.json); otherwise the repository weights are.
 set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 VERSION=${1:-2.0.0}
@@ -14,5 +18,8 @@ docker run --rm -v "$ROOT:/src" -w /src -e VERSION="$VERSION" -e HOST_UID="$(id 
   $PY -m pip install -q cmake ninja "nvidia-cuda-nvcc>=13,<14" "nvidia-cuda-runtime>=13,<14" "nvidia-cuda-crt>=13,<14"
   export CUDA_PATH=$($PY -c "import nvidia.cu13; print(list(nvidia.cu13.__path__)[0])")
   export PATH=/opt/python/cp312-cp312/bin:$CUDA_PATH/bin:$PATH CMAKE_GENERATOR=Ninja
-  sh installers/linux/build_tarball.sh "$VERSION" -DADR_WITH_CUDA=ON -DADR_WITH_OPENCL=ON
+  FIGUE=""; [ -f build/models/figue-model.bin ] && FIGUE=-DADR_FIGUE_MODEL_FILE=/src/build/models/figue-model.bin
+  RINGO=""; [ -f build/models/ringo-r23m.bin ] && RINGO="-DADR_RECOVERY_MODEL_FILE=/src/build/models/ringo-r23m.bin -DADR_RECOVERY_MODEL_JSON=/src/ofx/resources/ringo-r23m.json"
+  rpm -q zlib-devel >/dev/null || dnf -y -q install zlib-devel
+  sh installers/linux/build_tarball.sh "$VERSION" -DADR_WITH_CUDA=ON -DADR_WITH_OPENCL=ON $FIGUE $RINGO
   chown -R "$HOST_UID:$HOST_GID" build installers/linux/build'

@@ -18,4 +18,8 @@ typedef struct {
   float bias;
 } NnHeadParams;
 
+typedef struct {
+  int hi, wi, low_channels, skip_channels;
+} NnUpParams;
+
 #endif

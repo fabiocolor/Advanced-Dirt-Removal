@@ -1,4 +1,5 @@
 #include "recovery_feedback.h"
+#include "diagnostic_log.h"
 
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
@@ -35,6 +36,7 @@ struct Panel {
  std::atomic<bool> stop{false}, exited{false};
  std::thread thread;
  bool marquee = false;
+ const char* closeReason = nullptr;
  int progressPercent = 0, animationOffset = 0;
  HBRUSH backdrop = nullptr;
 };
@@ -58,23 +60,8 @@ void refresh(Panel& panel) {
   ? std::chrono::duration<double>(std::chrono::steady_clock::now() - panel.opened).count()
   : state.seconds.load();
 
- wchar_t status[128]{};
- switch (phase) {
-  case State::Queued:
-   std::swprintf(status, 128, L"%ls", cancelling ? L"Cancelling..." : L"Waiting for Resolve to start calculation...");
-   break;
-  case State::Running:
-   std::swprintf(status, 128, L"%ls %d / %d frames (%d%%)", cancelling ? L"Cancelling" : L"Calculating", done, total, percent);
-   break;
-  case State::Complete:
-   std::swprintf(status, 128, L"Complete: %d frames", done);
-   break;
-  case State::Cancelled:
-   std::swprintf(status, 128, L"Cancelled: %d / %d frames saved", done, total);
-   break;
-  default:
-   std::swprintf(status, 128, L"Calculation failed. See the plug-in error.");
- }
+ wchar_t status[192]{};
+ MultiByteToWideChar(CP_UTF8, 0, statusText(state).c_str(), -1, status, 192);
  wchar_t details[128]{};
  std::swprintf(details, 128, L"Elapsed: %.1f seconds%ls", elapsed, cancelling ? L" (stopping at a safe boundary)" : L"");
 
@@ -164,14 +151,20 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
      requestCancel(*panel->state);
      refresh(*panel);
     } else {
+     panel->closeReason = message == WM_CLOSE ? "closed from its title bar" : "closed with its button";
      DestroyWindow(window);
     }
     return 0;
    case WM_TIMER:
-    if (panel->stop.load() || panel->state->phase.load() == State::Complete) DestroyWindow(window);
+    if (panel->stop.load() || panel->state->phase.load() == State::Complete) {
+     panel->closeReason = panel->stop.load() ? "replaced or shut down" : "work complete";
+     DestroyWindow(window);
+    }
     else refresh(*panel);
     return 0;
    case WM_DESTROY:
+    adrlog::info(std::string("progress panel \"") + panel->state->title + "\" " +
+                 (panel->closeReason ? panel->closeReason : "destroyed by Windows"));
     PostQuitMessage(0);
     return 0;
   }
@@ -202,7 +195,10 @@ void runPanel(Panel& panel) {
  const UINT dpi = owner ? GetDpiForWindow(owner) : GetDpiForSystem();
  const auto px = [dpi](int size) { return MulDiv(size, dpi ? dpi : 96, 96); };
  const DWORD style = WS_CAPTION | WS_SYSMENU;
- const DWORD extraStyle = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+ // No owner: Windows shares an owner's input queue with its owned windows, so
+ // while work runs on the host's UI thread (the Figue shot check) an owned panel
+ // could not take the Cancel click. Topmost keeps it above the host instead.
+ const DWORD extraStyle = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
  RECT size{0, 0, px(470), px(184)};
  AdjustWindowRectExForDpi(&size, style, FALSE, extraStyle, dpi ? dpi : 96);
  RECT anchor{};
@@ -213,7 +209,7 @@ void runPanel(Panel& panel) {
  panel.window = CreateWindowExW(extraStyle, panelClass, title, style,
   anchor.left + (anchor.right - anchor.left - width) / 2,
   anchor.top + (anchor.bottom - anchor.top - height) / 2,
-  width, height, owner, nullptr, instance, &panel);
+  width, height, nullptr, nullptr, instance, &panel);
  if (!panel.window) return;
  panel.backdrop = CreateSolidBrush(background);
  const BOOL darkCaption = TRUE;
@@ -250,6 +246,24 @@ void runPanel(Panel& panel) {
  if (panel.backdrop) DeleteObject(panel.backdrop);
  panel.state->presented = false;
 }
+
+// The host's largest visible unowned window, for callbacks made while another
+// application, or none, is in the foreground.
+HWND hostWindow() {
+ struct Search { HWND best = nullptr; LONG area = 0; } search;
+ EnumWindows([](HWND window, LPARAM data) -> BOOL {
+  DWORD pid = 0;
+  GetWindowThreadProcessId(window, &pid);
+  RECT rect{};
+  if (pid == GetCurrentProcessId() && IsWindowVisible(window) && !GetWindow(window, GW_OWNER) && GetWindowRect(window, &rect)) {
+   auto& found = *reinterpret_cast<Search*>(data);
+   const LONG area = (rect.right - rect.left) * (rect.bottom - rect.top);
+   if (area > found.area) { found.best = window; found.area = area; }
+  }
+  return TRUE;
+ }, reinterpret_cast<LPARAM>(&search));
+ return search.best;
+}
 }
 
 void show(const std::shared_ptr<State>& state) {
@@ -257,7 +271,11 @@ void show(const std::shared_ptr<State>& state) {
  if (!owner) owner = GetForegroundWindow();
  DWORD pid = 0;
  GetWindowThreadProcessId(owner, &pid);
- if (pid != GetCurrentProcessId()) return;
+ if (pid != GetCurrentProcessId()) owner = hostWindow();
+ if (!owner) {
+  adrlog::info("progress panel \"" + state->title + "\" not shown: the host has no visible window");
+  return;
+ }
 
  std::lock_guard<std::mutex> lock(panelsMutex);
  for (auto it = panels.begin(); it != panels.end();) {

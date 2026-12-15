@@ -104,6 +104,7 @@ ADR_API int adr_sequence_pull(adr_sequence* sequence, float* rgb, size_t row_byt
  * whether it was picture detail to give back.
  * model_path: the recovery model file (weights under WEIGHTS_LICENSE). */
 typedef struct adr_recovery adr_recovery;
+typedef struct adr_figue adr_figue;
 ADR_API adr_recovery* adr_recovery_create(adr_context* context, const char* model_path, char* error, int error_bytes);
 ADR_API void adr_recovery_destroy(adr_recovery* recovery);
 /* Input encoding of the RGB values. */
@@ -120,6 +121,88 @@ ADR_API int adr_recovery_frame(adr_recovery* recovery, const float* prev, const 
 ADR_API int adr_recovery_classify(adr_recovery* recovery, const unsigned char* crops, int count, float* probabilities,
                                   char* error, int error_bytes);
 
+/* ---- Finishing: input encoding, masks, the auto-recovery matte and views ----
+ * What the OFX plugin does with the engine's picture before delivering it,
+ * available to any host (the command-line tool uses it). CPU only; nothing here
+ * changes how dirt is detected or repaired, and a host that only wants the
+ * cleaned frame never needs it. Frames are top-down, tightly packed float32 RGB
+ * (width*3 values per row); per-pixel planes hold width*height values, top-down. */
+
+/* Cineon log (black 95, white 685, film gamma 0.6; values are code/1023) to linear,
+ * for each of count samples. Push linear frames to the engine for Cineon scans. */
+ADR_API void adr_cineon_to_linear(const float* log_values, float* linear, size_t count);
+/* The engine's change, converted back to log and added to the original log values:
+ * exactly the source sample wherever the cleaned linear value equals the source's. */
+ADR_API void adr_cineon_delta(const float* source_log, const float* cleaned_linear, float* output, size_t count);
+
+/* The previous and next source frames that score frame f for auto recovery: its
+ * neighbours, mirrored inside the shot [first, last] at its ends. */
+ADR_API void adr_recovery_neighbours(int f, int first, int last, int* previous, int* next);
+/* Auto-recovery matte from an adr_recovery_frame probability map: 1 where a spot's
+ * probability reaches confidence (clamped to 0.2..0.99; plugin default 0.5), else 0. */
+ADR_API void adr_recovery_matte(const unsigned char* probability, size_t count, double confidence,
+                                unsigned char* matte);
+/* Dirt check, neighbour test: dirt that lasts one frame is in neither neighbouring frame,
+ * while real picture the cleaning took away (usually something that moved) is still in one
+ * of them, a little way off. For each sizeable spot that the repair changed and that auto
+ * recovery would give back (probability above 1), the spot's content is searched for in
+ * prev and next around the frames' overall shift; when neither has it while the spot's
+ * surroundings line up, the spot keeps its repair (its probability becomes 1).
+ * prev/current/next: source frames; cleaned: the repair of current in the same encoding.
+ * Tightly packed float32 RGB, top-down. probability: from adr_recovery_frame, changed in
+ * place. Returns the number of spots kept repaired (kept_pixels: their pixels, may be NULL),
+ * or -1 on error. */
+ADR_API int adr_dirt_unmatched(const float* prev, const float* current, const float* next, const float* cleaned,
+                               int width, int height, unsigned char* probability, int* kept_pixels, char* error,
+                               int error_bytes);
+
+/* Mask modes: Recovery keeps the repair except where the mask (or the auto-recovery
+ * matte) gives the original back; Spanish dirt removal applies the repair only
+ * inside the mask (manual, frame-by-frame cleaning). */
+enum { ADR_MASK_RECOVERY = 0, ADR_MASK_SPANISH = 1 };
+enum { ADR_VIEW_RESTORED = 0, ADR_VIEW_RED_DIFFERENCE = 1, ADR_VIEW_TRUE_DIFFERENCE = 2, ADR_VIEW_RECOVERY_MATTE = 3 };
+typedef struct adr_finish_settings {
+  int32_t mask_mode;           /* ADR_MASK_RECOVERY (default) or ADR_MASK_SPANISH */
+  int32_t view;                /* ADR_VIEW_*; default restored */
+  double difference_threshold; /* Red difference: percent, 0..100, 0.1 */
+  double red_intensity;        /* 0..100, 8 */
+  double red_opacity;          /* 0..1, 0.85 */
+  double gray_background;      /* 0..1, 1 */
+  double difference_gain;      /* True difference: 0..100, 4 */
+} adr_finish_settings;
+ADR_API void adr_finish_settings_default(adr_finish_settings* settings);
+
+/* Per-pixel masks for one frame. Every plane is optional (NULL = absent).
+ *   recovery_matte  0/1 from adr_recovery_matte (Recovery mode only)
+ *   coverage        mask coverage 0..1 (a mask image's alpha; see adr_mask_planes)
+ *   colour          stroke colour where covered: 1 white gives the original back,
+ *                   0 black keeps the repair over the auto matte (NULL: all white)
+ *   paint_value     painted strokes: amount painted, 0..1, premultiplied by touched
+ *   paint_touched   how much any stroke, paint or erase, covers the pixel
+ * Per pixel, with A the matte, m coverage, s colour, P paint value, T touched:
+ *   Recovery: gate = 1 - (A ? A(1-m)(1-T) + s m(1-T) + P : m(1-T) + P)
+ *   Spanish:  gate = m(1-T) + P
+ *   output  = source + (cleaned - source) * clamp(gate, 0, 1); exactly cleaned at 1
+ *             and exactly the source at 0; then the chosen view. */
+typedef struct adr_masks {
+  const unsigned char* recovery_matte;
+  const float* coverage;
+  const float* colour;
+  const float* paint_value;
+  const float* paint_touched;
+} adr_masks;
+/* A mask image (top-down, channels 1, 3 or 4 interleaved, float) as coverage and colour planes
+ * for a width x height frame: one channel or RGB use the first channel as coverage; RGBA uses
+ * alpha as coverage and red/alpha as colour. A mask of another size is mapped by position.
+ * colour may be NULL. Returns 0, or -1 with error. */
+ADR_API int adr_mask_planes(const float* mask, int mask_width, int mask_height, int channels, int width, int height,
+                            float* coverage, float* colour, char* error, int error_bytes);
+/* source: the frame as delivered (input encoding); cleaned: the engine's frame in the same
+ * encoding (after adr_cineon_delta for Cineon). output may not alias the inputs.
+ * Returns 0, or -1 with error (also for Spanish dirt removal with a recovery matte). */
+ADR_API int adr_finish_frame(const adr_finish_settings* settings, const float* source, const float* cleaned, int width,
+                             int height, const adr_masks* masks, float* output, char* error, int error_bytes);
+
 /* ---- Development API: run one stage on host arrays. ---- */
 enum { ADR_U8 = 0, ADR_I8 = 1, ADR_I16 = 2, ADR_U16 = 3, ADR_I32 = 4, ADR_F32 = 5 };
 typedef struct adr_array {
@@ -135,6 +218,28 @@ ADR_API int adr_debug_stage(adr_context* context, const char* stage, const adr_a
                           int* output_count, char* error, int error_bytes);
 ADR_API void adr_array_free(adr_array* array);
 ADR_API int adr_debug_stage_names(char* buffer, int buffer_bytes);
+
+/* On-device Figue brush proposals, in top-down pixel coordinates with an
+ * exclusive right and bottom. Each source is tightly packed RGB float32.
+ * adr_figue_frame returns the proposal count, or -1 on error. */
+typedef struct { int x0, y0, x1, y1; } adr_figue_box;
+#define ADR_FIGUE_MAX_BOXES 6
+ADR_API adr_figue* adr_figue_create(adr_context* context, const char* model_path, char* error, int error_bytes);
+ADR_API void adr_figue_destroy(adr_figue* model);
+ADR_API int adr_figue_frame(adr_figue* model, const float* prev, const float* current, const float* next,
+                           int width, int height, adr_figue_box* boxes, char* error, int error_bytes);
+/* Find dirt, neighbour test: spots that stand out from both neighbouring frames (darker or
+ * lighter than both, aligned at the frames' overall shift) and whose content is in neither
+ * of them nearby: dirt that lasts one frame. Same frames as adr_figue_frame. Writes at most
+ * capacity boxes, largest spots first; returns the count, or -1 on error. */
+ADR_API int adr_dirt_find(const float* prev, const float* current, const float* next, int width, int height,
+                          adr_figue_box* boxes, int capacity, char* error, int error_bytes);
+/* Find dirt: the dirt detection model's boxes (model may be NULL), then the neighbour test's
+ * boxes that overlap none of them. capacity: at least ADR_FIGUE_MAX_BOXES (ADR_FIND_DIRT_MAX_BOXES
+ * holds every box). Returns the count, or -1 on error. */
+#define ADR_FIND_DIRT_MAX_BOXES 32
+ADR_API int adr_find_dirt(adr_figue* model, const float* prev, const float* current, const float* next, int width,
+                          int height, adr_figue_box* boxes, int capacity, char* error, int error_bytes);
 
 #ifdef __cplusplus
 }
