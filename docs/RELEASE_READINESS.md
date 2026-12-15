@@ -18,13 +18,12 @@ is assembled via `tools/stage_release.py` (with verified `SHA256SUMS` and
   end-to-end runs (Auto recovery, Dirt check, Find dirt and Repeated frames
   `Detect` with 21/21 byte-identical duplicate pairs on 16-on-24 footage).
 - Verified live in DaVinci Resolve Studio 21 on Linux (RTX 3090) for Auto
-  recovery, Dirt check, Find dirt brushes and Repeated frames. Interactive
-  Resolve checks on macOS and Windows remain for owner verification before
-  publishing.
+  recovery, Dirt check, Find dirt brushes and Repeated frames. The 2.2.0
+  packages have not been run in Resolve on macOS or Windows.
 - Added the 2.2.0 winget manifest under
   [`installers/win/winget/2.2.0`](../installers/win/winget/2.2.0).
-- Publication (merge to `main`, `v2.2.0` tag, GitHub release upload, public
-  weights upload and winget PR) waits for Fabio's explicit approval.
+- Fabio approved publication (tag, GitHub release with weights, winget) on
+  15 December 2026.
 
 # 2.1.1 release readiness — 3 December 2026
 

@@ -18,9 +18,14 @@ in both the OFX plugin packages and the matching `adr` command-line archives.
 
 | System | Checks | Result |
 | --- | --- | --- |
-| macOS 27, Apple M5 Pro | Universal `arm64`/`x86_64` `.pkg` and `adr-cli-2.2.0-macos-universal.tar.gz`; `tools/check_release.py build --backends metal,opencl,cpu` (58 engine cases + OFX contract on Metal, OpenCL and CPU) | Passed (`build: passed`). Live Resolve Studio test on macOS pending host licence |
-| Windows 11, NVIDIA RTX GPU | MSVC 2022 + CUDA + OpenCL `.exe` installer and `adr-cli-2.2.0-win64.zip`; `tools/check_release.py build --backends cuda,opencl,cpu` (58 engine cases + OFX contract on CUDA, OpenCL and CPU) | Passed (`build: passed`). Live Resolve Studio 2.2 check pending owner test |
+| macOS 27, Apple M5 Pro | Universal `arm64`/`x86_64` `.pkg` and `adr-cli-2.2.0-macos-universal.tar.gz`; `tools/check_release.py build --backends metal,opencl,cpu` (58 engine cases + OFX contract on Metal, OpenCL and CPU) | Passed (`build: passed`). Not run in Resolve on macOS |
+| Windows 11, NVIDIA RTX GPU | MSVC 2022 + CUDA + OpenCL `.exe` installer and `adr-cli-2.2.0-win64.zip`; `tools/check_release.py build --backends cuda,opencl,cpu` (58 engine cases + OFX contract on CUDA, OpenCL and CPU) | Passed (`build: passed`). Not run in Resolve on Windows |
 | Linux (`manylinux_2_28` glibc 2.28 + Ubuntu 24.04, NVIDIA RTX 3090) | Portable `.tar.gz` and `adr-cli-2.2.0-linux-x86_64.tar.gz`; `tools/check_release.py build --backends cpu` (58 engine cases + OFX contract); live Resolve Studio 21 verification of Auto recovery, Dirt check, Find dirt and Repeated frames; CUDA CLI verification of Auto recovery, Dirt check, Find dirt and Repeated frames (16 fps on 24 fps, 21/21 duplicate pairs byte-identical) | Passed |
+
+The live Resolve test on Linux used the build from `bd89867`. The only plugin
+code changed after it is how **Detect** decides which frames are copies; that
+change was checked with `adr_cadence_test` and the codec suite below, not again
+in Resolve.
 
 ### Repeated frames (2.2.0)
 
