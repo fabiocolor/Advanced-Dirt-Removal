@@ -123,19 +123,21 @@ inline double difference(const float* a, const float* b, int w, int h) {
 // frames. Repeats differ by far less than distinct frames (an exact copy by
 // nothing; a re-encoded copy by compression noise; a new film frame by at
 // least its new grain). Split the sorted differences at the largest ratio
-// between neighbours, keeping at least a fifth of the transitions as new
-// frames (up to five copies of each frame) so that cuts and flashes never
-// become the split. Returns a negative value when nothing repeats.
+// between neighbours, keeping at least a ninth of the transitions as new
+// frames (up to eight copies of each frame, matching the fixed repeat range)
+// so that cuts and flashes never become the split, and capping the copy side
+// below quiet-shot motion/grain so a cut from a quiet scene to a busy one
+// never freezes the quiet shot. Returns a negative value when nothing repeats.
 inline double automaticThreshold(std::vector<double> d) {
   if (d.empty()) return -1;
   std::sort(d.begin(), d.end());
-  const size_t m = d.size(), minimumNew = std::max<size_t>(1, (m + 4) / 5);
-  const double floor = 1e-7;
+  const size_t m = d.size(), minimumNew = std::max<size_t>(1, m / 9);
+  const double floor = 1e-4;
   double best = 0, threshold = -1;
   for (size_t s = 1; s + minimumNew <= m; ++s) {
     const double lo = std::max(d[s - 1], floor), hi = std::max(d[s], floor);
     const double ratio = hi / lo;
-    if (ratio >= 4 && ratio > best && d[s - 1] < 0.02) best = ratio, threshold = std::sqrt(lo * hi);
+    if (ratio >= 4 && ratio > best && d[s - 1] < 0.0025) best = ratio, threshold = std::sqrt(lo * hi);
   }
   if (threshold < 0 && d.back() < 1e-6) return 1e-6;  // a still: every frame is the same picture
   return threshold;

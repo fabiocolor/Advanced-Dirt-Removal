@@ -84,6 +84,8 @@ int main() {
     {"mixed optical holds", {1, 2, 3, 4, 1}, 0.0008},
     {"12 on 24", {2}, 0},
     {"8 on 24", {3}, 0.0004},
+    {"6x optical hold", {6}, 0.0004},
+    {"8x optical hold", {8}, 0.0004},
     {"18 on 24 offset", {1, 2, 1}, 0},
   };
   unsigned seed = 1;
@@ -103,6 +105,36 @@ int main() {
     d[40] = 0.3, d[80] = 0.12, d[81] = 0.12;
     const auto m = cadence::detect(0, 119, d, 0);
     check(m.identity(), "no repeats stays identity: " + m.summary());
+  }
+  // No repeats: hard cut from a quiet low-motion shot to a bright moving shot must stay identity.
+  {
+    std::vector<double> d(48, 0.0);
+    for (int k = 1; k < 24; ++k) d[size_t(k)] = 0.004 + 0.0001 * (k % 5);
+    d[24] = 0.25;
+    for (int k = 25; k < 48; ++k) d[size_t(k)] = 0.035 + 0.001 * (k % 5);
+    const auto m = cadence::detect(0, 47, d, 0);
+    check(m.identity(), "quiet-to-bright cut stays identity: " + m.summary());
+  }
+  // Short 6x and 8x optical holds (only 3 distinct frames) still detect automatically.
+  {
+    for (int hold : {6, 8}) {
+      const int n = hold * 3;
+      const auto runs = expand({hold}, n);
+      const auto d = differences(runs, 0.0, 0.02, unsigned(hold));
+      const auto m = cadence::detect(0, n - 1, d, 0);
+      check(join(m.runs()) == join(runs), "short " + std::to_string(hold) + "x hold: found " + join(m.runs()));
+      consistent(m, "short hold");
+    }
+  }
+  // Mixed exact-zero and sub-LSB compressed copies (e.g. H.264 skip frame alongside noisy copies)
+  // must split between copies and fresh frames rather than between 0.0 and sub-LSB noise.
+  {
+    const auto runs = expand({2, 1, 1}, 36);
+    auto d = differences(runs, 0.0002, 0.015, 42);
+    d[1] = 0.0;  // one exact-zero skip-frame copy
+    const auto m = cadence::detect(0, 35, d, 0);
+    check(join(m.runs()) == join(runs), "mixed zero and noisy copies: found " + join(m.runs()));
+    consistent(m, "mixed zero and noisy copies");
   }
   // A still (every difference ~0): one picture.
   {
