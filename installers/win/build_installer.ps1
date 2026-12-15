@@ -15,8 +15,12 @@ $build = Join-Path $root "build\release-win"
 
 $iscc = Get-Command iscc -ErrorAction SilentlyContinue
 if (-not $iscc) {
-    $default = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-    if (Test-Path $default) { $iscc = Get-Item $default } else {
+    $candidates = @(
+        "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+        "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+    )
+    $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($found) { $iscc = Get-Item $found } else {
         Write-Host "Inno Setup (iscc) not found. Install from https://jrsoftware.org/isinfo.php" -ForegroundColor Red
         exit 1
     }
@@ -24,8 +28,14 @@ if (-not $iscc) {
 
 $cuda = if ($NoCuda) { "OFF" } else { "ON" }
 $figue = Join-Path $root "build\models\figue-model.bin"
+$ringo = Join-Path $root "build\models\ringo-r23m.bin"
+$ringoJson = Join-Path $root "ofx\resources\ringo-r23m.json"
 $model = @()
-if (Test-Path $figue) { $model = @("-DADR_FIGUE_MODEL_FILE=$figue") }
+if (Test-Path $figue) { $model += "-DADR_FIGUE_MODEL_FILE=$figue" }
+if (Test-Path $ringo) {
+    $model += "-DADR_RECOVERY_MODEL_FILE=$ringo"
+    $model += "-DADR_RECOVERY_MODEL_JSON=$ringoJson"
+}
 cmake -S $root -B $build -G "Visual Studio 17 2022" -A x64 -DADR_WITH_CUDA=$cuda -DADR_WITH_OPENCL=ON @model
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 cmake --build $build --config Release --parallel
