@@ -141,7 +141,8 @@ are refused (exit code 2).
 | Processing | `repair_amount`, `blend_repairs`, `blend_amount` |
 | Safeguards | `motion_guard`, `shot_changes`, `shot_guard`, `flash_guard` |
 | Input | `encoding` (`video`, `cineon_log`) |
-| Recovery | `mask_mode` (`recovery`, `spanish_dirt_removal`), `auto_recovery`, `recovery_confidence` |
+| Repeated frames | `repeat_mode` (`off`, `every_n_frames`, `detect`), `repeat_count` (2–8), `repeat_phase` (0–7), `repeat_tolerance` (0–5 %) |
+| Recovery | `mask_mode` (`recovery`, `spanish_dirt_removal`), `auto_recovery`, `dirt_check`, `recovery_confidence` |
 | View | `view` (`restored`, `red_difference`, `true_difference`, `auto_recovery_matte`), `difference_threshold`, `red_intensity`, `red_opacity`, `gray_background`, `difference_gain` |
 
 What each control does is described in the [user guide](USER_GUIDE.md).
@@ -306,4 +307,4 @@ source tree.
   read but not written.
 - DPX: filled 10-bit (method A or B), orientation top-to-bottom left-to-right;
   packed 10-bit (packing 0) is not supported.
-- Built and tested on Linux. macOS and Windows builds have not been tested yet.
+- Built and packaged for macOS (universal `arm64`/`x86_64`), Windows x64 and Linux x86-64. Full pixel-parity checks against the plugin ran on Linux (CPU and CUDA); macOS and Windows builds pass the full engine and OFX contract checks.

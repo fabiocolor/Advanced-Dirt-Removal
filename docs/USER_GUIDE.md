@@ -1,4 +1,4 @@
-# Advanced Dirt Removal 2.1: user guide
+# Advanced Dirt Removal 2.2: user guide
 
 Advanced Dirt Removal is one OFX effect. It looks for dirt, dust and sparkle
 that appear in a single frame and fills them from the neighbouring frames. So it
@@ -70,8 +70,8 @@ cleaned frames again.
 
 | Control | Default | What it does |
 | --- | --- | --- |
-| Repeated frames | Off | **Off**: every frame is a different picture. **Every N frames**: each film frame appears N times in a row (12 fps on 24 is 2). **Detect**: finds the copies by comparing each frame with the one before it, for uneven patterns such as 16 fps on 24 (2, 1, 2, 1, ...) or 18 fps on 24 (2, 1, 1, ...). |
-| Copies per frame | 2 | Every N frames: how many times each film frame appears. |
+| Repeated frames | Off | **Off**: every frame is a different picture. **Every N frames**: each film frame appears N times in a row (12 fps on 24 is 2). **Detect**: finds the copies automatically by comparing each frame with the one before it, for uneven patterns such as 16 fps on 24 (2, 1, 2, 1, ...), 18 fps on 24 (2, 1, 1, ...) and optical holds up to 8 frames. |
+| Copies per frame | 2 | Every N frames: how many times each film frame appears (2 to 8). |
 | First new frame | 0 | Every N frames: the frame of the shot (counting from 0) where the first complete group of copies starts. 0 when the shot starts on a new film frame. |
 | Copy tolerance (%) | 0 | Detect: the largest average difference between a frame and the one before it for the two to count as copies. 0 finds it automatically from the shot. Raise it only for compressed footage whose copies differ slightly. |
 
@@ -149,6 +149,7 @@ In Resolve, **Method** is in the **Paint** group and the other controls are in
 | Method (Mode in other hosts) | Recovery | How painting and the Mask input are used: **Recovery** or **Spanish dirt removal** (below). |
 | Calculate recovery | button | Calculates the auto-recovery matte for the whole shot now and turns Auto recovery on. |
 | Auto recovery | Off | On: give back repaired spots the model judges to be real picture detail. |
+| Dirt check | Off | On: keep the repair on one-frame dirt (blobs, hairs, fibres, specks) that auto recovery would otherwise give back ([below](#auto-recovery)). |
 | Confidence | 0.50 | Give back only spots the model is at least this sure about (0.20 to 0.99). Higher gives back less. If real picture is being removed, lower it; if dirt comes back, raise it. |
 | Matte folder | empty | Where calculated mattes are stored. Empty: the user's application data folder (below). |
 

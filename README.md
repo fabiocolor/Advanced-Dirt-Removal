@@ -9,9 +9,9 @@ Free, open-source OFX plugin that removes dust and dirt from film scans, for
 DaVinci Resolve, Nuke and other OFX hosts. Built for archives, educators and
 small restoration projects.
 
-![Advanced Dirt Removal 2.1 in DaVinci Resolve](assets/documentation/demo-2.1.gif)
+![Advanced Dirt Removal 2.2 in DaVinci Resolve](assets/documentation/demo-2.2.gif)
 
-[Full-quality MP4 (1080p60, 48 s)](assets/documentation/demo-2.1.mp4)
+[Full-quality MP4 (1080p60, 59 s)](assets/documentation/demo-2.2.mp4)
 
 It looks for dirt, dust and sparkle that appear in a single frame and fills
 those spots from the neighbouring frames with motion compensation. It masks
@@ -242,10 +242,11 @@ Results from hosts, systems and GPUs I haven't tested are very welcome.
 The code and the model weights have different licences.
 
 - **Source code:** MIT. See [LICENSE](LICENSE).
-- **Auto-recovery model weights** (`ofx/resources/recovery-model.bin`, also
-  installed inside the plugin): CC BY-NC 4.0, for non-commercial use only. See
-  [WEIGHTS_LICENSE](WEIGHTS_LICENSE). The weights are versioned per release and
-  each release also attaches them as a separate file.
+- **Model weights** (`recovery-model.bin` and `figue-model.bin`, installed
+  inside the plugin and command-line tool archives): CC BY-NC 4.0, for
+  non-commercial use only. See [WEIGHTS_LICENSE](WEIGHTS_LICENSE). The weights
+  are versioned per release and each release also attaches the auto-recovery
+  weights as a separate file.
 - **OpenFX headers** in `ofx/vendor/openfx`: BSD 3-Clause, see
   [ofx/vendor/openfx/LICENSE.md](ofx/vendor/openfx/LICENSE.md).
 

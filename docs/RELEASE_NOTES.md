@@ -10,7 +10,7 @@ standalone `adr` command-line tool for macOS, Windows and Linux.
 
 - **Repeated frames (Off, Every N frames, Detect).** Cleans footage whose film
   frames were repeated to fit a higher frame rate (such as 16 or 18 fps film on
-  a 24 fps timeline, or 2–4 frame optical holds) in one pass. Each film frame is
+  a 24 fps timeline, or 2–8 frame optical holds) in one pass. Each film frame is
   cleaned once against the neighbouring film frames and every copy receives
   byte-identical pixels
   ([#10](https://github.com/fabiocolor/Advanced-Dirt-Removal/issues/10)).
@@ -28,7 +28,7 @@ standalone `adr` command-line tool for macOS, Windows and Linux.
   amplified around 0.5 grey, with **High frequency sigma** and **High frequency
   gain** controls, making residual dirt and grain easier to check during manual
   cleanup.
-- **Updated auto-recovery model.** Retrained recovery weights (CC BY-NC 4.0,
+- **Updated auto-recovery model.** Updated recovery weights (CC BY-NC 4.0,
   SHA-256 `f1e0b7a6…`) paired with the dirt detection model (CC BY-NC 4.0,
   SHA-256 `a9ff7c3d…`).
 - **Command-line tool (`adr`).** Standalone headless binary for macOS
@@ -65,6 +65,10 @@ standalone `adr` command-line tool for macOS, Windows and Linux.
   independently of Resolve's UI thread.
 - **Linux stroke navigation.** **Previous stroke** and **Next stroke** now move
   the Resolve playhead on the Color and Edit pages.
+- **Repeated frames auto-detection across cuts and compressed codecs.**
+  **Detect** now handles up to 8× optical holds, mixed exact-zero and
+  compressed H.264 copies, and hard cuts from quiet scenes to bright moving
+  shots without falsely freezing the quiet shot.
 - **Clearer GPU upload errors.** Out-of-memory errors now report the cause and
   what to do.
 

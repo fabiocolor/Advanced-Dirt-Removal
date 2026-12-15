@@ -62,7 +62,7 @@ to Off).
 
 ## Command-line tool
 
-December 2026, not yet in a release. The [`adr` command-line tool](CLI.md) was
+December 2026, shipped in 2.2.0. The [`adr` command-line tool](CLI.md) was
 checked against the plugin built from the same source: for every case below,
 the frames were rendered by `adr` and by the plugin binary loaded into a
 minimal OFX host (`cli/tests/plugin_parity_host.cpp`, as Nuke or, for the
@@ -121,10 +121,12 @@ Also checked:
   conversion, masks, recovery matte, views) for the tool; the plugin binary
   does not link it and keeps its own.
 
-The release check (`tools/check_release.py build --backends cpu`: 58 engine
-cases and the OFX contract test) passes with the tool in the build. Not tested
-yet: the tool on GPU backends (Metal, CUDA, OpenCL), and macOS and Windows
-builds of the tool.
+The release check (`tools/check_release.py build`: 58 engine cases and the OFX
+contract test) passes with the tool in the build on macOS (`metal,opencl,cpu`),
+Windows (`cuda,opencl,cpu`) and Linux (`cpu`), and CUDA CLI runs were verified
+on Linux (RTX 3090) for Auto recovery, Dirt check, Find dirt and Repeated
+frames. Interactive parity tests on macOS and Windows CLI builds remain to be
+run.
 
 ## Version 2.1.1
 

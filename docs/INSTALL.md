@@ -121,7 +121,7 @@ variable. On macOS, if you copied the bundle from a download, run
 
 ## Licences
 
-The plugin code is under the MIT licence. The auto-recovery model weights,
-installed inside the plugin as `recovery-model.bin`, are under CC BY-NC 4.0:
+The plugin code is under the MIT licence. The model weights installed inside
+the plugin (`recovery-model.bin` and `figue-model.bin`) are under CC BY-NC 4.0:
 free for non-commercial use. Both licence texts are attached to each release
 as `LICENSE` and `WEIGHTS_LICENSE.txt`. See the [README](../README.md#licence).

@@ -73,6 +73,10 @@ Fixed
 - When a frame cannot be loaded onto the GPU, the error now gives the reason.
   It could end after "auto recovery:" or "Advanced Dirt Removal upload:" with
   no explanation. Running out of GPU memory is now named, with what to do.
+- Repeated frames **Detect**: tightened automatic repeat detection so hard cuts
+  from quiet low-motion shots to bright moving shots never freeze the quiet
+  shot, mixed exact-zero and compressed H.264 copies split cleanly, and 6×–8×
+  optical holds are detected automatically.
 - Linux: **Previous stroke** and **Next stroke** now move the Resolve playhead
   to the stroke's frame on the Color and Edit pages. The plugin looked for
   Resolve's script interpreter in the wrong folder, so the stroke was selected
