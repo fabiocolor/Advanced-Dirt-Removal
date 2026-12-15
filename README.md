@@ -1,6 +1,6 @@
 # Advanced Dirt Removal
 
-[![Version](https://img.shields.io/badge/version-2.1.1-blue?style=flat-square)](https://github.com/fabiocolor/Advanced-Dirt-Removal/releases)
+[![Version](https://img.shields.io/badge/version-2.2.0-blue?style=flat-square)](https://github.com/fabiocolor/Advanced-Dirt-Removal/releases)
 [![Code licence](https://img.shields.io/badge/code-MIT-green?style=flat-square)](LICENSE)
 [![Weights licence](https://img.shields.io/badge/model%20weights-CC%20BY--NC%204.0-orange?style=flat-square)](WEIGHTS_LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey?style=flat-square)](#install)
@@ -32,15 +32,22 @@ One effect does everything:
 - **Paint in the viewer (Resolve):** paint where you want the original back,
   or where you want dust removed, directly in the effect's viewer. Other hosts
   use the Mask input.
-- **Auto recovery:** a small built-in model looks at every repaired spot and
-  gives back the ones that look like real picture detail. You can paint on top
+- **Auto recovery & Dirt check:** a built-in recovery model gives back repaired
+  spots that look like real picture detail, while **Dirt check** keeps the
+  repair on one-frame dirt (blobs, hairs, fibres, specks). You can paint on top
   of its matte to add or remove areas.
-- **Spanish dirt removal:** manual frame-by-frame dust cleaning. Paint over a
-  speck and only that spot is repaired.
+- **Spanish dirt removal & Find dirt:** manual frame-by-frame dust cleaning,
+  plus **Find dirt** to propose editable soft-edged brushes for one frame or the
+  whole shot in Resolve.
+- **Repeated frames:** clean 16 or 18 fps film on a 24 fps timeline (or optical
+  holds) in one pass with byte-identical copies.
 - **Additional source:** paint a clip that was cleaned elsewhere back to its
   original.
 - **Views:** Restored, Red difference (every repair in red on a grey picture),
-  True difference and the auto-recovery matte.
+  True difference, Auto recovery matte, and **High frequency** for inspecting
+  fine detail and residual dirt.
+- **Command-line tool (`adr`):** standalone headless binary for macOS, Windows
+  and Linux with full plugin parity.
 
 ## What it does
 
@@ -74,11 +81,13 @@ repaired.
 
 Sources: [SOURCES.md](assets/documentation/SOURCES.md).
 
-> **New in 2.1.** Paint the original back or clean individual spots directly
-> in the viewer on the DaVinci Resolve Color and Edit pages. Use **Additional
-> source** to paint detail back into an already cleaned clip. 2.1.1 makes
-> stacked nodes and mid-shot scrubbing much faster and fixes **Cancel
-> calculation** when a node is bypassed or cached.
+> **New in 2.2.** **Repeated frames** cleans 16/18 fps on 24 fps timelines and
+> optical holds in one pass with byte-identical copies (#10). **Dirt check**
+> keeps repairs on stubborn one-frame dirt in Auto recovery, **Find dirt**
+> proposes editable Spanish dirt brushes for a frame or whole shot, **High
+> frequency** view helps inspect fine detail while painting, Auto recovery uses
+> updated weights (default Confidence 0.50, range down to 0.20), and the `adr`
+> command-line tool now ships for macOS, Windows and Linux.
 > [Changelog](CHANGELOG.md) · [What was tested](docs/TESTED.md)
 
 ## Install

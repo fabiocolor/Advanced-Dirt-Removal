@@ -2,7 +2,7 @@
 
 Longer notes for each release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
-## Unreleased
+## 2.2.0
 
 Added
 - **Repeated frames** (Off, Every N frames, Detect): cleans footage whose film
