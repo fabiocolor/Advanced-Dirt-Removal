@@ -1,0 +1,12 @@
+{
+  "schema": "ADR_RECOVERY_MODEL_1",
+  "model_name": "Ringo",
+  "model_id": "ringo-recovery-20261117-r23me1-97aa6c4e",
+  "format": "ADRRM001",
+  "weights_sha256": "f1e0b7a672ca855754daeef0230ff72918260996e07e7484d436b8b1b7120532",
+  "weights_bytes": 22417372,
+  "source_checkpoint_sha256": "97aa6c4e94684f1bbd9b755a2dec8fff4cb098ee97c131120b0811e327b3f5a7",
+  "source_checkpoint_bytes": 44913227,
+  "converter": "tools/convert_recovery_model.py",
+  "default_threshold": 0.5
+}

@@ -2,6 +2,7 @@
 
 | File | Footage | Scan | Excerpt and shots |
 | --- | --- | --- | --- |
+| `demo-2.2.mp4`, `demo-2.2.gif` | *Becky Sharp* (1935, 35mm Technicolor) and *Manitoba* (1940s, 16mm Kodachrome), public-domain archival transfers | 1080p60 composite | ADR 2.2 showcase: High frequency view, Find dirt (shot) and editable brushes, Repeated frames (`Detect` 16-on-24 and `Every N frames` 3× optical hold), and the `adr` command-line tool |
 | `demo-2.1.mp4`, `demo-2.1.gif` | Trailer for *Breathless* (1983) | 35mm, 2048 × 1556, ProRes 4444 | DaVinci Resolve Color-page walkthrough: Recovery, Auto Recovery, Spanish dirt removal, and Additional source |
 | `cleanup.mp4`, `cleanup.gif` | Trailer for *The Evictors* (1979) | 35mm, 2048 × 1556, 10-bit ProRes 422 | 10.6–12.5 s: a man in a hat, a woman screaming, a man screaming, the man at a window; 14.2–15.5 s: a girl at a window, a couple running. Cropped to 960 × 780 and played at two-thirds speed |
 | `difference.mp4`, `difference.gif` | Trailer for *The Evictors* (1979), shown with *Island of Death* | 35mm, 2048 × 1556, 10-bit ProRes 422 | 1.75–24.8 s: a man at night, a man's face, a blond man and a woman at a door, girls on a balcony, women on the phone, a man with a moustache, women's faces, children |

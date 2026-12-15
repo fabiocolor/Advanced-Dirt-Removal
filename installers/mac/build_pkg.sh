@@ -1,9 +1,12 @@
 #!/bin/bash
 set -euo pipefail
 
-# Build the macOS installer for the Advanced Dirt Removal OFX effect (/Library/OFX/Plugins).
+# Build the macOS installer for the Advanced Dirt Removal OFX effect (/Library/OFX/Plugins)
+# and, when the bundle carries the dirt detection model, the command-line tool archive.
 #   bash installers/mac/build_pkg.sh [version] [path/to/AdvancedDirtRemoval.ofx.bundle]
-# Without a bundle path it builds a universal Release bundle with CMake first.
+# Without a bundle path it builds a universal Release bundle with CMake first; the
+# dirt detection model is packed when build/models/figue-model.bin exists.
+# ADR_CLI_PROGRAM names the adr program to package (default: cli/adr next to the bundle).
 # Set ADR_PKG_SIGN_IDENTITY to a "Developer ID Installer" identity to sign.
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -22,8 +25,15 @@ BUNDLE_NAME="AdvancedDirtRemoval.ofx.bundle"
 
 
 if [ -z "$BUNDLE" ]; then
+  MODEL=()
+  if [ -f "$REPO_ROOT/build/models/figue-model.bin" ]; then
+    MODEL+=(-DADR_FIGUE_MODEL_FILE="$REPO_ROOT/build/models/figue-model.bin")
+  fi
+  if [ -f "$REPO_ROOT/build/models/ringo-r23m.bin" ]; then
+    MODEL+=(-DADR_RECOVERY_MODEL_FILE="$REPO_ROOT/build/models/ringo-r23m.bin" -DADR_RECOVERY_MODEL_JSON="$REPO_ROOT/ofx/resources/ringo-r23m.json")
+  fi
   cmake -S "$REPO_ROOT" -B "$REPO_ROOT/build/release-macos" -DCMAKE_BUILD_TYPE=Release -DADR_WITH_OPENCL=ON \
-    -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+    -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" ${MODEL[@]+"${MODEL[@]}"}
   cmake --build "$REPO_ROOT/build/release-macos" --config Release --parallel
   BUNDLE="$REPO_ROOT/build/release-macos/$BUNDLE_NAME"
 fi
@@ -76,3 +86,19 @@ productbuild \
 mkdir -p "$OUT_DIR"
 cp "$BUILD_DIR/AdvancedDirtRemoval-$VERSION.pkg" "$OUT_DIR/"
 echo "Built: $OUT_DIR/AdvancedDirtRemoval-$VERSION.pkg"
+
+# Command-line tool archive: the universal adr program with both models.
+CLI="${ADR_CLI_PROGRAM:-$(dirname "$BUNDLE")/cli/adr}"
+RES="$BUNDLE/Contents/Resources"
+if [ -x "$CLI" ] && [ -f "$RES/figue-model.bin" ]; then
+  ARCHS="$(lipo -archs "$CLI")"
+  case " $ARCHS " in *" arm64 "*) ;; *) echo "CLI missing arm64 slice ($ARCHS)" >&2; exit 1 ;; esac
+  case " $ARCHS " in *" x86_64 "*) ;; *) echo "CLI missing x86_64 slice ($ARCHS)" >&2; exit 1 ;; esac
+  # Releases are unsigned; an ad-hoc signature is still required on Apple silicon.
+  codesign --verify "$CLI" 2>/dev/null || codesign --force --sign - "$CLI"
+  rm -f "$OUT_DIR/adr-cli-$VERSION-macos-universal.tar.gz"
+  python3 "$REPO_ROOT/tools/package_cli.py" --version "$VERSION" --platform macos-universal --program "$CLI" \
+    --recovery-model "$RES/recovery-model.bin" --dirt-model "$RES/figue-model.bin" --output-dir "$OUT_DIR"
+else
+  echo "Command-line tool archive skipped: needs $CLI and the dirt detection model in the bundle" >&2
+fi

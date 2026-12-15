@@ -12,6 +12,8 @@ opened at run time.
 - `ofx/src/adr_ofx.cpp`: the OFX plug-in. Identifier
   `com.fabiocolor.advanceddirtremoval`, grouping `FabioColor`, label
   `Advanced Dirt Removal`.
+- `cli/`: the `adr` command-line tool ([CLI.md](CLI.md)) and its parity test
+  against the plugin (`cli/tests/parity.py`, `adr_plugin_parity`).
 - `ofx/resources/recovery-model.bin`: bundled auto-recovery weights.
 - `installers/{mac,win,linux}`: platform packages.
 - `tests/engine_hashes.json`: deterministic synthetic fixtures and hashes.
@@ -52,8 +54,12 @@ bundle to your host's OFX plugin folder (see [INSTALL.md](INSTALL.md)).
 | `ADR_WITH_CUDA` | OFF | CUDA backend (NVIDIA, compute capability 7.5 and newer); needs the CUDA toolkit (`nvcc`) at build time |
 | `ADR_WITH_CPU` | ON | CPU fallback, used when no GPU backend can start |
 | `ADR_BUILD_TESTS` | ON | OFX contract test host (`adr_ofx_contract`) |
+| `ADR_BUILD_CLI` | ON | The `adr` command-line tool (`build/cli/adr`) |
+| `ADR_BUILD_CLI_TESTS` | ON (OFF on Windows) | Parity host that loads the built plugin (`adr_plugin_parity`) |
 | `CMAKE_OSX_ARCHITECTURES` | `arm64;x86_64` | macOS universal binary; set `arm64` for a faster local build |
 | `ADR_CODESIGN_IDENTITY` | `-` (ad hoc) | macOS signing identity for the bundle |
+| `ADR_RECOVERY_MODEL_FILE` | empty | Bundle this converted recovery model instead of `ofx/resources/recovery-model.bin` (see below) |
+| `ADR_RECOVERY_MODEL_JSON` | empty | `recovery-model.json` for that model; generated when empty |
 
 Typical builds:
 
@@ -101,6 +107,44 @@ version and the weights SHA-256 identify the model.
 Auto Recovery matte folders include the weights SHA-256, so a checkpoint
 change keeps the earlier model's saved mattes in their original folders.
 Close the host before changing model files, then restart it.
+
+## Bundling the dirt detection model
+
+On-device dirt detection loads a model resource from the OFX bundle.
+Pack the detector and filter with `tools/convert_figue_models.py`
+on the build machine, then point CMake at the result using
+`-DADR_FIGUE_MODEL_FILE=/path/to/figue-model.bin`. The build copies the
+packed resource into the bundle. The plugin runs the model through ADR's
+existing compute backend. Python and PyTorch are only used for conversion.
+
+## Bundling a newer recovery model
+
+A build can carry a newer recovery model without changing the weights in the
+repository. Convert the checkpoint, check its SHA-256 against the model's
+manifest, and point CMake at the result:
+
+```sh
+python3 tools/convert_recovery_model.py ringo.pt ringo-recovery-model.bin
+sha256sum ringo-recovery-model.bin   # weights_sha256 in ofx/resources/ringo-r23m.json
+cmake -S . -B build-ringo -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DADR_RECOVERY_MODEL_FILE=$PWD/ringo-recovery-model.bin \
+  -DADR_RECOVERY_MODEL_JSON=$PWD/ofx/resources/ringo-r23m.json
+cmake --build build-ringo --parallel
+```
+
+The build copies the file into the bundle as `recovery-model.bin` and stops
+if the manifest's `weights_sha256` does not match it. Without
+`ADR_RECOVERY_MODEL_JSON` the build writes a `recovery-model.json` from the
+file's SHA-256 and `ADR_RECOVERY_MODEL_NAME` / `ADR_RECOVERY_MODEL_ID`. The
+contract test classifies with the bundled model. Mattes made with another
+model stay in their own folders (see above). Conversion needs PyTorch; the
+plugin does not.
+
+`ofx/resources/ringo-r23m.json` records the 2.2.0 recovery model (SHA-256
+`f1e0b7a6…`, default threshold 0.50). To assemble a release candidate with a
+model file stored outside `ofx/resources/recovery-model.bin`, pass
+`--recovery-model PATH` to `tools/stage_release.py` and keep
+`ofx/resources/README.md` and `WEIGHTS_LICENSE` up to date.
 
 ## Determinism
 

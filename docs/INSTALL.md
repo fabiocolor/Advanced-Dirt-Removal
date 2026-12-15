@@ -79,6 +79,12 @@ Without `sudo` the plugin goes to `~/OFX/Plugins`. Then start your host with
 Uninstall: `sudo ./install.sh --uninstall` (or without `sudo` for a user
 install).
 
+## Command-line tool
+
+The `adr` command-line tool is a separate download for each platform
+(`adr-cli-<version>-<platform>`), for scripts, render farms and agents. Unpack
+it anywhere; it does not need the plugin. See [CLI.md](CLI.md#download).
+
 ## Coming from 1.x
 
 Version 1.x was a Fusion macro. On Windows the installer uninstalls 1.x
@@ -115,7 +121,7 @@ variable. On macOS, if you copied the bundle from a download, run
 
 ## Licences
 
-The plugin code is under the MIT licence. The auto-recovery model weights,
-installed inside the plugin as `recovery-model.bin`, are under CC BY-NC 4.0:
+The plugin code is under the MIT licence. The model weights installed inside
+the plugin (`recovery-model.bin` and `figue-model.bin`) are under CC BY-NC 4.0:
 free for non-commercial use. Both licence texts are attached to each release
 as `LICENSE` and `WEIGHTS_LICENSE.txt`. See the [README](../README.md#licence).

@@ -45,14 +45,14 @@ if(APPLE)
   target_link_libraries(AdvancedDirtRemoval PRIVATE "-framework Metal" "-framework Foundation")
   # Viewer painting: keyboard modifiers during pen events, overlay drawing.
   target_sources(AdvancedDirtRemoval PRIVATE src/paint_input_mac.mm)
-  target_link_libraries(AdvancedDirtRemoval PRIVATE "-framework AppKit" "-framework OpenGL")
+  target_link_libraries(AdvancedDirtRemoval PRIVATE "-framework AppKit" "-framework OpenGL" "-framework QuartzCore")
 elseif(WIN32)
   target_sources(AdvancedDirtRemoval PRIVATE src/host_gpu.cpp src/recovery_feedback_win.cpp)
   target_compile_definitions(AdvancedDirtRemoval PRIVATE ADR_HOST_GPU_TRANSPORT=1)
   target_link_libraries(AdvancedDirtRemoval PRIVATE opengl32 dwmapi user32 gdi32)
 else()
   # Linux: the overlay finds GL in the host process (no libGL link).
-  target_sources(AdvancedDirtRemoval PRIVATE src/host_gpu.cpp)
+  target_sources(AdvancedDirtRemoval PRIVATE src/host_gpu.cpp src/recovery_feedback_linux.cpp)
   target_compile_definitions(AdvancedDirtRemoval PRIVATE ADR_HOST_GPU_TRANSPORT=1)
 endif()
 
@@ -103,8 +103,48 @@ configure_file(resources/paint-navigation.lua "${OFX_CONTENTS}/Resources/paint-n
 set_property(TARGET AdvancedDirtRemoval APPEND PROPERTY LINK_DEPENDS "${OFX_CONTENTS}/Resources/paint-navigation.lua")
 # Auto-recovery classifier weights (see tools/convert_recovery_model.py).
 configure_file(../WEIGHTS_LICENSE "${OFX_CONTENTS}/Resources/WEIGHTS_LICENSE.txt" COPYONLY)
-configure_file(resources/recovery-model.bin "${OFX_CONTENTS}/Resources/recovery-model.bin" COPYONLY)
-configure_file(resources/recovery-model.json "${OFX_CONTENTS}/Resources/recovery-model.json" COPYONLY)
+# ADR_RECOVERY_MODEL_FILE bundles another converted model instead of the one in
+# ofx/resources (docs/BUILD.md). Its recovery-model.json comes from
+# ADR_RECOVERY_MODEL_JSON, whose weights_sha256 must match the file, or is
+# generated from the file's SHA-256 and ADR_RECOVERY_MODEL_NAME/_ID.
+set(ADR_RECOVERY_MODEL_FILE "" CACHE FILEPATH "Converted recovery model to bundle instead of ofx/resources/recovery-model.bin")
+set(ADR_RECOVERY_MODEL_JSON "" CACHE FILEPATH "recovery-model.json for ADR_RECOVERY_MODEL_FILE (generated when empty)")
+set(ADR_RECOVERY_MODEL_NAME "" CACHE STRING "model_name written to a generated recovery-model.json")
+set(ADR_RECOVERY_MODEL_ID "" CACHE STRING "model_id written to a generated recovery-model.json")
+if(ADR_RECOVERY_MODEL_FILE)
+  if(NOT EXISTS "${ADR_RECOVERY_MODEL_FILE}")
+    message(FATAL_ERROR "ADR_RECOVERY_MODEL_FILE not found: ${ADR_RECOVERY_MODEL_FILE}")
+  endif()
+  file(SHA256 "${ADR_RECOVERY_MODEL_FILE}" ADR_RECOVERY_MODEL_SHA256)
+  configure_file("${ADR_RECOVERY_MODEL_FILE}" "${OFX_CONTENTS}/Resources/recovery-model.bin" COPYONLY)
+  if(ADR_RECOVERY_MODEL_JSON)
+    file(READ "${ADR_RECOVERY_MODEL_JSON}" ADR_RECOVERY_MODEL_SPEC)
+    string(JSON ADR_RECOVERY_MODEL_SPEC_SHA256 ERROR_VARIABLE ADR_RECOVERY_MODEL_SPEC_ERROR GET "${ADR_RECOVERY_MODEL_SPEC}" weights_sha256)
+    if(NOT ADR_RECOVERY_MODEL_SPEC_SHA256 STREQUAL ADR_RECOVERY_MODEL_SHA256)
+      message(FATAL_ERROR "${ADR_RECOVERY_MODEL_JSON}: weights_sha256 does not match ${ADR_RECOVERY_MODEL_FILE} (${ADR_RECOVERY_MODEL_SHA256})")
+    endif()
+    configure_file("${ADR_RECOVERY_MODEL_JSON}" "${OFX_CONTENTS}/Resources/recovery-model.json" COPYONLY)
+  else()
+    file(CONFIGURE OUTPUT "${OFX_CONTENTS}/Resources/recovery-model.json" @ONLY CONTENT [[{
+  "schema": "ADR_RECOVERY_MODEL_1",
+  "model_name": "@ADR_RECOVERY_MODEL_NAME@",
+  "model_id": "@ADR_RECOVERY_MODEL_ID@",
+  "weights_sha256": "@ADR_RECOVERY_MODEL_SHA256@",
+  "format": "ADRRM001"
+}
+]])
+  endif()
+  message(STATUS "Bundling recovery model ${ADR_RECOVERY_MODEL_FILE} (sha256 ${ADR_RECOVERY_MODEL_SHA256})")
+else()
+  configure_file(resources/recovery-model.bin "${OFX_CONTENTS}/Resources/recovery-model.bin" COPYONLY)
+  configure_file(resources/recovery-model.json "${OFX_CONTENTS}/Resources/recovery-model.json" COPYONLY)
+endif()
+set(ADR_FIGUE_MODEL_FILE "" CACHE FILEPATH "Packed on-device Figue detector and filter resource")
+if(ADR_FIGUE_MODEL_FILE)
+  configure_file("${ADR_FIGUE_MODEL_FILE}" "${OFX_CONTENTS}/Resources/figue-model.bin" COPYONLY)
+  set_property(TARGET AdvancedDirtRemoval APPEND PROPERTY LINK_DEPENDS "${OFX_CONTENTS}/Resources/figue-model.bin")
+endif()
+
 if(APPLE)
   # Ad-hoc sign the whole bundle (both architectures); hosts on Apple silicon
   # refuse unsigned code. Pass a Developer ID identity for distribution.
@@ -124,6 +164,8 @@ if(ADR_BUILD_TESTS)
   target_include_directories(adr_ofx_contract PRIVATE vendor/openfx/include)
   target_link_libraries(adr_ofx_contract PRIVATE adr_engine_static ${CMAKE_DL_LIBS})  # dladdr, as the plugin
   target_compile_definitions(adr_ofx_contract PRIVATE ${ADR_VERSION_DEFS})
+  # The contract test classifies with the model the bundle carries.
+  target_compile_definitions(adr_ofx_contract PRIVATE ADR_TEST_RECOVERY_MODEL="${OFX_CONTENTS}/Resources/recovery-model.bin")
   if(APPLE)
     target_sources(adr_ofx_contract PRIVATE src/host_metal.mm src/recovery_feedback_mac.mm)
     target_compile_definitions(adr_ofx_contract PRIVATE ADR_HOST_METAL_TRANSPORT=1)
@@ -134,6 +176,9 @@ if(ADR_BUILD_TESTS)
     add_test(NAME adr_host_metal_transport COMMAND adr_host_metal_test)
   else()
     target_sources(adr_ofx_contract PRIVATE src/host_gpu.cpp)
+    if(NOT WIN32)
+      target_sources(adr_ofx_contract PRIVATE src/recovery_feedback_linux.cpp)
+    endif()
     target_compile_definitions(adr_ofx_contract PRIVATE ADR_HOST_GPU_TRANSPORT=1)
     find_package(Threads REQUIRED)
     add_executable(adr_host_gpu_test tests/host_gpu_test.cpp)
@@ -145,7 +190,7 @@ if(ADR_BUILD_TESTS)
   endif()
   if(APPLE)
     target_sources(adr_ofx_contract PRIVATE src/paint_input_mac.mm)
-    target_link_libraries(adr_ofx_contract PRIVATE "-framework AppKit" "-framework OpenGL")
+    target_link_libraries(adr_ofx_contract PRIVATE "-framework AppKit" "-framework OpenGL" "-framework QuartzCore")
   elseif(WIN32)
     target_sources(adr_ofx_contract PRIVATE src/recovery_feedback_win.cpp)
     target_link_libraries(adr_ofx_contract PRIVATE opengl32 dwmapi user32 gdi32)
@@ -157,4 +202,6 @@ if(ADR_BUILD_TESTS)
   add_test(NAME adr_paint_source COMMAND ${CMAKE_COMMAND} -DTEST=$<TARGET_FILE:adr_paint_source_test> -DROOT=${CMAKE_BINARY_DIR}/paint-source-test -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_paint_source_test.cmake)
   add_executable(adr_paint_test tests/paint_test.cpp)
   add_test(NAME adr_paint COMMAND adr_paint_test)
+  add_executable(adr_cadence_test tests/cadence_test.cpp)
+  add_test(NAME adr_cadence COMMAND adr_cadence_test)
 endif()

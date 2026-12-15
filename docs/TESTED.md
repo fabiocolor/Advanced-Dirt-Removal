@@ -8,6 +8,126 @@ Anything not listed has not been tried. Please report results from other hosts,
 systems and GPUs in [GitHub Issues](https://github.com/fabiocolor/Advanced-Dirt-Removal/issues),
 with the diagnostic log.
 
+## Version 2.2.0
+
+December 2026. Built from commit `b1d625d` across macOS (universal
+`arm64`/`x86_64`), Windows (MSVC 2022 + CUDA + OpenCL, Inno Setup 6) and Linux
+(`manylinux_2_28` glibc 2.28 container with CUDA + OpenCL), bundling the 2.2.0
+auto-recovery weights (`f1e0b7a6…`) and dirt-detection weights (`a9ff7c3d…`)
+in both the OFX plugin packages and the matching `adr` command-line archives.
+
+| System | Checks | Result |
+| --- | --- | --- |
+| macOS 27, Apple M5 Pro | Universal `arm64`/`x86_64` `.pkg` and `adr-cli-2.2.0-macos-universal.tar.gz`; `tools/check_release.py build --backends metal,opencl,cpu` (58 engine cases + OFX contract on Metal, OpenCL and CPU) | Passed (`build: passed`). Live Resolve Studio test on macOS pending host licence |
+| Windows 11, NVIDIA RTX GPU | MSVC 2022 + CUDA + OpenCL `.exe` installer and `adr-cli-2.2.0-win64.zip`; `tools/check_release.py build --backends cuda,opencl,cpu` (58 engine cases + OFX contract on CUDA, OpenCL and CPU) | Passed (`build: passed`). Live Resolve Studio 2.2 check pending owner test |
+| Linux (`manylinux_2_28` glibc 2.28 + Ubuntu 24.04, NVIDIA RTX 3090) | Portable `.tar.gz` and `adr-cli-2.2.0-linux-x86_64.tar.gz`; `tools/check_release.py build --backends cpu` (58 engine cases + OFX contract); live Resolve Studio 21 verification of Auto recovery, Dirt check, Find dirt and Repeated frames; CUDA CLI verification of Auto recovery, Dirt check, Find dirt and Repeated frames (16 fps on 24 fps, 21/21 duplicate pairs byte-identical) | Passed |
+
+### Repeated frames (2.2.0)
+
+Linux x86-64 (Ubuntu 24.04, CPU backend), the built plugin driven by the OFX
+parity host (`adr_plugin_parity`) with `ofx/tests/repeated_frames.py`, plus
+CUDA CLI verification on 16 fps on 24 fps (`2,1,2,1`) real 35mm Technicolor
+footage (`21/21` duplicate pairs byte-identical on `Detect`, vs `8/21` on `Off`).
+Synthetic 640×360 film clips: a moving picture with fresh grain on every film
+frame and 28 dust specks per film frame, repeated as on a 24 fps timeline.
+**Two-pass** cleans the distinct film frames and then repeats the cleaned
+frames (the manual workaround); **one-pass** cleans the 24 fps clip with
+Repeated frames on. "Dust left" is the share of the dust still present (1 =
+untouched); "flicker" is its mean change from one frame to the next.
+
+| Clip | Mode | One-pass = two-pass | Copies identical | Dust left (mean / max) | Frames with over half the dust | Flicker |
+| --- | --- | --- | --- | --- | --- | --- |
+| 16 fps on 24 (2,1) | Detect | 48/48 byte-identical | yes | 0.12 / 0.21 | 0 | 0.027 |
+| 16 fps on 24 | Off | 0/48 | no | 0.70 / 1.00 | 32 | 0.585 |
+| 18 fps on 24 (2,1,1) | Detect | 48/48 | yes | 0.13 / 0.24 | 0 | 0.026 |
+| 18 fps on 24 | Off | 1/48 | no | 0.56 / 1.00 | 24 | 0.438 |
+| 18 fps on 24, copies re-encoded (noise σ 0.0008) | Detect | 48/48 | yes | 0.14 / 0.26 | 0 | 0.041 |
+| 18 fps on 24, copies re-encoded | Off | 0/48 | no | 0.56 / 1.00 | 24 | 0.434 |
+| 12 fps on 24 | Every 2 frames | 48/48 | yes | 0.12 / 0.24 | 0 | 0.026 |
+| 12 fps on 24 | Detect | 48/48 | yes | 0.12 / 0.24 | 0 | 0.026 |
+| 12 fps on 24, shot starts on a copy | Every 2 frames, first new frame 1 | 48/48 | yes | 0.11 / 0.19 | 0 | 0.017 |
+| 12 fps on 24, shot starts on a copy | Detect | 48/48 | yes | 0.11 / 0.19 | 0 | 0.017 |
+
+`adr_cadence_test` (ctest) checks the groupings: Every N with each phase;
+Detect on exact and re-encoded copies of 16, 18, 12 and 8 fps on 24 plus 6×
+and 8× optical holds; mixed exact-zero skip frames alongside compressed copies;
+no false copies on a shot with a cut and a flash or on a hard cut from a quiet
+low-motion shot to a bright moving shot; a still; and an explicit tolerance.
+A 47-case real-footage codec stress suite (ProRes 422 HQ and H.264 CRF
+18/23/28 across live-action 35mm, Kodachrome, dark indoor scenes, fades to
+black, hard cuts, 16/18-on-24 cadences, isolated 4-frame holds, and 3×/6×/8×
+optical holds) passed 46/47 with 0 false freeze-frames (the single remaining
+case — low-grain 1941 animation `18-on-24` at H.264 CRF 23 — safely fell back
+to Off).
+
+## Command-line tool
+
+December 2026, shipped in 2.2.0. The [`adr` command-line tool](CLI.md) was
+checked against the plugin built from the same source: for every case below,
+the frames were rendered by `adr` and by the plugin binary loaded into a
+minimal OFX host (`cli/tests/plugin_parity_host.cpp`, as Nuke or, for the
+painted cases, as DaVinci Resolve), and the SHA-256 of every delivered float32
+RGB frame was compared. **Every frame of every case is bit-identical**; no
+tolerance is needed.
+
+Linux x86-64 (Ubuntu 24.04, 6 CPU threads, CPU backend), with
+`cli/tests/parity.py`. Footage, read-only copies of real film scans:
+
+- **DPX**: 20 frames of a 2368×1712 10-bit Cineon (printing density) scan
+  written by DaVinci Resolve; cleaned frames 4 to 7 of the shot unless noted.
+- **OpenEXR**: 12 frames of the 2368×1712 float film scan used for the 2.0
+  host tests.
+- **Crop**: a 960×640 crop of 12 of the DPX frames, for auto recovery (the
+  network is slow on a CPU).
+
+| Case | Frames | Controls and masks | Result |
+| --- | --- | --- | --- |
+| DPX defaults | 4 | defaults | identical 4/4 |
+| DPX Cineon | 4 | Cineon log, sensitivity 0.9 | identical 4/4 |
+| DPX every control | 4 | RGB, light spots off, sensitivity 0.9, extra sensitivity, analysis detail 0.3, spot limit 40, repair 1.5, blend off, motion guard 0.5, shot changes Skip, shot guard 0.5, flash guard | identical 4/4 |
+| DPX Cineon dark only | 4 | Cineon, light spots off, motion guard 0.1, shot changes Off, blend 0.8 | identical 4/4 |
+| DPX seek | 2 (frames 3 and 16) | Cineon; two separate passes, as after a seek | identical 2/2 |
+| DPX clip start | 3 (frames 1–3) | warmup from the first frame of the clip | identical 3/3 |
+| DPX Red difference | 2 | threshold 0.2, intensity 12, opacity 0.6, background 0.5 | identical 2/2 |
+| DPX True difference | 2 | gain 10 | identical 2/2 |
+| DPX Spanish, boxes | 4 | Spanish dirt removal, Cineon; 2 boxes (one soft) on frame 5, a box at 75 % opacity and a brush stroke on frame 6; Resolve painting route | identical 4/4; frames 4 and 7 unchanged |
+| DPX Recovery, boxes | 4 | Recovery, Cineon, the same boxes; Resolve painting route | identical 4/4 |
+| DPX Spanish, mask sequence | 4 | Spanish dirt removal; soft elliptical PGM masks on frames 5 and 6; Mask input route | identical 4/4; frames 4 and 7 unchanged |
+| EXR defaults | 3 | defaults | identical 3/3 |
+| EXR every control | 2 | as DPX every control, plus Cineon | identical 2/2 |
+| Crop auto recovery | 2 | auto recovery, confidence 0.8 | identical 2/2 (73 and 299 spots scored) |
+| Crop auto recovery, Cineon | 2 | auto recovery, Cineon, confidence 0.95 | identical 2/2 |
+| Crop auto-recovery matte | 1 | auto recovery, View: Auto recovery matte | identical 1/1 |
+| Crop auto recovery + RGBA mask | 2 | auto recovery; an RGBA mask (OpenEXR) with a white area (original back) and a black area (keep the repair over the matte) | identical 2/2 |
+
+Also checked:
+
+- **File round trips**: with the plugin off, a DPX is written back byte for
+  byte identical to its source (header, image data and trailing padding). The
+  DPX reader gives the same 10-bit codes as OpenImageIO; the OpenEXR reader
+  gives the same values as OpenImageIO for uncompressed, RLE, ZIPS, ZIP and PIZ
+  files, half and float. A DPX written as float OpenEXR (ZIP) and converted
+  back with OpenImageIO gives the original 10-bit codes.
+- **Auto recovery at full resolution**: one 2368×1712 Cineon DPX frame with
+  auto recovery on the CPU backend: 5878 spots scored in 27.6 minutes (on a
+  shared 6-thread CPU). Use a GPU backend for auto recovery.
+- **Safety and errors**: writing into the input folder, overwriting existing
+  output without `--overwrite`, out-of-range controls, missing input or frames,
+  Spanish dirt removal with auto recovery and a missing recovery model are
+  refused with the documented exit codes (4, 4, 2, 3, 2, 5) and a JSON error;
+  `--dry-run` writes nothing.
+- **The plugin is unchanged**: no plugin source changed. The engine gains
+  `engine/src/finish.cpp`, a copy of the plugin's finishing code (Cineon
+  conversion, masks, recovery matte, views) for the tool; the plugin binary
+  does not link it and keeps its own.
+
+The release check (`tools/check_release.py build`: 58 engine cases and the OFX
+contract test) passes with the tool in the build on macOS (`metal,opencl,cpu`),
+Windows (`cuda,opencl,cpu`) and Linux (`cpu`), and CUDA CLI runs were verified
+on Linux (RTX 3090) for Auto recovery, Dirt check, Find dirt and Repeated
+frames. Interactive parity tests on macOS and Windows CLI builds remain to be
+run.
+
 ## Version 2.1.1
 
 December 2026. The cleaning engine and auto-recovery weights are unchanged from

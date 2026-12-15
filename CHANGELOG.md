@@ -2,6 +2,86 @@
 
 Longer notes for each release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 2.2.0
+
+Added
+- **Repeated frames** (Off, Every N frames, Detect): cleans footage whose film
+  frames were repeated to reach a higher frame rate, such as 16 or 18 fps film
+  on a 24 fps timeline, in one pass. Each film frame is cleaned once against
+  the neighbouring film frames and every copy gets byte-identical pixels
+  (issue #10).
+- **High frequency** view: the restored picture minus a Gaussian blur, amplified
+  around 0.5 grey, for checking repairs. New **High frequency sigma** and
+  **High frequency gain** view options for reviewing manual cleanup in Spanish dirt removal.
+  Display only.
+- **Dirt brushes**: **Find dirt** generates editable Spanish dirt removal strokes from the
+  current frame and its neighbours locally in Resolve, for one frame or the
+  whole shot. The shot check shows a progress panel with **Cancel**.
+- Linux: the progress panel for **Calculate recovery** and **Find dirt (shot)**
+  (the desktop's zenity dialog). Before, Linux showed progress only in the
+  **Calculation** field, which Resolve did not refresh until another control
+  changed.
+- **Dirt check** in Auto recovery keeps the repair on dirt that auto recovery
+  would give back, with two checks. The neighbour test looks for each sizeable
+  spot's content in the previous and next frames, around the frames' overall
+  movement; one-frame dirt (blobs, hairs, fibres) is in neither, while real
+  picture that moved is. Spots in moving texture (spray, rain) or in showers
+  of such spots are left to auto recovery. The dirt detection model recognises small dirt in the
+  restored picture (builds with the model). On the command line:
+  `--dirt-check on` and `--find-dirt`.
+- **Find dirt** also adds a brush for every spot the neighbour test finds, so
+  it catches large blobs and hairs that the dirt detection model misses.
+- The `adr` command-line tool is a release download for macOS (universal),
+  Windows and Linux, with both models (`adr-cli-<version>-<platform>`).
+- Build option `ADR_RECOVERY_MODEL_FILE` (with `ADR_RECOVERY_MODEL_JSON`) to
+  bundle a newer converted recovery model, such as the Ringo recovery model
+  recorded in `ofx/resources/ringo-r23m.json`, without changing the weights in
+  the repository. The default build still bundles the 2.1.0 weights. See
+  [docs/BUILD.md](docs/BUILD.md).
+
+Changed
+- Auto recovery **Confidence** now starts at 0.50 (was 0.80) and goes down to
+  0.20 (was 0.50). The lower default gives back more real picture that cleaning
+  removed; raise it on footage where dirt comes back.
+- Controls and messages use plain names: **Auto recovery**, **Dirt check**,
+  **Dirt brushes**. The models keep their codenames (Ringo for recovery, Figue
+  for dirt detection) only in model metadata and build files.
+
+Fixed
+- DaVinci Resolve: **Detect** (Repeated frames), **Calculate recovery** and
+  **Dirt check** could read the wrong frames on shots longer than about 200
+  frames. Resolve keeps every frame an effect reads during one render in GPU
+  memory, and once that was full it returned the frame being rendered instead
+  of the one asked for. These whole-shot passes now run as soon as you choose
+  **Detect**, click **Calculate recovery** or turn **Dirt check** on, outside
+  the render, with the progress panel and **Cancel** (like **Find dirt
+  (shot)**). Detect's groups are saved with the project. If a pass must still
+  run inside a render and Resolve returns wrong frames, it stops and asks you
+  to run it from the Inspector instead of saving a wrong result. Auto recovery
+  mattes saved by earlier versions are calculated again once.
+- A 16 or 18 fps clip on a 24 fps timeline in DaVinci Resolve now renders
+  the right picture on every frame. Resolve gives the effect the clip's own
+  neighbouring frames, counted from the frame being rendered, so the shot's
+  running sequence drifted one film frame ahead and the last frame kept its
+  dirt. The effect now notices this and cleans each frame from the
+  neighbours fetched for it, which takes about four times longer (issue #10).
+- Windows: **Cancel** on the **Find dirt (shot)** progress panel now works. The
+  panel belonged to Resolve's window, so it shared Resolve's input while the
+  check kept Resolve busy, and the click waited until the check ended. The
+  panel now stays on top by itself. It also opens when another window has the
+  focus, and the log says why it closed.
+- When a frame cannot be loaded onto the GPU, the error now gives the reason.
+  It could end after "auto recovery:" or "Advanced Dirt Removal upload:" with
+  no explanation. Running out of GPU memory is now named, with what to do.
+- Repeated frames **Detect**: tightened automatic repeat detection so hard cuts
+  from quiet low-motion shots to bright moving shots never freeze the quiet
+  shot, mixed exact-zero and compressed H.264 copies split cleanly, and 6×–8×
+  optical holds are detected automatically.
+- Linux: **Previous stroke** and **Next stroke** now move the Resolve playhead
+  to the stroke's frame on the Color and Edit pages. The plugin looked for
+  Resolve's script interpreter in the wrong folder, so the stroke was selected
+  but the viewer stayed on the current frame.
+
 ## 2.1.1
 
 Fixed

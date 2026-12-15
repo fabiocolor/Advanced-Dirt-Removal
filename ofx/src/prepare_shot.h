@@ -18,6 +18,7 @@ void prepareShot(OfxImageEffectHandle e,Instance&i){
   require(!folder.empty()&&!paint_source::fs::exists(paint_source::fs::u8path(folder)),"Preparation needs a new folder");
   Image first(i.source,range[0],e,"preparation source");const int w=first.width(),h=first.height();
   std::string identity;auto c=readControls(i,range[0],identity);const auto settings=readSettings(i,range[0]);if(settings.encoding)c.extended_range=1;
+  require(settings.repeatMode==0,"Preparation: set Repeated frames to Off first");
   paint_source::writeSourceInfo(folder,w,h,number(properties(e),kOfxImageEffectPropFrameRate));
   char error[2048]={};seq=adr_sequence_create(context(),&c,w,h,count,error,sizeof error);require(seq,std::string("Preparation: ")+error);
   std::map<int,std::vector<float>> sources;
@@ -29,7 +30,7 @@ void prepareShot(OfxImageEffectHandle e,Instance&i){
    require(f>=-1,std::string("Preparation: ")+error);
    if(f<0){const int next=adr_sequence_next_source(seq);require(next>=0&&next<count,"Preparation source outside shot");
     const auto&raw=get(range[0]+next);const float*input=raw.data();if(settings.encoding){toLinear(raw,linear);input=linear.data();}
-    require(adr_sequence_push(seq,input,size_t(w)*12,error,sizeof error)==0,std::string("Preparation: ")+error);continue;}
+    {const int pushed=adr_sequence_push(seq,input,size_t(w)*12,error,sizeof error);require(pushed==0,std::string("Preparation: ")+error);}continue;}
    const int time=range[0]+f;std::string checkIdentity;readControls(i,time,checkIdentity);
    require(checkIdentity==identity&&readSettings(i,time).encoding==settings.encoding,"Cleaning settings changed during preparation; prepare again");
    const auto&raw=get(time);
