@@ -10,7 +10,7 @@ with the diagnostic log.
 
 ## Version 2.2.0
 
-December 2026. Built from commit `55ab519` across macOS (universal
+December 2026. Built from commit `b1d625d` across macOS (universal
 `arm64`/`x86_64`), Windows (MSVC 2022 + CUDA + OpenCL, Inno Setup 6) and Linux
 (`manylinux_2_28` glibc 2.28 container with CUDA + OpenCL), bundling the 2.2.0
 auto-recovery weights (`f1e0b7a6…`) and dirt-detection weights (`a9ff7c3d…`)
@@ -49,9 +49,16 @@ untouched); "flicker" is its mean change from one frame to the next.
 | 12 fps on 24, shot starts on a copy | Detect | 48/48 | yes | 0.11 / 0.19 | 0 | 0.017 |
 
 `adr_cadence_test` (ctest) checks the groupings: Every N with each phase;
-Detect on exact and re-encoded copies of 16, 18, 12 and 8 fps on 24; no false
-copies on a shot with a cut and a flash; a still; an explicit tolerance.
-Not yet tested in a host application (Resolve, Nuke) or on GPU backends.
+Detect on exact and re-encoded copies of 16, 18, 12 and 8 fps on 24 plus 6×
+and 8× optical holds; mixed exact-zero skip frames alongside compressed copies;
+no false copies on a shot with a cut and a flash or on a hard cut from a quiet
+low-motion shot to a bright moving shot; a still; and an explicit tolerance.
+A 47-case real-footage codec stress suite (ProRes 422 HQ and H.264 CRF
+18/23/28 across live-action 35mm, Kodachrome, dark indoor scenes, fades to
+black, hard cuts, 16/18-on-24 cadences, isolated 4-frame holds, and 3×/6×/8×
+optical holds) passed 46/47 with 0 false freeze-frames (the single remaining
+case — low-grain 1941 animation `18-on-24` at H.264 CRF 23 — safely fell back
+to Off).
 
 ## Command-line tool
 

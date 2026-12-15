@@ -15,6 +15,6 @@ ProductCode: '{B8A6D2C1-7C2D-4E5A-9C7B-1F2F46B6E9F2}}_is1'
 Installers:
 - Architecture: x64
   InstallerUrl: https://github.com/fabiocolor/Advanced-Dirt-Removal/releases/download/v2.2.0/AdvancedDirtRemoval-Setup-2.2.0.exe
-  InstallerSha256: 92FBA714B059F69F399BCFCAEF9CF9665EBF50DB39CCA86963170C52166791AE
+  InstallerSha256: F759C81DE87184A42C9EA208DF30EA906244C67B27CC99E8C07E0C1442BA30B0
 ManifestType: installer
 ManifestVersion: 1.12.0

@@ -1,7 +1,7 @@
 # 2.2.0 release readiness — 15 December 2026
 
 The 2.2.0 installers and `adr` command-line tool archives are built from commit
-`55ab519` across macOS (universal `arm64`/`x86_64`), Windows (MSVC 2022 +
+`b1d625d` across macOS (universal `arm64`/`x86_64`), Windows (MSVC 2022 +
 CUDA + OpenCL, Inno Setup 6) and Linux (`manylinux_2_28` glibc 2.28 container
 with CUDA + OpenCL), bundling the 2.2.0 auto-recovery weights (`f1e0b7a6…`)
 and dirt-detection weights (`a9ff7c3d…`). Their exact SHA-256 hashes are pinned
@@ -11,9 +11,12 @@ is assembled via `tools/stage_release.py` (with verified `SHA256SUMS` and
 
 - Passed `tools/check_release.py build` on macOS (Metal, OpenCL, CPU), Windows
   (CUDA, OpenCL, CPU) and Linux (CPU), plus `unittest` release-tool checks
-  (9/9 OK), `ctest` unit tests (4/4 OK) and CUDA `adr` CLI end-to-end runs
-  (Auto recovery, Dirt check, Find dirt and Repeated frames `Detect` with
-  21/21 byte-identical duplicate pairs on 16-on-24 footage).
+  (9/9 OK), `adr_cadence_test` (including 6×/8× optical holds, mixed H.264
+  skip-frame copies, and quiet-to-bright hard-cut regression checks), a
+  47-case real-footage ProRes/H.264 `Detect` stress suite (46/47 exact pass,
+  1 safe fallback to Off, 0 false freeze-frames), and CUDA `adr` CLI
+  end-to-end runs (Auto recovery, Dirt check, Find dirt and Repeated frames
+  `Detect` with 21/21 byte-identical duplicate pairs on 16-on-24 footage).
 - Verified live in DaVinci Resolve Studio 21 on Linux (RTX 3090) for Auto
   recovery, Dirt check, Find dirt brushes and Repeated frames. Interactive
   Resolve checks on macOS and Windows remain for owner verification before
