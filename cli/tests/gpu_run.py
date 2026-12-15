@@ -3,10 +3,10 @@
 cli/tests/gpu_check.py.
 
 Footage: dpx/, exr/ and crop/ folders, each one image sequence, either as folders or inside
-ZIP files anywhere under the input folder ($CWC_EXPERIMENT_INPUT_DIR, $CWC_INPUT_DIR or
---input). A small run may stage only crop/: the crop then stands in for the missing folders,
-so run only the crop-* parity cases (--cases). Results go to $CWC_OUTPUT_DIR (or --output).
-Arguments after -- go to gpu_check.py.
+ZIP files anywhere under the input folder ($ADR_GPU_INPUT_DIR or --input). A small run may
+stage only crop/: the crop then stands in for the missing folders, so run only the crop-*
+parity cases (--cases). Results go to $ADR_GPU_OUTPUT_DIR (or --output). Arguments after --
+go to gpu_check.py.
 """
 import argparse
 import os
@@ -18,13 +18,13 @@ import zipfile
 
 here = os.path.dirname(os.path.abspath(__file__))
 ap = argparse.ArgumentParser()
-ap.add_argument("--input", default=os.environ.get("CWC_EXPERIMENT_INPUT_DIR") or os.environ.get("CWC_INPUT_DIR", ""))
-ap.add_argument("--output", default=os.environ.get("CWC_OUTPUT_DIR", ""))
+ap.add_argument("--input", default=os.environ.get("ADR_GPU_INPUT_DIR", ""))
+ap.add_argument("--output", default=os.environ.get("ADR_GPU_OUTPUT_DIR", ""))
 ap.add_argument("--work", default=tempfile.gettempdir())
 ap.add_argument("rest", nargs=argparse.REMAINDER)
 a = ap.parse_args()
 if not a.input or not a.output:
-    sys.exit("give --input and --output (or run under CWC)")
+    sys.exit("give --input and --output (or set ADR_GPU_INPUT_DIR and ADR_GPU_OUTPUT_DIR)")
 work = os.path.join(a.work, "adr-gpu-check")
 footage = os.path.join(work, "footage")
 os.makedirs(footage, exist_ok=True)

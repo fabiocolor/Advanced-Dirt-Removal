@@ -4,7 +4,7 @@
 //
 // The arithmetic is written exactly as the OFX plugin's finishing stage (the
 // same expressions in the same order, compiled without contraction), so a host
-// that uses these functions produces the plugin's pixels bit for bit.
+// that uses these functions produces identical pixels to the plugin.
 #include <algorithm>
 #include <cmath>
 #include <cstring>
