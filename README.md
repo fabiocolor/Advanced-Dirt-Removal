@@ -232,7 +232,7 @@ There is no CI service. Releases are built and checked locally.
 
 ## Support
 
-ADR is free and open source, and I make it in my own time. If it saves you work, you can support it on [Ko-fi](https://ko-fi.com/fabiocolor). Contributions, bug reports and test footage are welcome too.
+ADR is free and open source. Developing it is not free, though: inference, AI subscriptions and compute all cost money. If it is useful to you, you can support the work on [Ko-fi](https://ko-fi.com/fabiocolor) or [PayPal](https://paypal.me/fabiocolor). Any help is welcome, and thank you. Contributions, bug reports and test footage are welcome too.
 
 - Issues: [GitHub Issues](https://github.com/fabiocolor/Advanced-Dirt-Removal/issues)
 - Discussions: [GitHub Discussions](https://github.com/fabiocolor/Advanced-Dirt-Removal/discussions)
