@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <string>
 
 #include "kernels/params_detect.h"
@@ -72,9 +73,23 @@ void gauss_h(Device& device, const Tensor& tmp, const Tensor* aux, Tensor& out, 
   DetectGaussParams p{h, w, window, nchan, mode, r.in_low, r.span, r.out_low, r.coarse, r.fractional, scale,
                       rcpss_table().rcp8192};
   Tensor weights = gauss_weights(device, window);
-  device.launch("detect_gauss_h", Dim3{w, h, mode <= 1 ? nchan : 1}, kGroup2,
+  device.launch("detect_gauss_h", Dim3{w, h, mode <= 1 ? nchan : 1}, Dim3{256, 1, 1},
                 {tmp.b(), weights.b(), aux ? aux->b() : tmp.b(), out.b(), out2 ? out2->b() : out.b()}, p);
 }
+
+namespace {
+float local_noise_gain() {
+  const char* s = std::getenv("ADR_LOCAL_NOISE");
+  if (!s || !*s) return 0.f;
+  float v = std::strtof(s, nullptr);
+  return v > 0.f ? v : 0.f;
+}
+int local_noise_rank() {
+  const char* s = std::getenv("ADR_LOCAL_NOISE_RANK");
+  if (!s || !*s) return 10;
+  return std::clamp(std::atoi(s), 0, 24);
+}
+}  // namespace
 
 void weighted(Device& device, const Tensor& src, const Tensor& lut, const Tensor& divisor, const Tensor& rounding,
               const Tensor* aux, Tensor& out, Tensor* out2, int h, int w, int nchan, int window, int mode, int lo,
@@ -84,6 +99,17 @@ void weighted(Device& device, const Tensor& src, const Tensor& lut, const Tensor
                 {src.b(), lut.b(), divisor.b(), rounding.b(), aux ? aux->b() : src.b(), out.b(),
                  out2 ? out2->b() : out.b()},
                 p);
+}
+
+void weighted_local(Device& device, const Tensor& src, const Tensor& local_noise, const Tensor* aux, Tensor& out,
+                    Tensor* out2, int h, int w, int nchan, int window, int mode, int lo, int hi, int remove_dark,
+                    int remove_light, int blend, float multiplier, float scale, float value) {
+  const int rows = local_noise.shape.size() == 3 ? local_noise.dim(1) : local_noise.dim(0);
+  const int cols = local_noise.shape.size() == 3 ? local_noise.dim(2) : local_noise.dim(1);
+  DetectWeightedLocalParams p{h,          w,          rows,  cols,       window, 128,   nchan, lo,
+                              hi,         mode,       remove_dark, remove_light, blend, multiplier, scale, value};
+  device.launch("detect_weighted_local", Dim3{w, h, nchan}, kGroup2,
+                {src.b(), local_noise.b(), aux ? aux->b() : src.b(), out.b(), out2 ? out2->b() : out.b()}, p);
 }
 
 int vector_block(int h, int w, const Tensor& vectors) {
@@ -128,12 +154,26 @@ TemporalCombine combine_planes(Device& device, const Tensor& current, int cstrid
 }
 
 NoiseAnalysis noise_planes(Device& device, const Tensor& base, const Tensor& current, int cstride, int c0, int nchan,
-                           int h, int w, int valid_references, const Controls& controls) {
+                           int h, int w, int valid_references, const Controls& controls,
+                           const std::vector<Tensor>* refs = nullptr) {
   require(valid_references >= 0 && valid_references <= 4, "noise: zero to four references");
   const int rows = (h + 7) / 8, cols = (w + 7) / 8;
   Tensor hist = zeros(device, DType::i32, {nchan, 256});
-  DetectBlocksParams bp{h, w, rows, cols, cstride, c0, nchan};
-  device.launch("detect_noise_blocks", Dim3{cols, rows, nchan}, Dim3{16, 8, 1}, {base.b(), current.b(), hist.b()}, bp);
+  const float ln_gain = local_noise_gain();
+  Tensor block_map;
+  if (ln_gain > 0.f) {
+    const std::vector<int64_t> bshape = nchan == 1 ? std::vector<int64_t>{rows, cols} : std::vector<int64_t>{nchan, rows, cols};
+    block_map = empty(device, DType::u8, bshape);
+    const bool has_refs = refs && refs->size() >= 2;
+    const Buffer* r0 = has_refs ? (*refs)[0].b() : base.b();
+    const Buffer* r1 = has_refs ? (*refs)[1].b() : base.b();
+    DetectLocalBlocksParams lbp{h, w, rows, cols, cstride, c0, nchan, has_refs ? 1 : 0};
+    device.launch("detect_noise_blocks_local", Dim3{cols, rows, nchan}, Dim3{16, 8, 1},
+                  {base.b(), current.b(), r0, r1, hist.b(), block_map.b()}, lbp);
+  } else {
+    DetectBlocksParams bp{h, w, rows, cols, cstride, c0, nchan};
+    device.launch("detect_noise_blocks", Dim3{cols, rows, nchan}, Dim3{16, 8, 1}, {base.b(), current.b(), hist.b()}, bp);
+  }
   NoiseAnalysis out;
   const std::vector<int64_t> scalar = nchan == 1 ? std::vector<int64_t>{} : std::vector<int64_t>{nchan};
   out.trimmed_mean = empty(device, DType::f32, scalar);
@@ -153,21 +193,38 @@ NoiseAnalysis noise_planes(Device& device, const Tensor& base, const Tensor& cur
                         0.f};
   device.launch("detect_noise_scalars", Dim3{nchan, 1, 1}, Dim3{4, 1, 1},
                 {hist.b(), out.trimmed_mean.b(), out.noise.b(), out.lut.b(), out.divisor.b(), out.rounding.b()}, sp);
+  if (ln_gain > 0.f) {
+    const std::vector<int64_t> bshape = nchan == 1 ? std::vector<int64_t>{rows, cols} : std::vector<int64_t>{nchan, rows, cols};
+    out.local_noise = empty(device, DType::f32, bshape);
+    DetectLocalFilterParams lfp{rows, cols, nchan, controls.mode == 1 ? 1 : 0, local_noise_rank(), ln_gain};
+    device.launch("detect_noise_local_filter", Dim3{cols, rows, nchan}, Dim3{16, 8, 1},
+                  {block_map.b(), out.trimmed_mean.b(), out.local_noise.b()}, lfp);
+  }
   return out;
 }
 
 // Weighted passes, clamps, energy, confidence and the dilated mask.
 DetectionRefinement refine_planes(Device& device, const Tensor& centered, const NoiseAnalysis& noise, int h, int w,
-                                  int nchan, const Controls& controls) {
+                                  int nchan, int valid_references, const Controls& controls) {
   DetectionRefinement d;
   const std::vector<int64_t> shape = centered.shape;
   Tensor first = empty(device, DType::u8, shape);
-  weighted(device, centered, noise.lut, noise.divisor, noise.rounding, nullptr, first, nullptr, h, w, nchan, 3, 0, 0,
-           255);
   d.residual = empty(device, DType::u8, shape);
   Tensor absolute = empty(device, DType::u8, shape);
-  weighted(device, first, noise.lut, noise.divisor, noise.rounding, nullptr, d.residual, &absolute, h, w, nchan, 3, 1,
-           controls.remove_dark ? 0 : 128, controls.remove_light ? 255 : 128);
+  if (noise.local_noise.buf) {
+    const float mult = controls.noise_multiplier(valid_references);
+    const float sc = controls.analysis_scale();
+    weighted_local(device, centered, noise.local_noise, nullptr, first, nullptr, h, w, nchan, 3, 0, 0, 255,
+                   controls.remove_dark ? 1 : 0, controls.remove_light ? 1 : 0, 0, mult, sc, 0.f);
+    weighted_local(device, first, noise.local_noise, nullptr, d.residual, &absolute, h, w, nchan, 3, 1,
+                   controls.remove_dark ? 0 : 128, controls.remove_light ? 255 : 128, controls.remove_dark ? 1 : 0,
+                   controls.remove_light ? 1 : 0, 0, mult, sc, 0.f);
+  } else {
+    weighted(device, centered, noise.lut, noise.divisor, noise.rounding, nullptr, first, nullptr, h, w, nchan, 3, 0, 0,
+             255);
+    weighted(device, first, noise.lut, noise.divisor, noise.rounding, nullptr, d.residual, &absolute, h, w, nchan, 3, 1,
+             controls.remove_dark ? 0 : 128, controls.remove_light ? 255 : 128);
+  }
   Tensor tmp = gauss_v(device, absolute, h, w, nchan, 45);
   d.confidence = empty(device, DType::u8, {h, w});
   Tensor mask1 = empty(device, DType::u8, shape);
@@ -205,13 +262,26 @@ Tensor repair_weights(Device& device, const Tensor& noise, int valid_references,
 }
 
 Tensor repair_residual(Device& device, const Tensor& source, const Tensor& noise, int valid_references,
-                       float repair_weight, const Controls& controls) {
+                       float repair_weight, const Controls& controls, const Tensor* local_noise = nullptr) {
   const int h = source.dim(0), w = source.dim(1);
+  Tensor first = empty(device, DType::u8, {h, w});
+  Tensor gated = empty(device, DType::u8, {h, w});
+  if (local_noise && local_noise->buf) {
+    const float one_minus = 1.f - repair_weight;
+    const float power = float(std::pow(double(one_minus), double(1.934999942779541)));
+    const float scale = power * 3.f + 0.17499999701976776f;
+    const float mult = controls.noise_multiplier(valid_references);
+    const int blend = double(repair_weight) > .5 ? 1 : 0;
+    weighted_local(device, source, *local_noise, nullptr, first, nullptr, h, w, 1, 3, 0, 0, 255,
+                   controls.remove_dark ? 1 : 0, controls.remove_light ? 1 : 0, blend, mult, scale, repair_weight);
+    weighted_local(device, first, *local_noise, &source, gated, nullptr, h, w, 1, 3, 2,
+                   controls.remove_dark ? 0 : 128, controls.remove_light ? 255 : 128, controls.remove_dark ? 1 : 0,
+                   controls.remove_light ? 1 : 0, blend, mult, scale, repair_weight);
+    return gated;
+  }
   Tensor lut, divisor, rounding;
   repair_weights(device, noise, valid_references, repair_weight, controls, lut, divisor, rounding);
-  Tensor first = empty(device, DType::u8, {h, w});
   weighted(device, source, lut, divisor, rounding, nullptr, first, nullptr, h, w, 1, 3, 0, 0, 255);
-  Tensor gated = empty(device, DType::u8, {h, w});
   weighted(device, first, lut, divisor, rounding, &source, gated, nullptr, h, w, 1, 3, 2,
            controls.remove_dark ? 0 : 128, controls.remove_light ? 255 : 128);
   return gated;
@@ -336,8 +406,8 @@ FrameDetection detect_frame(Device& device, const Prepared& current, const std::
   const int count = int(refs.size());
   const auto weights = controls.spread_weights(count);
   out.combined = combine_planes(device, image, 3, 0, nchan, n, refs, weights.first, weights.second, shape);
-  out.noise = noise_planes(device, out.combined.base, image, 3, 0, nchan, h, w, count, controls);
-  out.detection = refine_planes(device, out.combined.centered_residual, out.noise, h, w, nchan, controls);
+  out.noise = noise_planes(device, out.combined.base, image, 3, 0, nchan, h, w, count, controls, &refs);
+  out.detection = refine_planes(device, out.combined.centered_residual, out.noise, h, w, nchan, count, controls);
   return out;
 }
 
@@ -364,19 +434,20 @@ Tensor condition_repair_spread(Device& device, const Tensor& spread, const Tenso
 }
 
 Tensor build_repair_mask(Device& device, const Tensor& centered_residual, const Tensor& noise, int valid_references,
-                         const Controls& controls) {
+                         const Controls& controls, const Tensor* local_noise) {
   require(centered_residual.dtype == DType::u8 && centered_residual.shape.size() == 2 && centered_residual.numel(),
           "repair mask: (H,W) byte residual");
   require(noise.dtype == DType::f32 && noise.numel() == 1, "repair mask: float32 noise scalar");
   require(valid_references >= 0 && valid_references <= 4, "repair mask: zero to four references");
   const float repair_weight = controls.repair_weight();
   if (!controls.limit_spot_size)
-    return repair_residual(device, centered_residual, noise, valid_references, repair_weight, controls);
+    return repair_residual(device, centered_residual, noise, valid_references, repair_weight, controls, local_noise);
   const float capped = float(double(1.1f) * .5);
   Tensor mask = repair_residual(device, centered_residual, noise, valid_references, std::min(repair_weight, capped),
-                                controls);
+                                controls, local_noise);
   Tensor target = repair_weight > capped
-                      ? repair_residual(device, centered_residual, noise, valid_references, repair_weight, controls)
+                      ? repair_residual(device, centered_residual, noise, valid_references, repair_weight, controls,
+                                        local_noise)
                       : mask;
   return components(device, mask, controls.largest_spot_area(), &target);
 }

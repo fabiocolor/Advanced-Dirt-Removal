@@ -9,6 +9,7 @@
 
 #include "stages/refine.h"
 #include "stages/repair.h"
+#include "stages/sequence_hf_guard.h"
 
 #include <chrono>
 #include <cstdio>
@@ -171,13 +172,18 @@ void Sequence::advance() {
     motion.levels[offset] = pair.levels;
   }
   if (frame + 1 < count_) {
-    // The single host synchronisation per frame: scene-error means.
-    std::map<int, float> host;
+    // The single host synchronisation per frame: pack all four scene-error means into one 16-byte download.
+    Tensor packed = empty(device_, DType::f32, {4});
+    int slot = 0;
+    int keys[4];
     for (auto& entry : errors) {
-      float value = 0;
-      device_.download(&value, entry.second.buf, sizeof(float));
-      host[entry.first] = value;
+      device_.copy(packed.buf, entry.second.buf, sizeof(float), size_t(slot) * sizeof(float), 0);
+      keys[slot++] = entry.first;
     }
+    float vals[4] = {};
+    if (slot) device_.download(vals, packed.buf, size_t(slot) * sizeof(float));
+    std::map<int, float> host;
+    for (int i = 0; i < slot; ++i) host[keys[i]] = vals[i];
     shots_[frame + 1] = shots_.at(frame) + (next_shot_score(host) > .5f ? 1 : 0);
     const bool same_future = shots_[frame + 1] == shots_.at(frame);
     int valid_bits = 0;
@@ -239,10 +245,20 @@ Tensor Sequence::render(int frame) {
       reference_features.push_back(frames_.at(frame + k).features);
       refined_vectors.push_back(refined.at(k));
     }
+    const Tensor& active_blocks = masks.classes.at(w_ < 3000 ? 8 : 7);
     FloatRepair repair = repair_float_frame(device_, current.features, reference_features, refined_vectors, offsets,
-                                            detection, current.prepared, references, controls_);
+                                            detection, current.prepared, references, controls_, &active_blocks);
     finish_rgb(device_, repair.output, current.original.buf, h_, w_, controls_, output.buf);
     profile().mark(device_, "repair");
+    if (hf_guard_enabled()) {
+      const bool has_prev = frame > 0 && frames_.count(frame - 1) && shots_.at(frame - 1) == shots_.at(frame);
+      const bool has_next = frame + 1 < count_ && frames_.count(frame + 1) && shots_.at(frame + 1) == shots_.at(frame);
+      if (has_prev && has_next) {
+        apply_hf_temporal_guard(device_, frames_.at(frame - 1).original, true, current.original,
+                                frames_.at(frame + 1).original, true, output, h_, w_, controls_);
+      }
+      profile().mark(device_, "hf_guard");
+    }
   }
   return output;
 }
@@ -257,8 +273,14 @@ void Sequence::finish(int frame) {
   }
   const int keep = controls_.enabled ? std::max(0, frame - 1) : frame + 1;
   for (auto it = frames_.begin(); it != frames_.end();) it = it->first < keep ? frames_.erase(it) : std::next(it);
-  // Later frames use only its prepared images and features; free the float source now.
-  if (auto it = frames_.find(frame); it != frames_.end()) it->second.original = Tensor();
+  // Later frames use only its prepared images and features; free the float source now
+  // (when ADR_HF_GUARD=1, keep frame's original for one more step so frame+1 can verify against it).
+  const int free_orig_frame = hf_guard_enabled() ? frame - 1 : frame;
+  if (auto it = frames_.find(free_orig_frame); it != frames_.end()) it->second.original = Tensor();
+  // half_luma is only needed by estimate_pair (next_motion_ >= frame + 2), never by frame - 1 again.
+  if (controls_.enabled && frame > 0) {
+    if (auto it = frames_.find(frame - 1); it != frames_.end()) it->second.prepared.half_luma = Tensor();
+  }
   ++output_;
   device_.flush();
 }

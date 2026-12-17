@@ -265,7 +265,8 @@ KERNEL void repair_frame(GLOBAL const float* current, GLOBAL const float* r0, GL
   const int x = GID_X, y = GID_Y;
   if (x >= p.w || y >= p.h) return;
   const int n = p.h * p.w, i = y * p.w + x;
-  const int repair = p.count > 0 && repair_mask[i] != 0;
+  const int mask = preserve[i];
+  const int repair = p.count > 0 && repair_mask[i] != 0 && mask < 255;
   int vx0 = 0, vy0 = 0, vx1 = 0, vy1 = 0, vx2 = 0, vy2 = 0, vx3 = 0, vy3 = 0;
   if (repair) {
     int k = repair_vector_index(p.block0, p.w, x, y);
@@ -287,7 +288,6 @@ KERNEL void repair_frame(GLOBAL const float* current, GLOBAL const float* r0, GL
       vy3 = q3[k + 1];
     }
   }
-  const int mask = preserve[i];
   for (int c = 0; c < 3; ++c) {
     const float original = current[c * n + i];
     float reconstructed = original;
@@ -319,14 +319,150 @@ KERNEL void repair_rgb_masks(GLOBAL const uchar* s0, GLOBAL const uchar* s1, GLO
   mask[i] = (uchar)adr_maxi(adr_maxi((int)m0[i], (int)m1[i]), (int)m2[i]);
 }
 
+/* Half-pel four-tap [-1,5,5,-1]/8 warp of one byte sample (matches detect_compensate). */
+DEVICE_FN int repair_compensate_u8(GLOBAL const uchar* image, int h, int w, int cstride, int c, int xx, int yy,
+                                   int vx, int vy) {
+  const int x2 = xx * 2 + vx, y2 = yy * 2 + vy;
+  const int x = x2 >> 1, y = y2 >> 1, fx = x2 & 1, fy = y2 & 1;
+  int result = 0;
+  for (int j = 0; j < 4; ++j) {
+    const int wy = fy ? (j == 0 || j == 3 ? -1 : 5) : (j == 1 ? 8 : 0);
+    if (!wy) continue;
+    const int row = adr_clampi(y + j - 1, 0, h - 1) * w;
+    for (int i = 0; i < 4; ++i) {
+      const int wx = fx ? (i == 0 || i == 3 ? -1 : 5) : (i == 1 ? 8 : 0);
+      if (!wx) continue;
+      result += (int)image[(row + adr_clampi(x + i - 1, 0, w - 1)) * cstride + c] * wy * wx;
+    }
+  }
+  return adr_clampi((result + 32) >> 6, 0, 255);
+}
+
+/* Fused compensation + temporal combine for refined blocks only; unchanged blocks
+ * (active == 0) reuse detect_frame's bit-identical residual and spread. */
+KERNEL void repair_recombine_active(GLOBAL const uchar* current, GLOBAL const uchar* r0, GLOBAL const uchar* r1,
+                                    GLOBAL const uchar* r2, GLOBAL const uchar* r3, GLOBAL const short* q0,
+                                    GLOBAL const short* q1, GLOBAL const short* q2, GLOBAL const short* q3,
+                                    GLOBAL const uchar* active, GLOBAL const uchar* orig_residual,
+                                    GLOBAL const uchar* orig_spread, GLOBAL uchar* residual_out,
+                                    GLOBAL uchar* spread_out, PARAMS(RepairRecombineParams) KARGS) {
+  const int xx = GID_X, yy = GID_Y, z = GID_Z;
+  if (xx >= p.w || yy >= p.h || z >= p.nchan) return;
+  const int n = p.h * p.w, i = yy * p.w + xx, k = z * n + i;
+  const int bi = (yy / p.block) * p.gw + (xx / p.block);
+  if (p.count == 0 || active[bi] == 0) {
+    residual_out[k] = orig_residual[k];
+    spread_out[k] = orig_spread[k];
+    return;
+  }
+  const int t = current[i * p.cstride + z];
+  const int vi = bi * 2;
+  int nc = p.count;
+  int s[4];
+  if (nc == 1) {
+    s[0] = repair_compensate_u8(r0, p.h, p.w, p.cstride, z, xx, yy, (int)q0[vi], (int)q0[vi + 1]);
+    s[1] = s[0];
+    nc = 2;
+  } else {
+    s[0] = repair_compensate_u8(r0, p.h, p.w, p.cstride, z, xx, yy, (int)q0[vi], (int)q0[vi + 1]);
+    s[1] = repair_compensate_u8(r1, p.h, p.w, p.cstride, z, xx, yy, (int)q1[vi], (int)q1[vi + 1]);
+    s[2] = nc > 2 ? repair_compensate_u8(r2, p.h, p.w, p.cstride, z, xx, yy, (int)q2[vi], (int)q2[vi + 1]) : 0;
+    s[3] = nc > 3 ? repair_compensate_u8(r3, p.h, p.w, p.cstride, z, xx, yy, (int)q3[vi], (int)q3[vi + 1]) : 0;
+  }
+  int pairs[10];
+  int npairs;
+  if (nc == 2) {
+    npairs = 1;
+    pairs[0] = 0; pairs[1] = 1;
+  } else if (nc == 3) {
+    npairs = 3;
+    pairs[0] = 0; pairs[1] = 1; pairs[2] = 1; pairs[3] = 2; pairs[4] = 0; pairs[5] = 1;
+  } else {
+    npairs = 5;
+    pairs[0] = 0; pairs[1] = 1; pairs[2] = 2; pairs[3] = 3; pairs[4] = 0;
+    pairs[5] = 2; pairs[6] = 1; pairs[7] = 3; pairs[8] = 1; pairs[9] = 2;
+  }
+  for (int q = 0; q < npairs; ++q) {
+    const int l = pairs[2 * q], r = pairs[2 * q + 1];
+    const int a = s[l], b = s[r];
+    if (adr_absi(t - b) < adr_absi(t - a)) {
+      s[l] = b;
+      s[r] = a;
+    }
+  }
+  int d[4];
+  for (int q = 0; q < nc; ++q) d[q] = adr_absi(t - s[q]);
+  const int radius = adr_maxi(d[0] + 1, d[1] + 3);
+  int total = 0, numerator = 0;
+  for (int q = 0; q < nc; ++q) {
+    const int wq = adr_maxi(radius - d[q], 0);
+    total += wq;
+    numerator += wq * s[q];
+  }
+  numerator += total / 2;
+  const int base = numerator / total;
+  residual_out[k] = (uchar)adr_clampi(t - base + 128, 0, 255);
+  float spread = (float)adr_absi(s[0] - s[1]);
+  if (nc >= 3) spread = spread + (float)adr_absi(s[0] - s[2]) * p.third;
+  if (nc == 4) spread = spread + (float)adr_absi(s[0] - s[3]) * p.fourth;
+  spread_out[k] = (uchar)(((int)spread) & 255);
+}
+
 /* finish_rgb, pass 1. Without smoothing writes the final top-down RGB.
  * Otherwise writes contrast codes of repaired and original RGB per channel and
- * the vertical Gaussian of the repaired RGB (3,H,W), bottom-up. */
+ * the vertical Gaussian of the repaired RGB (3,H,W), bottom-up.
+ * On GPUs, vertically tiles the 5-tap RGB evaluations in shared memory. */
 KERNEL void repair_finish_codes(GLOBAL const float* features, GLOBAL const float* original, GLOBAL const int* table,
                                 GLOBAL const int* bounds,
                                 GLOBAL int* rc0, GLOBAL int* rc1, GLOBAL int* rc2, GLOBAL int* oc0, GLOBAL int* oc1,
                                 GLOBAL int* oc2, GLOBAL float* vblur, GLOBAL float* out,
                                 PARAMS(RepairFinishParams) KARGS) {
+#if !defined(ADR_CPU)
+  LOCAL float vtile[20 * 16];
+  const int lx = LID_X, ly = LID_Y;
+  const int x = GROUP_X * 16 + lx, y = GROUP_Y * 16 + ly;
+  const int n = p.h * p.w;
+  if (!p.smoothing) {
+    if (x >= p.w || y >= p.h) return;
+    const int i = y * p.w + x, top = (p.h - 1 - y) * p.w + x;
+    for (int c = 0; c < 3; ++c) out[top * 3 + c] = repair_rgb_out_at(features, n, i, c, bounds);
+    return;
+  }
+  const int xc = adr_clampi(x, 0, p.w - 1);
+  const int y0 = GROUP_Y * 16 - 2;
+  const int ok = x < p.w && y < p.h;
+  const int i = y * p.w + x, top = (p.h - 1 - y) * p.w + x;
+  for (int c = p.c0; c < p.c1; ++c) {
+    for (int r = ly; r < 20; r += 16) {
+      const int sy = adr_clampi(y0 + r, 0, p.h - 1);
+      vtile[r * 16 + lx] = repair_rgb_out_at(features, n, sy * p.w + xc, c, bounds);
+    }
+    ADR_TILE_SYNC;
+    if (ok) {
+      const float a = vtile[(ly + 2) * 16 + lx];
+      const int rc = repair_code(a, p.hdr, table);
+      const int oc = repair_code(original[top * 3 + c], p.hdr, table);
+      if (c == 0) {
+        rc0[i] = rc;
+        oc0[i] = oc;
+      } else if (c == 1) {
+        rc1[i] = rc;
+        oc1[i] = oc;
+      } else {
+        rc2[i] = rc;
+        oc2[i] = oc;
+      }
+      float t = 0.0f;
+      t = t + vtile[ly * 16 + lx] * p.g0;
+      t = t + vtile[(ly + 1) * 16 + lx] * p.g1;
+      t = t + a * p.g2;
+      t = t + vtile[(ly + 3) * 16 + lx] * p.g3;
+      t = t + vtile[(ly + 4) * 16 + lx] * p.g4;
+      vblur[c * n + i] = t;
+    }
+    ADR_TILE_SYNC;
+  }
+#else
   const int x = GID_X, y = GID_Y;
   if (x >= p.w || y >= p.h) return;
   const int n = p.h * p.w, i = y * p.w + x;
@@ -359,6 +495,7 @@ KERNEL void repair_finish_codes(GLOBAL const float* features, GLOBAL const float
     t = t + repair_rgb_out_at(features, n, yp2, c, bounds) * p.g4;
     vblur[c * n + i] = t;
   }
+#endif
 }
 
 /* finish_rgb, pass 2: horizontal Gaussian, in-place blend with the contrast

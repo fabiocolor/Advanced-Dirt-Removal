@@ -263,12 +263,38 @@ DEVICE_FN int detect_gauss_scale(int total, float rcp8192) {
   return adr_clampi((int)adr_rint((float)total * rcp8192), 0, 255);
 }
 
-/* Vertical Gaussian pass; z = channel. */
+/* Vertical Gaussian pass; z = channel. GPU backends use shared-memory tiling for window <= 63;
+ * CPU stays barrier-free to avoid fiber switching overhead. */
 KERNEL void detect_gauss_v(GLOBAL const uchar* src, GLOBAL const int* weights, GLOBAL uchar* out,
                            PARAMS(DetectGaussParams) KARGS) {
-  const int x = GID_X, y = GID_Y, z = GID_Z;
-  if (x >= p.w || y >= p.h || z >= p.nchan) return;
+#if !defined(ADR_CPU)
+  LOCAL int lw[64];
+  LOCAL uchar tile[80 * 16]; /* up to 16 + 62 = 78 rows x 16 cols */
+  const int lx = LID_X, ly = LID_Y, lid = ly * 16 + lx;
+  const int x = GROUP_X * 16 + lx, y = GROUP_Y * 16 + ly, z = GID_Z;
   const int n = p.h * p.w, radius = p.window / 2;
+  if (p.window <= 63) {
+    if (lid < p.window) lw[lid] = weights[lid];
+    const int x_clamped = adr_clampi(x, 0, p.w - 1);
+    const int y0 = GROUP_Y * 16 - radius;
+    const int rows = 16 + p.window - 1;
+    GLOBAL const uchar* plane = src + (z < p.nchan ? z : 0) * n;
+    for (int r = ly; r < rows; r += 16) {
+      const int sy = adr_clampi(y0 + r, 0, p.h - 1);
+      tile[r * 16 + lx] = plane[sy * p.w + x_clamped];
+    }
+    ADR_TILE_SYNC;
+    if (x >= p.w || y >= p.h || z >= p.nchan) return;
+    int total = 0;
+    for (int k = 0; k < p.window; ++k) total += (int)tile[(ly + k) * 16 + lx] * lw[k];
+    out[z * n + y * p.w + x] = (uchar)detect_gauss_scale(total, p.rcp8192);
+    return;
+  }
+#else
+  const int x = GID_X, y = GID_Y, z = GID_Z;
+  const int n = p.h * p.w, radius = p.window / 2;
+#endif
+  if (x >= p.w || y >= p.h || z >= p.nchan) return;
   GLOBAL const uchar* plane = src + z * n;
   int total = 0;
   for (int k = 0; k < p.window; ++k) total += (int)plane[adr_clampi(y + k - radius, 0, p.h - 1) * p.w + x] * weights[k];
@@ -283,7 +309,7 @@ DEVICE_FN int detect_gauss_row(GLOBAL const uchar* row, GLOBAL const int* weight
   return detect_gauss_scale(total, rcp8192);
 }
 
-/* Horizontal Gaussian pass with fused consumers.
+/* Horizontal Gaussian pass with fused consumers. Launched with 256x1x1 groups.
  * mode 0: plain (z = channel).
  * mode 1: amplify by the smoothed map and average with aux (spread conditioning).
  * mode 2: energy = aux + 6*G; out = min over channels of the confidence ramp,
@@ -291,9 +317,65 @@ DEVICE_FN int detect_gauss_row(GLOBAL const uchar* row, GLOBAL const int* weight
  * mode 3: out = max over channels of 255*((aux + 2.5*G) >= 64). */
 KERNEL void detect_gauss_h(GLOBAL const uchar* src, GLOBAL const int* weights, GLOBAL const uchar* aux,
                            GLOBAL uchar* out, GLOBAL uchar* out2, PARAMS(DetectGaussParams) KARGS) {
+#if !defined(ADR_CPU)
+  LOCAL int lw[64];
+  LOCAL uchar strip[256 + 64];
+  const int lx = LID_X;
+  const int x = GROUP_X * 256 + lx, y = GID_Y, z = GID_Z;
+  const int n = p.h * p.w, radius = p.window / 2;
+  if (p.window <= 63) {
+    if (lx < p.window) lw[lx] = weights[lx];
+    const int x0 = GROUP_X * 256 - radius;
+    const int cols = 256 + p.window - 1;
+    const int y_ok = y < p.h;
+    const int i = y * p.w + x;
+    if (p.mode <= 1) {
+      const int z_ok = z < p.nchan;
+      GLOBAL const uchar* row = src + (z_ok && y_ok ? z * n + y * p.w : 0);
+      for (int k = lx; k < cols; k += 256) strip[k] = row[adr_clampi(x0 + k, 0, p.w - 1)];
+      ADR_TILE_SYNC;
+      if (!y_ok || !z_ok || x >= p.w) return;
+      int total = 0;
+      for (int k = 0; k < p.window; ++k) total += (int)strip[lx + k] * lw[k];
+      const int g = detect_gauss_scale(total, p.rcp8192);
+      if (p.mode == 0) {
+        out[z * n + i] = (uchar)g;
+      } else {
+        const int s = aux[z * n + i];
+        const int amplified = adr_mini((s * g + 2) >> 2, 255);
+        out[z * n + i] = (uchar)((s + amplified + 1) >> 1);
+      }
+      return;
+    }
+    const int vector_end = p.w / 8 * 8;
+    int result = p.mode == 2 ? 255 : 0;
+    for (int c = 0; c < p.nchan; ++c) {
+      GLOBAL const uchar* row = src + (y_ok ? c * n + y * p.w : 0);
+      for (int k = lx; k < cols; k += 256) strip[k] = row[adr_clampi(x0 + k, 0, p.w - 1)];
+      ADR_TILE_SYNC;
+      if (y_ok && z == 0 && x < p.w) {
+        int total = 0;
+        for (int k = 0; k < p.window; ++k) total += (int)strip[lx + k] * lw[k];
+        const int g = detect_gauss_scale(total, p.rcp8192);
+        const int v = detect_add_scaled(aux[c * n + i], g, p.scale, x, vector_end);
+        if (p.mode == 2) {
+          result = adr_mini(result, detect_remap(v, p.in_low, p.span, p.out_low, p.coarse, p.fractional));
+          out2[c * n + i] = (uchar)(v >= 64 ? 255 : 0);
+        } else {
+          result = adr_maxi(result, v >= 64 ? 255 : 0);
+        }
+      }
+      ADR_TILE_SYNC;
+    }
+    if (y_ok && z == 0 && x < p.w) out[i] = (uchar)result;
+    return;
+  }
+#else
   const int x = GID_X, y = GID_Y, z = GID_Z;
+  const int n = p.h * p.w;
+#endif
   if (x >= p.w || y >= p.h) return;
-  const int n = p.h * p.w, i = y * p.w + x;
+  const int i = y * p.w + x;
   if (p.mode <= 1) {
     if (z >= p.nchan) return;
     const int g = detect_gauss_row(src + z * n + y * p.w, weights, x, p.w, p.window, p.rcp8192);
@@ -430,9 +512,40 @@ KERNEL void detect_cc_output(GLOBAL const uchar* mask, GLOBAL const int* parent,
 
 /* ---------------------------------------------------------------------- */
 /* introduced_contrast: local contrast mask (columns not yet replicated) and
- * the source frame's neighbour difference sums. */
+ * the source frame's neighbour difference sums. Shared-memory tiled on GPUs. */
 KERNEL void detect_contrast(GLOBAL const int* repaired, GLOBAL const int* original, GLOBAL uchar* mask,
                             GLOBAL int* sums, PARAMS(DetectContrastParams) KARGS) {
+#if !defined(ADR_CPU)
+  LOCAL int tr[18 * 18];
+  LOCAL int to[18 * 18];
+  const int lx = LID_X, ly = LID_Y, lid = ly * 16 + lx;
+  const int gx0 = GROUP_X * 16 - 1, gy0 = GROUP_Y * 16 - 1;
+  for (int k = lid; k < 18 * 18; k += 256) {
+    const int ty = k / 18, tx = k % 18;
+    const int q = adr_clampi(gy0 + ty, 0, p.h - 1) * p.w + adr_clampi(gx0 + tx, 0, p.w - 1);
+    tr[k] = repaired[q];
+    to[k] = original[q];
+  }
+  ADR_TILE_SYNC;
+  const int x = GROUP_X * 16 + lx, y = GROUP_Y * 16 + ly;
+  if (x >= p.w || y >= p.h) return;
+  const int i = y * p.w + x;
+  const int cx = lx + 1, cy = ly + 1;
+  const int rc = tr[cy * 18 + cx], oc = to[cy * 18 + cx];
+  int a_sum = 0, b_sum = 0, d_sum = 0, d_max = 0;
+  for (int dy = -1; dy <= 1; ++dy) {
+    const int row = (cy + dy) * 18 + cx;
+    for (int dx = -1; dx <= 1; ++dx) {
+      if (dx == 0 && dy == 0) continue;
+      const int a = adr_absi(tr[row + dx] - rc), b = adr_absi(to[row + dx] - oc);
+      const int d = adr_maxi(a - b, 0);
+      a_sum += a;
+      b_sum += b;
+      d_sum += d;
+      d_max = adr_maxi(d_max, d);
+    }
+  }
+#else
   const int x = GID_X, y = GID_Y;
   if (x >= p.w || y >= p.h) return;
   const int i = y * p.w + x;
@@ -451,6 +564,7 @@ KERNEL void detect_contrast(GLOBAL const int* repaired, GLOBAL const int* origin
       d_max = adr_maxi(d_max, d);
     }
   }
+#endif
   const int scale = adr_maxi(128 - ((a_sum + b_sum) >> 4), 1);
   mask[i] = (uchar)adr_clampi(((d_sum + 2 * d_max) * scale + 256) >> 9, 0, 255);
   sums[i] = b_sum;
@@ -483,9 +597,32 @@ KERNEL void detect_contrast_rows(GLOBAL const int* sums, GLOBAL ATOMIC_INT* tota
   }
 }
 
-/* contrast_blend_mask with replicated border columns. */
+/* contrast_blend_mask with replicated border columns. Scalar ramp hoisted per work-group on GPUs. */
 KERNEL void detect_contrast_blend(GLOBAL const uchar* mask, GLOBAL const int* total, GLOBAL uchar* out,
                                   GLOBAL float* noise_out, PARAMS(DetectContrastParams) KARGS) {
+#if !defined(ADR_CPU)
+  LOCAL int s_p[4];
+  const int x = GID_X, y = GID_Y;
+  if (LID_X == 0 && LID_Y == 0) {
+    const float noise = (float)total[0] / p.denominator;
+    const float value = (noise - 15.0f) * p.factor;
+    const int shift = (int)(value + (value >= 0.0f ? 0.5f : -0.5f));
+    const int low = adr_clampi(p.base_low + shift, 4, 251);
+    const int high = adr_mini(adr_maxi(p.base_high + shift, low + 4), 255);
+    const int span = high - low;
+    const int coarse = 255 / (span * 2);
+    const int fractional = (255 - 2 * coarse * span) * 8192 / span;
+    s_p[0] = low;
+    s_p[1] = span;
+    s_p[2] = coarse;
+    s_p[3] = fractional;
+    if (x == 0 && y == 0) noise_out[0] = noise;
+  }
+  ADR_TILE_SYNC;
+  if (x >= p.w || y >= p.h) return;
+  const int sx = adr_clampi(x, 1, p.w - 2);
+  out[y * p.w + x] = (uchar)detect_remap(mask[y * p.w + sx], s_p[0], s_p[1], 0, s_p[2], s_p[3]);
+#else
   const int x = GID_X, y = GID_Y;
   if (x >= p.w || y >= p.h) return;
   const float noise = (float)total[0] / p.denominator;
@@ -499,4 +636,143 @@ KERNEL void detect_contrast_blend(GLOBAL const uchar* mask, GLOBAL const int* to
   const int sx = adr_clampi(x, 1, p.w - 2);
   out[y * p.w + x] = (uchar)detect_remap(mask[y * p.w + sx], low, span, 0, coarse, fractional);
   if (x == 0 && y == 0) noise_out[0] = noise;
+#endif
+}
+
+/* ---------------------------------------------------------------------- */
+/* Experimental Stage A v2: dirt-immune, edge-immune local temporal noise floor. */
+KERNEL void detect_noise_blocks_local(GLOBAL const uchar* base, GLOBAL const uchar* current, GLOBAL const uchar* r0,
+                                      GLOBAL const uchar* r1, GLOBAL ATOMIC_INT* hist, GLOBAL uchar* block_map,
+                                      PARAMS(DetectLocalBlocksParams) KARGS) {
+  const int bx = GID_X, by = GID_Y, z = GID_Z;
+  if (bx >= p.cols || by >= p.rows || z >= p.nchan) return;
+  const int cy = adr_clampi(p.h - by * 8, 1, 8), cx = adr_clampi(p.w - bx * 8, 1, 8);
+  const int pstride = p.h * p.w;
+  GLOBAL const uchar* bp = base + z * pstride;
+  GLOBAL const uchar* p0 = r0 + z * pstride;
+  GLOBAL const uchar* p1 = r1 + z * pstride;
+  int sum_bc = 0, sum_rr = 0;
+  for (int j = 0; j < cy; ++j) {
+    const int y = by * 8 + j;
+    for (int i = 0; i < cx; ++i) {
+      const int x = bx * 8 + i;
+      const int idx = y * p.w + x;
+      sum_bc += adr_absi((int)bp[idx] - (int)current[idx * p.cstride + p.c0 + z]);
+      if (p.has_refs) sum_rr += adr_absi((int)p0[idx] - (int)p1[idx]);
+    }
+  }
+  const int denom = cy * cx * 8;
+  const int val_bc = adr_mini((sum_bc * 64) / denom, 255);
+  ATOMIC_ADD(&hist[z * 256 + val_bc], 1);
+  int val_loc = val_bc;
+  if (p.has_refs) {
+    /* E[|r0-r1|] = sqrt(2)*E[|G|], E[|base-cur|] ~= sqrt(1.5)*E[|G|] -> ratio 0.866.
+     * Taking min(|base-cur|, 0.866*|r0-r1|) makes local noise immune to dirt on frame t
+     * AND dirt on t-1/t+1 AND static edges/foliage. */
+    const int s_rr = (int)((float)sum_rr * 0.8660254f + 0.5f);
+    const int val_rr = adr_mini((s_rr * 64) / denom, 255);
+    val_loc = adr_mini(val_bc, val_rr);
+  }
+  block_map[(z * p.rows + by) * p.cols + bx] = (uchar)val_loc;
+}
+
+KERNEL void detect_noise_local_filter(GLOBAL const uchar* block_map, GLOBAL const float* global_mean,
+                                      GLOBAL float* local_noise, PARAMS(DetectLocalFilterParams) KARGS) {
+  const int bx = GID_X, by = GID_Y, z = GID_Z;
+  if (bx >= p.cols || by >= p.rows || z >= p.nchan) return;
+  GLOBAL const uchar* bm = block_map + z * p.rows * p.cols;
+  int vals[25];
+  int k = 0;
+  for (int dy = -2; dy <= 2; ++dy) {
+    const int sy = adr_clampi(by + dy, 0, p.rows - 1);
+    for (int dx = -2; dx <= 2; ++dx) {
+      const int sx = adr_clampi(bx + dx, 0, p.cols - 1);
+      const int v = (int)bm[sy * p.cols + sx];
+      int j = k;
+      while (j > 0 && vals[j - 1] > v) {
+        vals[j] = vals[j - 1];
+        --j;
+      }
+      vals[j] = v;
+      ++k;
+    }
+  }
+  const float loc_m = ((float)vals[adr_clampi(p.rank, 0, 24)] + 1.0f) * p.gain;
+  const float gm = global_mean[z];
+  const float mean = loc_m > gm ? loc_m : gm;
+  const float ax[6] = {6.0f, 10.0f, 20.0f, 30.0f, 40.0f, 250.0f};
+  const float oy[6] = {2.5f, 2.6f, 3.8f, 5.0f, 6.2f, 12.6f};
+  float noise = oy[0];
+  for (int i = 0; i < 5; ++i) {
+    const float value = (mean - ax[i]) * (oy[i + 1] - oy[i]) / (ax[i + 1] - ax[i]) + oy[i];
+    if (mean > ax[i]) noise = value;
+  }
+  if (mean >= ax[5]) noise = oy[5];
+  if (p.mode1) noise = noise * 1.2200000286102295f;
+  local_noise[(z * p.rows + by) * p.cols + bx] = noise;
+}
+
+DEVICE_FN int detect_lut_val(int k, int ramp_high, float normalized, int dark, int bright) {
+  const int distance = adr_absi(k - 128);
+  int v;
+  if (distance == 0)
+    v = (int)normalized;
+  else
+    v = 1 + adr_floordiv((adr_clampi(distance, 1, 30) - 1) * (ramp_high - 1) + 14, 29);
+  v = adr_clampi(v, 0, 255);
+  const int disabled = (k < 128 && !dark) || (k > 128 && !bright);
+  if (disabled && (float)v > normalized) v = 0;
+  return v;
+}
+
+KERNEL void detect_weighted_local(GLOBAL const uchar* src, GLOBAL const float* local_noise, GLOBAL const uchar* aux,
+                                  GLOBAL uchar* out, GLOBAL uchar* out2, PARAMS(DetectWeightedLocalParams) KARGS) {
+  const int x = GID_X, y = GID_Y, z = GID_Z;
+  if (x >= p.w || y >= p.h || z >= p.nchan) return;
+  const int n = p.h * p.w, radius = p.window / 2;
+  GLOBAL const uchar* plane = src + z * n;
+  GLOBAL const float* ln = local_noise + z * p.rows * p.cols;
+  /* Smooth bilinear sample of the 8x8 local noise map (zero block seams). */
+  const float gx = ((float)x + 0.5f) * 0.125f - 0.5f;
+  const float gy = ((float)y + 0.5f) * 0.125f - 0.5f;
+  const int ix = (int)adr_floor(gx), iy = (int)adr_floor(gy);
+  const float fx = gx - (float)ix, fy = gy - (float)iy;
+  const int x0 = adr_clampi(ix, 0, p.cols - 1), x1 = adr_clampi(ix + 1, 0, p.cols - 1);
+  const int y0 = adr_clampi(iy, 0, p.rows - 1), y1 = adr_clampi(iy + 1, 0, p.rows - 1);
+  const float n00 = ln[y0 * p.cols + x0], n10 = ln[y0 * p.cols + x1];
+  const float n01 = ln[y1 * p.cols + x0], n11 = ln[y1 * p.cols + x1];
+  const float detection = (n00 * (1.0f - fx) + n10 * fx) * (1.0f - fy) + (n01 * (1.0f - fx) + n11 * fx) * fy;
+
+  float adjusted = detection * p.multiplier;
+  if (p.blend) adjusted = adjusted + ((detection - adjusted) * (p.value - 0.5f)) / 0.5f;
+  adjusted = adjusted * p.scale;
+  const int ramp_high = (int)(adjusted + 30.0f);
+  const float normalized = adjusted * 3.0f;
+  const int dv = adr_maxi((int)(normalized * 9.0f + 0.5f), 1);
+  const int rnd = adr_floordiv(dv, 2);
+
+  int sum = 0;
+  for (int dy = -radius; dy <= radius; ++dy) {
+    const int row = adr_clampi(y + dy, 0, p.h - 1) * p.w;
+    for (int dx = -radius; dx <= radius; ++dx) {
+      const int value = plane[row + adr_clampi(x + dx, 0, p.w - 1)];
+      sum += (value - p.center) * detect_lut_val(value, ramp_high, normalized, p.remove_dark, p.remove_light);
+    }
+  }
+  const int quotient = sum / dv, remainder = sum - quotient * dv;
+  const int adjustment = sum >= 0 ? (remainder >= dv - rnd) : (quotient < 0 && remainder > -rnd);
+  int result = adr_clampi(quotient + adjustment + p.center, 0, 255);
+  const int i = z * n + y * p.w + x;
+  if (p.mode == 0) {
+    out[i] = (uchar)result;
+    return;
+  }
+  result = adr_clampi(result, p.lo, p.hi);
+  if (p.mode == 1) {
+    out[i] = (uchar)result;
+    out2[i] = (uchar)adr_mini(adr_absi(result - 128) * 2, 255);
+    return;
+  }
+  const int magnitude = adr_absi(result - 128);
+  out[i] = (uchar)(magnitude != 0 ? adr_mini(magnitude + adr_absi((int)aux[i] - 128), 255) : 0);
 }

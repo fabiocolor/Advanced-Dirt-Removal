@@ -118,9 +118,18 @@ DEVICE_FN int refine_ray(GLOBAL const uchar* plane, int x, int y, int gw, int gh
 
 /* Sum of absolute differences of four packed bytes. */
 DEVICE_FN int refine_sad4(uint a, uint b) {
-  int s = 0;
-  for (int c = 0; c < 32; c += 8) s += adr_absi((int)((a >> c) & 255u) - (int)((b >> c) & 255u));
-  return s;
+#if defined(ADR_CUDA)
+  uint r;
+  asm("vabsdiff4.u32.u32.u32.add %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(0u));
+  return (int)r;
+#else
+  const uint m = 0x00ff00ffu;
+  const uint dl = ((a & m) | 0x01000100u) - (b & m);
+  const uint dh = (((a >> 8) & m) | 0x01000100u) - ((b >> 8) & m);
+  const uint nl = (~dl >> 8) & 0x00010001u, nh = (~dh >> 8) & 0x00010001u;
+  const uint lanes = (((dl & m) ^ (nl * 0xffu)) + nl) + (((dh & m) ^ (nh * 0xffu)) + nh);
+  return (int)((lanes & 0xffffu) + (lanes >> 16));
+#endif
 }
 
 /* Summary of values v[base + i*stride], i < count (dup: [v0,v0,v1,v2,v3]).

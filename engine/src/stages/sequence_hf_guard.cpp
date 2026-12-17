@@ -1,0 +1,735 @@
+// Pure-algorithmic zero-regression High-Frequency Temporal Verification (Stage B + Stage B+).
+// Stage B:  cs_hf >= 0.80 && er_hf >= 0.60 && min(corr(Hc,Hp), corr(Hc,Hn)) <= min(corr(Hs,Hp), corr(Hs,Hn))
+// Stage B+: const-velocity mid-freq DoG(2,16) srcNCC >= 0.78 && (srcNCC - clnNCC) >= 0.35
+#include "stages/sequence_hf_guard.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <numeric>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace adr {
+
+bool hf_guard_enabled() {
+  const char* s = std::getenv("ADR_HF_GUARD");
+  return s && *s && std::atoi(s) != 0;
+}
+
+namespace {
+
+inline float linear_to_cineon_unit(float v) {
+  static const double offset = std::pow(10.0, (95.0 - 685.0) * 0.002 / 0.6);
+  static const double gain = 1.0 / (1.0 - offset);
+  const double lv = (685.0 + std::log10(std::max((double(v) + gain - 1.0) / gain, 1e-10)) * 0.6 / 0.002) / 1023.0;
+  return float(std::clamp(lv, 0.0, 1.0));
+}
+
+inline void parallel_for(int n, const std::function<void(int, int)>& fn) {
+  if (n <= 0) return;
+  const int hw = std::max(1, int(std::thread::hardware_concurrency()));
+  const int threads = std::min(hw, std::max(1, n / 16));
+  if (threads <= 1) {
+    fn(0, n);
+    return;
+  }
+  std::vector<std::thread> pool;
+  pool.reserve(threads - 1);
+  const int chunk = (n + threads - 1) / threads;
+  for (int t = 1; t < threads; ++t) {
+    const int a = t * chunk;
+    const int b = std::min(n, a + chunk);
+    if (a < b) pool.emplace_back(fn, a, b);
+  }
+  fn(0, std::min(n, chunk));
+  for (auto& th : pool) th.join();
+}
+
+// Fast 1D replicate-padded box blur (O(1) per sample) on 3-channel interleaved float ROI.
+void box_blur_h_rgb(const float* src, float* dst, int h, int w, int r) {
+  const float inv = 1.0f / float(2 * r + 1);
+  for (int y = 0; y < h; ++y) {
+    const float* srow = src + size_t(y) * w * 3;
+    float* drow = dst + size_t(y) * w * 3;
+    float s0 = srow[0] * (r + 1), s1 = srow[1] * (r + 1), s2 = srow[2] * (r + 1);
+    for (int i = 1; i <= r; ++i) {
+      const int ix = std::min(i, w - 1) * 3;
+      s0 += srow[ix];
+      s1 += srow[ix + 1];
+      s2 += srow[ix + 2];
+    }
+    for (int x = 0; x < w; ++x) {
+      drow[x * 3] = s0 * inv;
+      drow[x * 3 + 1] = s1 * inv;
+      drow[x * 3 + 2] = s2 * inv;
+      const int add_x = std::min(x + r + 1, w - 1) * 3;
+      const int sub_x = std::max(x - r, 0) * 3;
+      s0 += srow[add_x] - srow[sub_x];
+      s1 += srow[add_x + 1] - srow[sub_x + 1];
+      s2 += srow[add_x + 2] - srow[sub_x + 2];
+    }
+  }
+}
+
+void box_blur_v_rgb(const float* src, float* dst, int h, int w, int r) {
+  const float inv = 1.0f / float(2 * r + 1);
+  const int stride = w * 3;
+  std::vector<float> acc(stride);
+  for (int c = 0; c < stride; ++c) acc[c] = src[c] * float(r + 1);
+  for (int j = 1; j <= r; ++j) {
+    const float* row = src + size_t(std::min(j, h - 1)) * stride;
+    for (int c = 0; c < stride; ++c) acc[c] += row[c];
+  }
+  for (int y = 0; y < h; ++y) {
+    float* drow = dst + size_t(y) * stride;
+    for (int c = 0; c < stride; ++c) drow[c] = acc[c] * inv;
+    const float* arow = src + size_t(std::min(y + r + 1, h - 1)) * stride;
+    const float* srow = src + size_t(std::max(y - r, 0)) * stride;
+    for (int c = 0; c < stride; ++c) acc[c] += arow[c] - srow[c];
+  }
+}
+
+// 3-pass box blur approximating Gaussian with standard deviation `sigma` (Kovesi boxesForGauss).
+void gauss_blur_rgb_roi(const float* src, float* dst, float* tmp, int h, int w, float sigma) {
+  const float w_ideal = std::sqrt((12.0f * sigma * sigma / 3.0f) + 1.0f);
+  int wl = int(std::floor(w_ideal));
+  if (wl % 2 == 0) --wl;
+  wl = std::max(1, wl);
+  const int wu = wl + 2;
+  const float m_ideal = (12.0f * sigma * sigma - 3.0f * wl * wl - 12.0f * wl - 9.0f) / (-4.0f * wl - 4.0f);
+  const int m = std::clamp(int(std::round(m_ideal)), 0, 3);
+  const float* in = src;
+  for (int pass = 0; pass < 3; ++pass) {
+    const int rad = ((pass < m) ? wl : wu) / 2;
+    if (rad <= 0) {
+      if (in != dst) std::memcpy(dst, in, size_t(h) * w * 3 * sizeof(float));
+    } else {
+      box_blur_h_rgb(in, tmp, h, w, rad);
+      box_blur_v_rgb(tmp, dst, h, w, rad);
+    }
+    in = dst;
+  }
+}
+
+void box_blur_1ch(const float* src, float* dst, float* tmp, int h, int w, int r) {
+  const float inv = 1.0f / float(2 * r + 1);
+  parallel_for(h, [&](int y0, int y1) {
+    for (int y = y0; y < y1; ++y) {
+      const float* srow = src + size_t(y) * w;
+      float* trow = tmp + size_t(y) * w;
+      float s = srow[0] * float(r + 1);
+      for (int i = 1; i <= r; ++i) s += srow[std::min(i, w - 1)];
+      for (int x = 0; x < w; ++x) {
+        trow[x] = s * inv;
+        s += srow[std::min(x + r + 1, w - 1)] - srow[std::max(x - r, 0)];
+      }
+    }
+  });
+  parallel_for(w, [&](int x0, int x1) {
+    for (int x = x0; x < x1; ++x) {
+      float s = tmp[x] * float(r + 1);
+      for (int j = 1; j <= r; ++j) s += tmp[size_t(std::min(j, h - 1)) * w + x];
+      for (int y = 0; y < h; ++y) {
+        dst[size_t(y) * w + x] = s * inv;
+        s += tmp[size_t(std::min(y + r + 1, h - 1)) * w + x] - tmp[size_t(std::max(y - r, 0)) * w + x];
+      }
+    }
+  });
+}
+
+void extract_roi(const float* full, int fw, int fh, int x0, int y0, int rw, int rh, std::vector<float>& out) {
+  out.resize(size_t(rh) * rw * 3);
+  for (int y = 0; y < rh; ++y) {
+    const int sy = std::clamp(y0 + y, 0, fh - 1);
+    const float* srow = full + size_t(sy) * fw * 3;
+    float* drow = out.data() + size_t(y) * rw * 3;
+    for (int x = 0; x < rw; ++x) {
+      const int sx = std::clamp(x0 + x, 0, fw - 1) * 3;
+      drow[x * 3] = srow[sx];
+      drow[x * 3 + 1] = srow[sx + 1];
+      drow[x * 3 + 2] = srow[sx + 2];
+    }
+  }
+}
+
+// Compute H = img - Gauss(img, sigma) on an ROI.
+void compute_hf_roi(const std::vector<float>& roi, int rw, int rh, float sigma, std::vector<float>& hf_out,
+                    std::vector<float>& tmp) {
+  hf_out.resize(roi.size());
+  tmp.resize(roi.size());
+  gauss_blur_rgb_roi(roi.data(), hf_out.data(), tmp.data(), rh, rw, sigma);
+  for (size_t i = 0; i < roi.size(); ++i) hf_out[i] = roi[i] - hf_out[i];
+}
+
+// Compute DoG = Gauss(img, 2.0) - Gauss(img, 16.0) on an ROI.
+void compute_dog_roi(const std::vector<float>& roi, int rw, int rh, std::vector<float>& dog_out,
+                     std::vector<float>& b2, std::vector<float>& tmp) {
+  dog_out.resize(roi.size());
+  b2.resize(roi.size());
+  tmp.resize(roi.size());
+  gauss_blur_rgb_roi(roi.data(), dog_out.data(), tmp.data(), rh, rw, 2.0f);
+  gauss_blur_rgb_roi(roi.data(), b2.data(), tmp.data(), rh, rw, 16.0f);
+  for (size_t i = 0; i < roi.size(); ++i) dog_out[i] -= b2[i];
+}
+
+struct Comp {
+  int x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1;
+  int area = 0;
+  float max_d = 0.f;
+  std::vector<int> pixels;  // global y*w + x
+};
+
+// 3-stage coarse-to-fine rim alignment (step 4 -> step 2 -> step 1) in ROI coordinates.
+std::pair<int, int> align_rim_roi(const float* H_src, const float* H_ref, const std::vector<int>& rx,
+                                  const std::vector<int>& ry, int rw, int rh, int max_shift) {
+  const int n = int(rx.size());
+  if (n < 4) return {0, 0};
+  std::vector<float> sr(size_t(n) * 3);
+  for (int i = 0; i < n; ++i) {
+    const int idx = (ry[i] * rw + rx[i]) * 3;
+    sr[i * 3] = H_src[idx];
+    sr[i * 3 + 1] = H_src[idx + 1];
+    sr[i * 3 + 2] = H_src[idx + 2];
+  }
+  auto eval = [&](int dx, int dy) -> float {
+    double acc = 0.0;
+    for (int i = 0; i < n; ++i) {
+      const int xx = std::clamp(rx[i] + dx, 0, rw - 1);
+      const int yy = std::clamp(ry[i] + dy, 0, rh - 1);
+      const int idx = (yy * rw + xx) * 3;
+      const float d0 = sr[i * 3] - H_ref[idx];
+      const float d1 = sr[i * 3 + 1] - H_ref[idx + 1];
+      const float d2 = sr[i * 3 + 2] - H_ref[idx + 2];
+      acc += double(d0 * d0 + d1 * d1 + d2 * d2);
+    }
+    return float(acc / double(n * 3));
+  };
+
+  struct Cand {
+    float err;
+    int dx, dy;
+  };
+  std::vector<Cand> top;
+  for (int dy = -max_shift; dy <= max_shift; dy += 4)
+    for (int dx = -max_shift; dx <= max_shift; dx += 4) top.push_back({eval(dx, dy), dx, dy});
+  std::partial_sort(top.begin(), top.begin() + std::min<size_t>(2, top.size()), top.end(),
+                    [](const Cand& a, const Cand& b) { return a.err < b.err; });
+
+  std::vector<Cand> seeds;
+  for (size_t i = 0; i < std::min<size_t>(2, top.size()); ++i) seeds.push_back(top[i]);
+  seeds.push_back({0.f, 0, 0});
+
+  Cand best{1e30f, 0, 0};
+  for (const auto& s : seeds) {
+    for (int dy : {s.dy - 2, s.dy, s.dy + 2}) {
+      if (dy < -max_shift || dy > max_shift) continue;
+      for (int dx : {s.dx - 2, s.dx, s.dx + 2}) {
+        if (dx < -max_shift || dx > max_shift) continue;
+        const float e = eval(dx, dy);
+        if (e < best.err) best = {e, dx, dy};
+      }
+    }
+  }
+  const int bx = best.dx, by = best.dy;
+  for (int dy : {by - 1, by, by + 1}) {
+    if (dy < -max_shift || dy > max_shift) continue;
+    for (int dx : {bx - 1, bx, bx + 1}) {
+      if (dx < -max_shift || dx > max_shift) continue;
+      const float e = eval(dx, dy);
+      if (e < best.err) best = {e, dx, dy};
+    }
+  }
+  return {best.dx, best.dy};
+}
+
+inline float sample_ncc(const std::vector<float>& a0, double an, const float* B, const std::vector<int>& mx,
+                        const std::vector<int>& my, int dx, int dy, int rw, int rh) {
+  const int n = int(mx.size());
+  const int m = n * 3;
+  double mean_b = 0.0;
+  for (int i = 0; i < n; ++i) {
+    const int idx = (std::clamp(my[i] + dy, 0, rh - 1) * rw + std::clamp(mx[i] + dx, 0, rw - 1)) * 3;
+    mean_b += double(B[idx]) + double(B[idx + 1]) + double(B[idx + 2]);
+  }
+  mean_b /= double(m);
+  double dot = 0.0, bn2 = 0.0;
+  for (int i = 0; i < n; ++i) {
+    const int idx = (std::clamp(my[i] + dy, 0, rh - 1) * rw + std::clamp(mx[i] + dx, 0, rw - 1)) * 3;
+    const double b0 = double(B[idx]) - mean_b;
+    const double b1 = double(B[idx + 1]) - mean_b;
+    const double b2 = double(B[idx + 2]) - mean_b;
+    dot += double(a0[i * 3]) * b0 + double(a0[i * 3 + 1]) * b1 + double(a0[i * 3 + 2]) * b2;
+    bn2 += b0 * b0 + b1 * b1 + b2 * b2;
+  }
+  return float(dot / (an * std::sqrt(bn2) + 1e-6));
+}
+
+// Constant-velocity DoG correlation check (Stage B+).
+std::pair<float, float> const_vel_dog_roi(const float* Ds, const float* Dp, const float* Dn, const float* Dc,
+                                          const std::vector<int>& mx, const std::vector<int>& my, int rw, int rh,
+                                          int max_v) {
+  const int n = int(mx.size());
+  const int m = n * 3;
+  if (n < 8) return {-1.f, -1.f};
+  std::vector<float> s0(m), c0(m);
+  double sm = 0.0, cm = 0.0;
+  for (int i = 0; i < n; ++i) {
+    const int idx = (my[i] * rw + mx[i]) * 3;
+    sm += Ds[idx] + Ds[idx + 1] + Ds[idx + 2];
+    cm += Dc[idx] + Dc[idx + 1] + Dc[idx + 2];
+  }
+  sm /= double(m);
+  cm /= double(m);
+  double sn2 = 0.0, cn2 = 0.0;
+  for (int i = 0; i < n; ++i) {
+    const int idx = (my[i] * rw + mx[i]) * 3;
+    for (int k = 0; k < 3; ++k) {
+      const float sv = float(Ds[idx + k] - sm);
+      const float cv = float(Dc[idx + k] - cm);
+      s0[i * 3 + k] = sv;
+      c0[i * 3 + k] = cv;
+      sn2 += double(sv) * sv;
+      cn2 += double(cv) * cv;
+    }
+  }
+  const double sn = std::sqrt(sn2) + 1e-6;
+  const double cn = std::sqrt(cn2) + 1e-6;
+
+  struct VCand {
+    float sc;
+    int vx, vy;
+  };
+  std::vector<VCand> top;
+  for (int vy = -max_v; vy <= max_v; vy += 3) {
+    for (int vx = -max_v; vx <= max_v; vx += 3) {
+      const float np = sample_ncc(s0, sn, Dp, mx, my, -vx, -vy, rw, rh);
+      const float nn = sample_ncc(s0, sn, Dn, mx, my, vx, vy, rw, rh);
+      top.push_back({std::min(np, nn), vx, vy});
+    }
+  }
+  std::partial_sort(top.begin(), top.begin() + std::min<size_t>(2, top.size()), top.end(),
+                    [](const VCand& a, const VCand& b) { return a.sc > b.sc; });
+
+  float best_s = -2.0f, best_c = -2.0f;
+  for (size_t k = 0; k < std::min<size_t>(2, top.size()); ++k) {
+    const int sx = top[k].vx, sy = top[k].vy;
+    for (int vy = std::max(-max_v, sy - 2); vy <= std::min(max_v, sy + 2); ++vy) {
+      for (int vx = std::max(-max_v, sx - 2); vx <= std::min(max_v, sx + 2); ++vx) {
+        const float np = sample_ncc(s0, sn, Dp, mx, my, -vx, -vy, rw, rh);
+        const float nn = sample_ncc(s0, sn, Dn, mx, my, vx, vy, rw, rh);
+        const float sc = std::min(np, nn);
+        if (sc > best_s) {
+          best_s = sc;
+          const float cp = sample_ncc(c0, cn, Dp, mx, my, -vx, -vy, rw, rh);
+          const float cn_ = sample_ncc(c0, cn, Dn, mx, my, vx, vy, rw, rh);
+          best_c = std::min(cp, cn_);
+        }
+      }
+    }
+  }
+  return {best_s, best_c};
+}
+
+}  // namespace
+
+void apply_hf_temporal_guard(Device& device, const Tensor& prev_orig, bool has_prev, const Tensor& curr_orig,
+                             const Tensor& next_orig, bool has_next, Tensor& output, int h, int w,
+                             const Controls& controls) {
+  if (!has_prev || !has_next || !prev_orig.buf || !next_orig.buf || !curr_orig.buf || !output.buf) return;
+  const size_t npix = size_t(h) * w;
+  const size_t nfloats = npix * 3;
+  const size_t bytes = nfloats * sizeof(float);
+
+  // Download float RGB frames (zero copy on CPU backend; fast contiguous transfer on GPU).
+  std::vector<float> f_prv(nfloats), f_cur(nfloats), f_nxt(nfloats), f_cln(nfloats);
+  device.download(f_prv.data(), prev_orig.buf, bytes);
+  device.download(f_cur.data(), curr_orig.buf, bytes);
+  device.download(f_nxt.data(), next_orig.buf, bytes);
+  device.download(f_cln.data(), output.buf, bytes);
+
+  // Map to perceptual [0..1] domain (Cineon Log when extended_range is active, clamped RGB otherwise).
+  std::vector<float> p_prv(nfloats), p_cur(nfloats), p_nxt(nfloats), p_cln(nfloats);
+  std::vector<uint8_t> any_rep(npix, 0);
+  std::vector<float> diff_max(npix, 0.f);
+  const bool hdr = controls.extended_range;
+
+  parallel_for(h, [&](int y0, int y1) {
+    for (int y = y0; y < y1; ++y) {
+      const size_t row = size_t(y) * w;
+      for (int x = 0; x < w; ++x) {
+        const size_t p = row + x;
+        const size_t k = p * 3;
+        float md = 0.f;
+        for (int c = 0; c < 3; ++c) {
+          const float vp = hdr ? linear_to_cineon_unit(f_prv[k + c]) : std::clamp(f_prv[k + c], 0.f, 1.f);
+          const float vc = hdr ? linear_to_cineon_unit(f_cur[k + c]) : std::clamp(f_cur[k + c], 0.f, 1.f);
+          const float vn = hdr ? linear_to_cineon_unit(f_nxt[k + c]) : std::clamp(f_nxt[k + c], 0.f, 1.f);
+          const float vl = hdr ? linear_to_cineon_unit(f_cln[k + c]) : std::clamp(f_cln[k + c], 0.f, 1.f);
+          p_prv[k + c] = vp;
+          p_cur[k + c] = vc;
+          p_nxt[k + c] = vn;
+          p_cln[k + c] = vl;
+          md = std::max(md, std::fabs(vc - vl));
+        }
+        diff_max[p] = md;
+        if (md > 0.015f) any_rep[p] = 1;
+      }
+    }
+  });
+
+  // Fast 8-connected components via union-find over active repaired pixels only.
+  std::vector<int> label(npix, -1);
+  std::vector<int> parent;
+  parent.reserve(4096);
+  auto find_root = [&](int a) {
+    while (parent[a] != a) {
+      parent[a] = parent[parent[a]];
+      a = parent[a];
+    }
+    return a;
+  };
+  auto unite = [&](int a, int b) {
+    a = find_root(a);
+    b = find_root(b);
+    if (a != b) parent[b] = a;
+  };
+
+  for (int y = 0; y < h; ++y) {
+    const size_t row = size_t(y) * w;
+    for (int x = 0; x < w; ++x) {
+      const size_t p = row + x;
+      if (!any_rep[p]) continue;
+      int best = -1;
+      if (x > 0 && label[p - 1] >= 0) best = label[p - 1];
+      if (y > 0) {
+        const size_t up = p - w;
+        for (int dx = -1; dx <= 1; ++dx) {
+          const int nx = x + dx;
+          if (nx >= 0 && nx < w && label[up + dx] >= 0) {
+            const int nl = label[up + dx];
+            if (best < 0)
+              best = nl;
+            else
+              unite(best, nl);
+          }
+        }
+      }
+      if (best < 0) {
+        best = int(parent.size());
+        parent.push_back(best);
+      }
+      label[p] = best;
+    }
+  }
+  if (parent.empty()) return;
+
+  std::vector<int> root_to_cid(parent.size(), -1);
+  std::vector<Comp> comps;
+  for (int y = 0; y < h; ++y) {
+    const size_t row = size_t(y) * w;
+    for (int x = 0; x < w; ++x) {
+      const size_t p = row + x;
+      const int l = label[p];
+      if (l < 0) continue;
+      const int r = find_root(l);
+      int cid = root_to_cid[r];
+      if (cid < 0) {
+        cid = int(comps.size());
+        root_to_cid[r] = cid;
+        comps.emplace_back();
+      }
+      Comp& c = comps[cid];
+      c.x0 = std::min(c.x0, x);
+      c.y0 = std::min(c.y0, y);
+      c.x1 = std::max(c.x1, x);
+      c.y1 = std::max(c.y1, y);
+      c.area++;
+      c.max_d = std::max(c.max_d, diff_max[p]);
+      c.pixels.push_back(int(p));
+    }
+  }
+
+  const float scale = std::max(1.0f, float(w) / 1000.0f);
+  const float sigma = std::min(10.0f, 6.0f * std::sqrt(scale));
+  const int max_shift = std::min(24, int(std::round(16.0f * std::sqrt(scale))));
+  const int min_area = int(std::round(18.0f * scale));
+  const int pad_hf = max_shift + int(std::ceil(sigma * 2.5f)) + 8;
+
+  // Filter qualifying components.
+  std::vector<int> active_cids;
+  active_cids.reserve(comps.size());
+  for (int cid = 0; cid < int(comps.size()); ++cid) {
+    const Comp& c = comps[cid];
+    if (c.area < min_area) continue;
+    const int bw = c.x1 - c.x0 + 1, bh = c.y1 - c.y0 + 1;
+    if (bw > w / 2 && bh > h / 2) continue;
+    const float cx = c.x0 + bw * 0.5f, cy = c.y0 + bh * 0.5f;
+    // Skip extreme film-perforation / sprocket edge strip (within 5% of frame edges).
+    if (cx < w * 0.05f || cx > w * 0.95f || cy < h * 0.05f || cy > h * 0.95f) continue;
+    active_cids.push_back(cid);
+  }
+  if (active_cids.empty()) return;
+
+  // Evaluate qualifying components in parallel (each works on its own tight padded ROI).
+  std::vector<uint8_t> rejected(comps.size(), 0);
+  parallel_for(int(active_cids.size()), [&](int i0, int i1) {
+    std::vector<float> r_prv, r_cur, r_nxt, r_cln;
+    std::vector<float> h_prv, h_cur, h_nxt, h_cln, tmp;
+    std::vector<float> d_prv, d_cur, d_nxt, d_cln, b2;
+    std::vector<uint8_t> loc_m, dil1, dil5;
+    std::vector<int> mx, my, rx, ry;
+
+    for (int idx = i0; idx < i1; ++idx) {
+      const int cid = active_cids[idx];
+      const Comp& c = comps[cid];
+      const int bw = c.x1 - c.x0 + 1, bh = c.y1 - c.y0 + 1;
+      const int need_dog = (c.max_d >= 0.08f && bw < 300 && bh < 300) ? 1 : 0;
+      const int pad = need_dog ? std::max(pad_hf, max_shift + 36) : pad_hf;
+      const int rx0 = c.x0 - pad, ry0 = c.y0 - pad;
+      const int rw = bw + 2 * pad, rh = bh + 2 * pad;
+
+      extract_roi(p_prv.data(), w, h, rx0, ry0, rw, rh, r_prv);
+      extract_roi(p_cur.data(), w, h, rx0, ry0, rw, rh, r_cur);
+      extract_roi(p_nxt.data(), w, h, rx0, ry0, rw, rh, r_nxt);
+      extract_roi(p_cln.data(), w, h, rx0, ry0, rw, rh, r_cln);
+
+      compute_hf_roi(r_cur, rw, rh, sigma, h_cur, tmp);
+      compute_hf_roi(r_cln, rw, rh, sigma, h_cln, tmp);
+
+      mx.clear();
+      my.clear();
+      mx.reserve(c.pixels.size());
+      my.reserve(c.pixels.size());
+      double e_src = 0.0, e_cln = 0.0;
+      for (int p : c.pixels) {
+        const int gx = p % w, gy = p / w;
+        const int lx = gx - rx0, ly = gy - ry0;
+        mx.push_back(lx);
+        my.push_back(ly);
+        const int o = (ly * rw + lx) * 3;
+        e_src += double(h_cur[o]) * h_cur[o] + double(h_cur[o + 1]) * h_cur[o + 1] + double(h_cur[o + 2]) * h_cur[o + 2];
+        e_cln += double(h_cln[o]) * h_cln[o] + double(h_cln[o + 1]) * h_cln[o + 1] + double(h_cln[o + 2]) * h_cln[o + 2];
+      }
+      const double inv_m = 1.0 / double(c.pixels.size() * 3);
+      const float er_hf = float(std::sqrt(e_cln * inv_m) / (std::sqrt(e_src * inv_m) + 1e-4));
+
+      bool rej = false;
+      // Stage B: HF Temporal Verification (cs_hf >= 0.80 && er_hf >= 0.60 && dCorr <= 0.0)
+      if (er_hf >= 0.60f) {
+        compute_hf_roi(r_prv, rw, rh, sigma, h_prv, tmp);
+        compute_hf_roi(r_nxt, rw, rh, sigma, h_nxt, tmp);
+
+        // Local rim mask inside [c.x0-7..c.x1+7, c.y0-7..c.y1+7]
+        const int bx0 = std::max(0, c.x0 - 7), by0 = std::max(0, c.y0 - 7);
+        const int bx1 = std::min(w - 1, c.x1 + 7), by1 = std::min(h - 1, c.y1 + 7);
+        const int lw = bx1 - bx0 + 1, lh = by1 - by0 + 1;
+        loc_m.assign(size_t(lw) * lh, 0);
+        for (int p : c.pixels) loc_m[(p / w - by0) * lw + (p % w - bx0)] = 1;
+
+        auto dilate_rect = [&](const std::vector<uint8_t>& in, std::vector<uint8_t>& out, int rad) {
+          out.assign(size_t(lw) * lh, 0);
+          std::vector<uint8_t> htmp(size_t(lw) * lh, 0);
+          for (int y = 0; y < lh; ++y) {
+            int cnt = 0;
+            for (int x = 0; x <= std::min(rad, lw - 1); ++x) cnt += in[y * lw + x];
+            for (int x = 0; x < lw; ++x) {
+              htmp[y * lw + x] = cnt > 0 ? 1 : 0;
+              if (x + rad + 1 < lw) cnt += in[y * lw + x + rad + 1];
+              if (x - rad >= 0) cnt -= in[y * lw + x - rad];
+            }
+          }
+          for (int x = 0; x < lw; ++x) {
+            int cnt = 0;
+            for (int y = 0; y <= std::min(rad, lh - 1); ++y) cnt += htmp[y * lw + x];
+            for (int y = 0; y < lh; ++y) {
+              out[y * lw + x] = cnt > 0 ? 1 : 0;
+              if (y + rad + 1 < lh) cnt += htmp[(y + rad + 1) * lw + x];
+              if (y - rad >= 0) cnt -= htmp[(y - rad) * lw + x];
+            }
+          }
+        };
+        dilate_rect(loc_m, dil1, 1);
+        dilate_rect(loc_m, dil5, 5);
+        rx.clear();
+        ry.clear();
+        for (int y = 0; y < lh; ++y) {
+          for (int x = 0; x < lw; ++x) {
+            const int li = y * lw + x;
+            if (dil5[li] && !dil1[li] && !any_rep[size_t(by0 + y) * w + (bx0 + x)]) {
+              rx.push_back((bx0 + x) - rx0);
+              ry.push_back((by0 + y) - ry0);
+            }
+          }
+        }
+        if (rx.size() > 96) {
+          const size_t step = rx.size() / 96;
+          std::vector<int> rx2, ry2;
+          for (size_t i = 0; i < rx.size(); i += step) {
+            rx2.push_back(rx[i]);
+            ry2.push_back(ry[i]);
+          }
+          rx.swap(rx2);
+          ry.swap(ry2);
+        }
+        const auto dp = align_rim_roi(h_cur.data(), h_prv.data(), rx, ry, rw, rh, max_shift);
+        const auto dn = align_rim_roi(h_cur.data(), h_nxt.data(), rx, ry, rw, rh, max_shift);
+
+        const int nm = int(mx.size());
+        const int tot3 = nm * 3;
+        double d_cp = 0.0, d_cn = 0.0, d_sp = 0.0, d_sn = 0.0;
+        double ms = 0.0, mc = 0.0, mp = 0.0, mn = 0.0;
+        for (int i = 0; i < nm; ++i) {
+          const int os = (my[i] * rw + mx[i]) * 3;
+          const int op = (std::clamp(my[i] + dp.second, 0, rh - 1) * rw + std::clamp(mx[i] + dp.first, 0, rw - 1)) * 3;
+          const int on = (std::clamp(my[i] + dn.second, 0, rh - 1) * rw + std::clamp(mx[i] + dn.first, 0, rw - 1)) * 3;
+          for (int k = 0; k < 3; ++k) {
+            const double sv = h_cur[os + k], cv = h_cln[os + k], pv = h_prv[op + k], nv = h_nxt[on + k];
+            d_cp += (cv - pv) * (cv - pv);
+            d_cn += (cv - nv) * (cv - nv);
+            d_sp += (sv - pv) * (sv - pv);
+            d_sn += (sv - nv) * (sv - nv);
+            ms += sv;
+            mc += cv;
+            mp += pv;
+            mn += nv;
+          }
+        }
+        const float cs_hf = float((std::sqrt(d_cp / tot3) + std::sqrt(d_cn / tot3)) /
+                                  (std::sqrt(d_sp / tot3) + std::sqrt(d_sn / tot3) + 1e-5));
+        if (cs_hf >= 0.80f) {
+          ms /= tot3;
+          mc /= tot3;
+          mp /= tot3;
+          mn /= tot3;
+          double ss = 0.0, cc = 0.0, pp = 0.0, nn = 0.0;
+          double sp = 0.0, sn = 0.0, cp = 0.0, cn = 0.0;
+          for (int i = 0; i < nm; ++i) {
+            const int os = (my[i] * rw + mx[i]) * 3;
+            const int op = (std::clamp(my[i] + dp.second, 0, rh - 1) * rw + std::clamp(mx[i] + dp.first, 0, rw - 1)) * 3;
+            const int on = (std::clamp(my[i] + dn.second, 0, rh - 1) * rw + std::clamp(mx[i] + dn.first, 0, rw - 1)) * 3;
+            for (int k = 0; k < 3; ++k) {
+              const double sv = h_cur[os + k] - ms, cv = h_cln[os + k] - mc;
+              const double pv = h_prv[op + k] - mp, nv = h_nxt[on + k] - mn;
+              ss += sv * sv;
+              cc += cv * cv;
+              pp += pv * pv;
+              nn += nv * nv;
+              sp += sv * pv;
+              sn += sv * nv;
+              cp += cv * pv;
+              cn += cv * nv;
+            }
+          }
+          const float r_sp = float(sp / (std::sqrt(ss * pp) + 1e-6));
+          const float r_sn = float(sn / (std::sqrt(ss * nn) + 1e-6));
+          const float r_cp = float(cp / (std::sqrt(cc * pp) + 1e-6));
+          const float r_cn = float(cn / (std::sqrt(cc * nn) + 1e-6));
+          // Zero-parameter physical guard: only veto when cleaning made temporal HF correlation equal or worse!
+          if (std::min(r_cp, r_cn) <= std::min(r_sp, r_sn)) rej = true;
+        }
+      }
+
+      // Stage B+: Constant-Velocity Mid-Freq DoG Guard for punched-out moving highlights/features.
+      if (!rej && need_dog) {
+        compute_dog_roi(r_cur, rw, rh, d_cur, b2, tmp);
+        compute_dog_roi(r_cln, rw, rh, d_cln, b2, tmp);
+        compute_dog_roi(r_prv, rw, rh, d_prv, b2, tmp);
+        compute_dog_roi(r_nxt, rw, rh, d_nxt, b2, tmp);
+
+        // Dilate mask by radius 3 (7x7 ellipse) inside component bbox + 4.
+        const int bx0 = std::max(0, c.x0 - 4), by0 = std::max(0, c.y0 - 4);
+        const int bx1 = std::min(w - 1, c.x1 + 4), by1 = std::min(h - 1, c.y1 + 4);
+        const int lw = bx1 - bx0 + 1, lh = by1 - by0 + 1;
+        loc_m.assign(size_t(lw) * lh, 0);
+        for (int p : c.pixels) loc_m[(p / w - by0) * lw + (p % w - bx0)] = 1;
+        std::vector<int> dmx, dmy;
+        for (int y = 0; y < lh; ++y) {
+          for (int x = 0; x < lw; ++x) {
+            bool hit = false;
+            for (int dy = -3; dy <= 3 && !hit; ++dy) {
+              const int yy = y + dy;
+              if (yy < 0 || yy >= lh) continue;
+              for (int dx = -3; dx <= 3; ++dx) {
+                if (dx * dx + dy * dy > 10) continue;
+                const int xx = x + dx;
+                if (xx >= 0 && xx < lw && loc_m[yy * lw + xx]) {
+                  hit = true;
+                  break;
+                }
+              }
+            }
+            if (hit) {
+              dmx.push_back((bx0 + x) - rx0);
+              dmy.push_back((by0 + y) - ry0);
+            }
+          }
+        }
+        if (dmx.size() > 192) {
+          const size_t step = dmx.size() / 192;
+          std::vector<int> x2, y2;
+          for (size_t i = 0; i < dmx.size(); i += step) {
+            x2.push_back(dmx[i]);
+            y2.push_back(dmy[i]);
+          }
+          dmx.swap(x2);
+          dmy.swap(y2);
+        }
+        const auto [src_ncc, cln_ncc] =
+            const_vel_dog_roi(d_cur.data(), d_prv.data(), d_nxt.data(), d_cln.data(), dmx, dmy, rw, rh, max_shift);
+        if (src_ncc >= 0.78f && (src_ncc - cln_ncc) >= 0.35f) rej = true;
+      }
+
+      if (rej) rejected[cid] = 1;
+    }
+  });
+
+  // Check if anything was rejected; if not, zero writes!
+  bool any_rej = false;
+  for (uint8_t r : rejected)
+    if (r) {
+      any_rej = true;
+      break;
+    }
+  if (!any_rej) return;
+
+  // Build feathered restoration mask (3-pass radius-1 box blur ~ sigma 1.4) and blend back to exact original.
+  std::vector<float> rmask(npix, 0.f), ralpha(npix, 0.f), rtmp(npix, 0.f);
+  for (int cid : active_cids) {
+    if (!rejected[cid]) continue;
+    for (int p : comps[cid].pixels) rmask[p] = 1.f;
+  }
+  box_blur_1ch(rmask.data(), ralpha.data(), rtmp.data(), h, w, 1);
+  box_blur_1ch(ralpha.data(), rmask.data(), rtmp.data(), h, w, 1);
+  box_blur_1ch(rmask.data(), ralpha.data(), rtmp.data(), h, w, 1);
+
+  parallel_for(h, [&](int y0, int y1) {
+    for (int y = y0; y < y1; ++y) {
+      const size_t row = size_t(y) * w;
+      for (int x = 0; x < w; ++x) {
+        const size_t p = row + x;
+        const float a = std::clamp(ralpha[p] * 1.4f, 0.f, 1.f);
+        if (a <= 0.f) continue;
+        const size_t k = p * 3;
+        if (a >= 1.f) {
+          f_cln[k] = f_cur[k];
+          f_cln[k + 1] = f_cur[k + 1];
+          f_cln[k + 2] = f_cur[k + 2];
+        } else {
+          const float ia = 1.f - a;
+          f_cln[k] = f_cln[k] * ia + f_cur[k] * a;
+          f_cln[k + 1] = f_cln[k + 1] * ia + f_cur[k + 1] * a;
+          f_cln[k + 2] = f_cln[k + 2] * ia + f_cur[k + 2] * a;
+        }
+      }
+    }
+  });
+
+  device.upload(output.buf, f_cln.data(), bytes);
+}
+
+}  // namespace adr

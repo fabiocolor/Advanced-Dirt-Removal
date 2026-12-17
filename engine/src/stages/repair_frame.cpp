@@ -43,7 +43,7 @@ FloatRepair repair_float_frame(Device& device, const Tensor& current_features,
                                const std::vector<Tensor>& reference_features, const std::vector<Tensor>& refined,
                                const std::vector<int>& reference_offsets, const FrameDetection& detection,
                                const Prepared& current, const std::vector<const Prepared*>& references,
-                               const Controls& controls) {
+                               const Controls& controls, const Tensor* active_blocks) {
   require(current_features.dtype == DType::f32 && current_features.shape.size() == 3 && current_features.dim(0) == 3,
           "repair_float_frame: expected three float32 feature planes");
   const int count = int(reference_offsets.size());
@@ -68,7 +68,69 @@ FloatRepair repair_float_frame(Device& device, const Tensor& current_features,
   const std::pair<float, float> weights = controls.spread_weights(count);
   FloatRepair out;
   Tensor spread;
-  if (controls.mode == 1) {
+  // Fast bit-exact path: when refinement's finest-level active block grid is
+  // provided alongside detection.combined, unchanged blocks reuse detect_frame's
+  // residual and spread directly without re-warping the full frame.
+  const bool can_recombine =
+      active_blocks && active_blocks->buf && detection.combined.centered_residual.buf &&
+      detection.combined.temporal_spread.buf && count > 0 &&
+      [&] {
+        const int blk = repair_vector_block(h, w, refined[0]);
+        if (active_blocks->dim(0) != (h + blk - 1) / blk || active_blocks->dim(1) != (w + blk - 1) / blk) return false;
+        for (int k = 1; k < count; ++k)
+          if (repair_vector_block(h, w, refined[k]) != blk) return false;
+        return true;
+      }();
+  if (can_recombine) {
+    const bool rgb = controls.mode == 1;
+    const int nchan = rgb ? 3 : 1;
+    const Tensor& cur_img = rgb ? current.rgb_planes : current.planes;
+    const int blk = repair_vector_block(h, w, refined[0]);
+    const int gw = (w + blk - 1) / blk;
+    const std::vector<int64_t> shape = rgb ? std::vector<int64_t>{3, h, w} : std::vector<int64_t>{h, w};
+    Tensor res_all = empty(device, DType::u8, shape);
+    Tensor spr_all = empty(device, DType::u8, shape);
+    const Buffer* ref_img[4];
+    const Buffer* ref_vec[4];
+    for (int i = 0; i < 4; ++i) {
+      if (i < count) {
+        const int k = combine_order[i];
+        ref_img[i] = (rgb ? references[k]->rgb_planes : references[k]->planes).b();
+        ref_vec[i] = refined[k].b();
+      } else {
+        ref_img[i] = cur_img.b();
+        ref_vec[i] = refined[0].b();
+      }
+    }
+    RepairRecombineParams rp{h, w, gw, blk, count, nchan, 3, weights.first, weights.second};
+    device.launch("repair_recombine_active", Dim3{w, h, nchan}, kGroup2,
+                  {cur_img.b(), ref_img[0], ref_img[1], ref_img[2], ref_img[3], ref_vec[0], ref_vec[1], ref_vec[2],
+                   ref_vec[3], active_blocks->b(), detection.combined.centered_residual.b(),
+                   detection.combined.temporal_spread.b(), res_all.b(), spr_all.b()},
+                  rp);
+    if (rgb) {
+      Tensor spreads[3], masks[3];
+      for (int c = 0; c < 3; ++c) {
+        Tensor noise = select0(device, detection.noise.noise, c);
+        Tensor mean = select0(device, detection.noise.trimmed_mean, c);
+        Tensor lnoise = detection.noise.local_noise.buf ? select0(device, detection.noise.local_noise, c) : Tensor();
+        masks[c] = build_repair_mask(device, select0(device, res_all, c), noise, count, controls,
+                                     lnoise.buf ? &lnoise : nullptr);
+        spreads[c] = condition_repair_spread(device, select0(device, spr_all, c), &mean, count);
+      }
+      spread = empty(device, DType::u8, {h, w});
+      out.repair_mask = empty(device, DType::u8, {h, w});
+      SizeParams p{h * w};
+      device.launch("repair_rgb_masks", grid1(size_t(h) * w), kGroup1,
+                    {spreads[0].b(), spreads[1].b(), spreads[2].b(), masks[0].b(), masks[1].b(), masks[2].b(),
+                     spread.b(), out.repair_mask.b()},
+                    p);
+    } else {
+      spread = condition_repair_spread(device, spr_all, &detection.noise.trimmed_mean, count);
+      out.repair_mask = build_repair_mask(device, res_all, detection.noise.noise, count, controls,
+                                          detection.noise.local_noise.buf ? &detection.noise.local_noise : nullptr);
+    }
+  } else if (controls.mode == 1) {
     Tensor spreads[3], masks[3];
     for (int c = 0; c < 3; ++c) {
       std::vector<Tensor> aligned;
@@ -77,7 +139,9 @@ FloatRepair repair_float_frame(Device& device, const Tensor& current_features,
           combine_bytes(device, channel_plane(device, current.rgb_planes, c), aligned, weights.first, weights.second);
       Tensor noise = select0(device, detection.noise.noise, c);
       Tensor mean = select0(device, detection.noise.trimmed_mean, c);
-      masks[c] = build_repair_mask(device, combined.centered_residual, noise, count, controls);
+      Tensor lnoise = detection.noise.local_noise.buf ? select0(device, detection.noise.local_noise, c) : Tensor();
+      masks[c] = build_repair_mask(device, combined.centered_residual, noise, count, controls,
+                                   lnoise.buf ? &lnoise : nullptr);
       spreads[c] = condition_repair_spread(device, combined.temporal_spread, &mean, count);
     }
     spread = empty(device, DType::u8, {h, w});
@@ -93,7 +157,8 @@ FloatRepair repair_float_frame(Device& device, const Tensor& current_features,
     TemporalCombine combined =
         combine_bytes(device, channel_plane(device, current.planes, 0), aligned, weights.first, weights.second);
     spread = condition_repair_spread(device, combined.temporal_spread, &detection.noise.trimmed_mean, count);
-    out.repair_mask = build_repair_mask(device, combined.centered_residual, detection.noise.noise, count, controls);
+    out.repair_mask = build_repair_mask(device, combined.centered_residual, detection.noise.noise, count, controls,
+                                        detection.noise.local_noise.buf ? &detection.noise.local_noise : nullptr);
   }
   out.preservation_mask = preservation_mask(device, spread, count, controls);
 

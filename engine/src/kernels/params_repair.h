@@ -47,4 +47,12 @@ typedef struct {
   int channels;
 } RepairChannelParams;
 
+/* Fused active-block byte compensation and temporal combine for repair_float_frame.
+ * Blocks with active[by * gw + bx] == 0 copy orig_residual / orig_spread directly. */
+typedef struct {
+  int h, w, gw, block;
+  int count, nchan, cstride;
+  float third, fourth;
+} RepairRecombineParams;
+
 #endif

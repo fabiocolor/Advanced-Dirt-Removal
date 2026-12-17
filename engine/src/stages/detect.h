@@ -29,6 +29,7 @@ struct NoiseAnalysis {
   Tensor lut;           // uint8 {256} (RGB mode: {3,256})
   Tensor divisor;       // int32 {} (RGB mode: {3})
   Tensor rounding;      // int32 {} (RGB mode: {3})
+  Tensor local_noise;   // optional float32 {rows,cols} or {3,rows,cols}
 };
 struct DetectionRefinement {
   Tensor residual;    // (H,W) uint8, RGB mode (3,H,W)
@@ -58,7 +59,7 @@ FrameDetection detect_frame(Device& device, const Prepared& current, const std::
 Tensor condition_repair_spread(Device& device, const Tensor& spread, const Tensor* noise_mean, int valid_references);
 // build_repair_mask -> repair mask (H,W) uint8; noise is the detection noise {}.
 Tensor build_repair_mask(Device& device, const Tensor& centered_residual, const Tensor& noise, int valid_references,
-                         const Controls& controls);
+                         const Controls& controls, const Tensor* local_noise = nullptr);
 // excluded_regions(mask, maximum_area): 255 for
 // 8-connected components outside [1, maximum_area].
 Tensor excluded_regions(Device& device, const Tensor& mask, int maximum_area);

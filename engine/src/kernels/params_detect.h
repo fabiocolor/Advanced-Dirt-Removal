@@ -68,4 +68,25 @@ typedef struct {
   int base_low, base_high;
 } DetectContrastParams;
 
+/* 8x8 local noise block map (dirt-immune min(|base-cur|, 0.866*|r0-r1|)). */
+typedef struct {
+  int h, w, rows, cols;
+  int cstride, c0, nchan, has_refs;
+} DetectLocalBlocksParams;
+
+/* 5x5 block percentile filter -> local noise plane (float). */
+typedef struct {
+  int rows, cols, nchan, mode1;
+  int rank;   /* sorted index in [0,24], e.g. 10 = 40th percentile */
+  float gain; /* scale on local mean before piecewise curve (1.0 = exact) */
+} DetectLocalFilterParams;
+
+/* Per-pixel weighted residual with spatially varying local noise map. */
+typedef struct {
+  int h, w, rows, cols;
+  int window, center, nchan, lo, hi, mode;
+  int remove_dark, remove_light, blend;
+  float multiplier, scale, value;
+} DetectWeightedLocalParams;
+
 #endif

@@ -28,10 +28,18 @@ DEVICE_FN int motion_bound_offset(int pos, int disp, int r) {
   return low < 0 ? -adr_maxi(low, -r) : 0;
 }
 
-/* Absolute differences of four packed bytes as two 16-bit lane pairs:
- * lane = 256 + a - b, folded to |a - b| without crossing lanes. The result
- * holds |a0-b0|+|a1-b1| in bits 0..15 and |a2-b2|+|a3-b3| in bits 16..31;
- * up to 128 results may be accumulated before folding. */
+/* Absolute differences of four packed bytes.
+ * CUDA (SM >= 7.5): single PTX vabsdiff4 instruction.
+ * OpenCL / Metal / CPU: branchless two 16-bit lane pairs (up to 128 terms before folding). */
+#if defined(ADR_CUDA)
+DEVICE_FN uint motion_absdiff_lanes(uint a, uint b) {
+  uint r;
+  asm("vabsdiff4.u32.u32.u32.add %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(0u));
+  return r;
+}
+
+DEVICE_FN int motion_fold(uint lanes) { return (int)lanes; }
+#else
 DEVICE_FN uint motion_absdiff_lanes(uint a, uint b) {
   const uint m = 0x00ff00ffu;
   const uint dl = ((a & m) | 0x01000100u) - (b & m);
@@ -41,6 +49,7 @@ DEVICE_FN uint motion_absdiff_lanes(uint a, uint b) {
 }
 
 DEVICE_FN int motion_fold(uint lanes) { return (int)((lanes & 0xffffu) + (lanes >> 16)); }
+#endif
 
 /* Sum of absolute differences of four packed bytes. */
 DEVICE_FN int motion_sad4(uint a, uint b) { return motion_fold(motion_absdiff_lanes(a, b)); }

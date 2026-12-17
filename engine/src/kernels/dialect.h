@@ -35,6 +35,7 @@ using namespace metal;
 #define GROUP_Z int(adr_grp.z)
 #define LSIZE_X int(adr_lsz.x)
 #define BARRIER threadgroup_barrier(mem_flags::mem_threadgroup)
+#define ADR_TILE_SYNC threadgroup_barrier(mem_flags::mem_threadgroup)
 #define GBARRIER threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup)
 #define ATOMIC_INT atomic_int
 #define ATOMIC_ADD(ptr, value) atomic_fetch_add_explicit((ptr), (value), memory_order_relaxed)
@@ -66,6 +67,7 @@ using namespace metal;
 #define GROUP_Z int(blockIdx.z)
 #define LSIZE_X int(blockDim.x)
 #define BARRIER __syncthreads()
+#define ADR_TILE_SYNC __syncthreads()
 #define GBARRIER __syncthreads()
 #define ATOMIC_INT int
 #define ATOMIC_ADD(ptr, value) atomicAdd((ptr), (value))
@@ -103,6 +105,7 @@ DEVICE_FN float clamp(float v, float lo, float hi) { return fminf(fmaxf(v, lo), 
 #define GROUP_Z ((int)get_group_id(2))
 #define LSIZE_X ((int)get_local_size(0))
 #define BARRIER barrier(CLK_LOCAL_MEM_FENCE)
+#define ADR_TILE_SYNC barrier(CLK_LOCAL_MEM_FENCE)
 #define GBARRIER barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE)
 #define ATOMIC_INT int
 #define ATOMIC_ADD(ptr, value) atomic_add((ptr), (value))
@@ -119,7 +122,11 @@ DEVICE_FN float clamp(float v, float lo, float hi) { return fminf(fmaxf(v, lo), 
 /* Compiled as C++ inside namespace adr::cpu_kernels (src/gpu/cpu_kernels.cpp),
  * which includes <cmath> and gpu/cpu_runtime.h first. */
 #define KERNEL static
-#define DEVICE_FN static inline
+#if defined(_MSC_VER)
+#define DEVICE_FN static __forceinline
+#else
+#define DEVICE_FN static inline __attribute__((always_inline))
+#endif
 #define GLOBAL
 #define LOCAL static thread_local
 #define LPTR

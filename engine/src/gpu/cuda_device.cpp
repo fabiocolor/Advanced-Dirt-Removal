@@ -34,7 +34,11 @@ typedef struct CUctx_st* CUcontext;
 typedef struct CUmod_st* CUmodule;
 typedef struct CUfunc_st* CUfunction;
 typedef struct CUstream_st* CUstream;
+typedef struct CUevent_st* CUevent;
 constexpr unsigned CU_STREAM_NON_BLOCKING = 1;
+constexpr unsigned CU_EVENT_DISABLE_TIMING = 2;
+constexpr unsigned CU_MEMHOSTALLOC_PORTABLE = 1;
+constexpr size_t kPinnedThreshold = 65536;
 
 struct Api {
   CUresult(ADR_CU_API* Init)(unsigned);
@@ -47,8 +51,14 @@ struct Api {
   CUresult(ADR_CU_API* StreamCreate)(CUstream*, unsigned);
   CUresult(ADR_CU_API* StreamDestroy)(CUstream);
   CUresult(ADR_CU_API* StreamSynchronize)(CUstream);
+  CUresult(ADR_CU_API* EventCreate)(CUevent*, unsigned);
+  CUresult(ADR_CU_API* EventDestroy)(CUevent);
+  CUresult(ADR_CU_API* EventRecord)(CUevent, CUstream);
+  CUresult(ADR_CU_API* EventSynchronize)(CUevent);
   CUresult(ADR_CU_API* MemAlloc)(CUdeviceptr*, size_t);
   CUresult(ADR_CU_API* MemFree)(CUdeviceptr);
+  CUresult(ADR_CU_API* MemHostAlloc)(void**, size_t, unsigned);
+  CUresult(ADR_CU_API* MemFreeHost)(void*);
   CUresult(ADR_CU_API* MemcpyHtoDAsync)(CUdeviceptr, const void*, size_t, CUstream);
   CUresult(ADR_CU_API* MemcpyDtoHAsync)(void*, CUdeviceptr, size_t, CUstream);
   CUresult(ADR_CU_API* MemcpyDtoDAsync)(CUdeviceptr, CUdeviceptr, size_t, CUstream);
@@ -94,8 +104,14 @@ const Api& api() {
   bind(table.StreamCreate, "cuStreamCreate");
   bind(table.StreamDestroy, "cuStreamDestroy_v2");
   bind(table.StreamSynchronize, "cuStreamSynchronize");
+  bind(table.EventCreate, "cuEventCreate");
+  bind(table.EventDestroy, "cuEventDestroy_v2");
+  bind(table.EventRecord, "cuEventRecord");
+  bind(table.EventSynchronize, "cuEventSynchronize");
   bind(table.MemAlloc, "cuMemAlloc_v2");
   bind(table.MemFree, "cuMemFree_v2");
+  bind(table.MemHostAlloc, "cuMemHostAlloc");
+  bind(table.MemFreeHost, "cuMemFreeHost");
   bind(table.MemcpyHtoDAsync, "cuMemcpyHtoDAsync_v2");
   bind(table.MemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2");
   bind(table.MemcpyDtoDAsync, "cuMemcpyDtoDAsync_v2");
@@ -138,6 +154,7 @@ class CudaDevice final : public Device {
     check(cu.DevicePrimaryCtxRetain(&context_, device_), "context");
     current();
     check(cu.StreamCreate(&stream_, CU_STREAM_NON_BLOCKING), "stream creation");
+    check(cu.EventCreate(&upload_event_, CU_EVENT_DISABLE_TIMING), "event creation");
     check(cu.ModuleLoadData(&module_, cuda_fatbin()), "kernel module load");
   }
 
@@ -149,6 +166,8 @@ class CudaDevice final : public Device {
     current();
     release_resources();
     const Api& cu = api();
+    if (pinned_) cu.MemFreeHost(pinned_);
+    if (upload_event_) cu.EventDestroy(upload_event_);
     if (module_) cu.ModuleUnload(module_);
     if (stream_) cu.StreamDestroy(stream_);
     cu.DevicePrimaryCtxRelease(device_);
@@ -161,6 +180,17 @@ class CudaDevice final : public Device {
   void upload(const Buffer& dst, const void* src, size_t bytes, size_t offset) override {
     if (!bytes) return;
     current();
+    if (bytes >= kPinnedThreshold && ensure_pinned(bytes)) {
+      if (upload_pending_) {
+        check(api().EventSynchronize(upload_event_), "upload sync");
+        upload_pending_ = false;
+      }
+      std::memcpy(pinned_, src, bytes);
+      check(api().MemcpyHtoDAsync(ptr(dst) + offset, pinned_, bytes, stream_), "upload");
+      check(api().EventRecord(upload_event_, stream_), "upload event");
+      upload_pending_ = true;
+      return;
+    }
     // Pageable source: the driver stages the copy before returning, and the
     // stream orders it after earlier readers of a recycled destination.
     check(api().MemcpyHtoDAsync(ptr(dst) + offset, src, bytes, stream_), "upload");
@@ -169,8 +199,17 @@ class CudaDevice final : public Device {
   void download(void* dst, const Buffer& src, size_t bytes, size_t offset) override {
     if (!bytes) return;
     current();
+    if (bytes >= kPinnedThreshold && ensure_pinned(bytes)) {
+      // Stream order guarantees any earlier HtoD from pinned_ finishes first.
+      check(api().MemcpyDtoHAsync(pinned_, ptr(src) + offset, bytes, stream_), "download");
+      check(api().StreamSynchronize(stream_), "download");
+      upload_pending_ = false;
+      std::memcpy(dst, pinned_, bytes);
+      return;
+    }
     check(api().MemcpyDtoHAsync(dst, ptr(src) + offset, bytes, stream_), "download");
     check(api().StreamSynchronize(stream_), "download");
+    upload_pending_ = false;
   }
 
   void fill(const Buffer& dst, uint8_t value, size_t bytes, size_t offset) override {
@@ -235,13 +274,35 @@ class CudaDevice final : public Device {
   }
 
  private:
+  bool ensure_pinned(size_t bytes) {
+    if (bytes <= pinned_bytes_) return true;
+    const Api& cu = api();
+    if (pinned_) {
+      if (upload_pending_) {
+        cu.EventSynchronize(upload_event_);
+        upload_pending_ = false;
+      }
+      cu.MemFreeHost(pinned_);
+      pinned_ = nullptr;
+      pinned_bytes_ = 0;
+    }
+    void* p = nullptr;
+    if (cu.MemHostAlloc(&p, bytes, CU_MEMHOSTALLOC_PORTABLE) != 0) return false;
+    pinned_ = p;
+    pinned_bytes_ = bytes;
+    return true;
+  }
   static CUdeviceptr ptr(const Buffer& b) { return static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(b.native())); }
   void current() { api().CtxSetCurrent(context_); }
 
   CUdevice device_ = 0;
   CUcontext context_ = nullptr;
   CUstream stream_ = nullptr;
+  CUevent upload_event_ = nullptr;
   CUmodule module_ = nullptr;
+  void* pinned_ = nullptr;
+  size_t pinned_bytes_ = 0;
+  bool upload_pending_ = false;
   std::string name_;
 };
 
