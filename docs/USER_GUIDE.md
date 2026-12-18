@@ -107,51 +107,67 @@ The first control. Pick what the values entering the effect are:
 
 ## Cleaning controls
 
-In three groups: on the **Cleaning** page in hosts that show pages, and under
-**Automatic cleaning** in Resolve. Start with the defaults. If real detail is being removed, lower **Sensitivity** or raise
-**Motion guard**. If dirt remains, raise **Sensitivity** or try **Analyse: RGB**.
+The inspector starts with **Input encoding**, **View**, and a short **Cleaning**
+group holding the four controls used on almost every shot. Rarely changed expert
+options live in **Advanced cleaning** (collapsed by default).
+
+Start with the defaults. If real detail is being removed, turn on **Detail guard
+(high frequency)**, lower **Sensitivity**, or raise **Motion guard**. If dirt
+remains, raise **Sensitivity** or switch **Analyse** to **RGB**.
 
 | Control | Default | What it does |
 | --- | --- | --- |
-| **Detection** | | |
+| **Cleaning** | | |
+| Sensitivity | 0.75 | How aggressively temporary spots are treated as dirt (0 to 1). Raise if dirt remains; lower if real detail is touched. |
+| Motion guard | 0.25 | Protect moving detail from being mistaken for dirt (0 to 1). Higher protects more and cleans less in motion. |
+| Detail guard (high frequency) | off | Fast automatic detail protection: checks repaired spots in high frequency against the previous and next frames of the same shot and puts back real grain, edges and highlights. Works live with no pre-calculation. Leave off on stain-damaged colour negative, where it can give back one-frame colour stains. Off renders exactly as before. |
 | Analyse | Luma | Luma finds spots in brightness; RGB also finds spots that differ only in colour. |
+| **Advanced cleaning** | | |
 | Remove dark spots | on | Repair spots darker than their surroundings (dust on a print, emulsion specks). |
 | Remove light spots | on | Repair spots brighter than their surroundings (dirt on a negative, scratches through to the base). |
-| Sensitivity | 0.75 | How readily a temporary change is treated as dirt (0 to 1). Higher finds fainter spots and risks repairing real detail. |
+| Repair amount | 1.0 | How strongly detected spots are replaced from neighbouring frames (0 to 2). |
+| Blend repairs | on | Soften the edges of repairs so they blend with grain. |
+| Blend amount | 0.5 | How much repair edges are softened (0 to 1). |
 | Extra sensitivity | off | For heavily damaged material: drops detail preservation wherever enough neighbouring frames agree. Can remove real detail. |
 | Analysis detail | 0.5 | Balance of fine against coarse analysis when separating dirt from grain and noise (0 to 1). |
 | Limit spot size | off | Ignore spots larger than Largest spot. |
 | Largest spot (px) | 25 | Largest spot diameter repaired when Limit spot size is on (1 to 256). |
-| Extended-range input | off | Analyse values below 0 or above 1 (scene-referred material) instead of the normal display range. Cineon log turns this on automatically. |
-| **Processing** | | |
-| Repair amount | 1.0 | How strongly detected spots are replaced from neighbouring frames (0 to 2). |
-| Blend repairs | on | Soften the edges of repairs so they blend with grain. |
-| Blend amount | 0.5 | How much repair edges are softened (0 to 1). |
-| **Safeguards** | | |
-| Motion guard | 0.25 | Protect moving detail from being mistaken for dirt (0 to 1). Higher protects more and cleans less in motion. |
 | Shot changes | Guard | Frames from another shot are never used for repair. Off: no extra care. Guard: repair frames next to a shot change more cautiously. Skip: leave frames next to a shot change unrepaired. |
 | Shot-change guard | 0.75 | How cautious Guard is next to a shot change (0 to 1). |
 | Flash guard | off | Leave frames detected as single-frame flashes unrepaired. |
-| Detail guard | off | Give back repaired spots that were real moving detail (grain, edges, highlights). Each repaired spot is checked against the previous and next frames of the same shot; the first and last frame of a shot are not checked. Leave off on stain-damaged colour negative, where it can give back one-frame colour stains. Off renders exactly as before. |
+| Extended-range input | off | Analyse values below 0 or above 1 (scene-referred material) instead of the normal display range. Cineon log turns this on automatically. |
 
 Changing any cleaning control or the input encoding starts the analysis of the
-shot again, and auto recovery calculates a new matte for the new settings.
+shot again, and **Auto recovery (AI)** calculates a new matte for the new settings.
 
 ## Recovery
 
 Automatic repair sometimes removes things that belong to the picture: a
-fast-moving hand, a spark, a highlight. Recovery puts the original back there.
-In Resolve, **Method** is in the **Paint** group and the other controls are in
-**Automatic cleaning → Auto recovery**. Other hosts keep them all in
-**Recovery**:
+fast-moving hand, a spark, a highlight. There are three ways to protect or put
+back real picture detail:
+
+- **Detail guard (high frequency)** (in **Cleaning**): instant, automatic
+  high-frequency check against the neighbouring frames. No pre-calculation and
+  no matte files; works live during playback. Leave off on stain-damaged colour
+  negative.
+- **Auto recovery (AI)** (in **Auto recovery (AI)**): a trained neural network
+  inspects every repaired spot and saves an editable matte for the shot, with a
+  **Confidence** slider and optional **Dirt check**. Slower than Detail guard,
+  and can be used instead of or alongside it.
+- **Manual Paint / Mask input**: paint directly in the viewer (Resolve) or
+  connect a mask to give the original back (**Recovery**) or repair only
+  painted spots (**Spanish dirt removal**).
+
+In Resolve, **Method** is in the **Paint** group and the AI controls are in
+**Auto recovery (AI)**. Other hosts keep them together in **Auto recovery (AI)**:
 
 | Control | Default | What it does |
 | --- | --- | --- |
 | Method (Mode in other hosts) | Recovery | How painting and the Mask input are used: **Recovery** or **Spanish dirt removal** (below). |
-| Calculate recovery | button | Calculates the auto-recovery matte for the whole shot now and turns Auto recovery on. |
-| Auto recovery | Off | On: give back repaired spots the model judges to be real picture detail. |
-| Dirt check | Off | On: keep the repair on one-frame dirt (blobs, hairs, fibres, specks) that auto recovery would otherwise give back ([below](#auto-recovery)). |
-| Confidence | 0.50 | Give back only spots the model is at least this sure about (0.20 to 0.99). Higher gives back less. If real picture is being removed, lower it; if dirt comes back, raise it. |
+| Auto recovery (AI) | Off | On: give back repaired spots the trained model judges to be real picture detail. |
+| Dirt check | Off | On: keep the repair on one-frame dirt (blobs, hairs, fibres, specks) that Auto recovery (AI) would otherwise give back ([below](#auto-recovery)). |
+| Confidence | 0.50 | Give back only spots the AI model is at least this sure about (0.20 to 0.99). Higher gives back less. If real picture is being removed, lower it; if dirt comes back, raise it. |
+| Calculate recovery | button | Calculates the auto-recovery matte for the whole shot now and turns Auto recovery (AI) on. |
 | Matte folder | empty | Where calculated mattes are stored. Empty: the user's application data folder (below). |
 
 ### Painting in Resolve
