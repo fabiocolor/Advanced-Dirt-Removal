@@ -13,6 +13,8 @@
 #include <cmath>
 #include <future>
 #include <atomic>
+#include <condition_variable>
+#include <functional>
 #include <thread>
 #include <cstdint>
 #include <cstdio>
@@ -289,27 +291,28 @@ struct Control {const char*name;const char*label;bool boolean;double initial,max
 const char*const analyseChoices[]={"Luma","RGB"};
 const char*const shotChoices[]={"Off","Guard","Skip"};
 // UI order and groups. Names are stable identifiers saved in host projects; labels may change.
+// Core everyday controls sit in "cleaning_group"; expert tuning sits in "advanced_cleaning_group".
 struct Group {const char*name;const char*label;};
-const Group groups[]={{"detection","Detection"},{"processing","Processing"},{"safeguards","Safeguards"}};
+[[maybe_unused]] const Group groups[]={{"cleaning_group","Cleaning"},{"advanced_cleaning_group","Advanced cleaning"}};
 const Control controls[]={
  {"enabled","Enabled",true,1,1,0,nullptr,false,"Off passes the source through unchanged.",nullptr},
- {"analyse","Analyse",false,0,1,0,analyseChoices,true,"Luma finds spots in brightness; RGB also finds spots that differ only in colour.","detection"},
- {"remove_dark","Remove dark spots",true,1,1,0,nullptr,false,"Repair spots darker than their surroundings (dust on a print, emulsion specks).","detection"},
- {"remove_light","Remove light spots",true,1,1,0,nullptr,false,"Repair spots brighter than their surroundings (dirt on a negative, scratches through to the base).","detection"},
- {"sensitivity","Sensitivity",false,.75,1,0,nullptr,false,"How readily a temporary change is treated as dirt. Higher finds fainter spots and risks repairing real detail.","detection"},
- {"extra_sensitivity","Extra sensitivity",true,0,1,0,nullptr,false,"For heavily damaged material: drop detail preservation wherever enough neighbouring frames agree. Can remove real detail.","detection"},
- {"analysis_detail","Analysis detail",false,.5,1,0,nullptr,false,"Balance of fine versus coarse analysis when separating dirt from grain and noise.","detection"},
- {"limit_spot_size","Limit spot size",true,0,1,0,nullptr,false,"Ignore spots larger than Largest spot.","detection"},
- {"largest_spot","Largest spot (px)",false,25,256,1,nullptr,true,"Largest spot diameter repaired when Limit spot size is on.","detection"},
- {"extended_range","Extended-range input",true,0,1,0,nullptr,false,"Analyse values below 0 or above 1 (scene-referred or log-to-linear material) instead of the normal display range.","detection"},
- {"repair_amount","Repair amount",false,1,2,0,nullptr,false,"How strongly detected spots are replaced from neighbouring frames.","processing"},
- {"blend_repairs","Blend repairs",true,1,1,0,nullptr,false,"Soften the edges of repairs so they blend with grain.","processing"},
- {"blend_amount","Blend amount",false,.5,1,0,nullptr,false,"How much repair edges are softened.","processing"},
- {"motion_guard","Motion guard",false,.25,1,0,nullptr,false,"Protect moving detail from being mistaken for dirt. Higher protects more and cleans less in motion.","safeguards"},
- {"shot_changes","Shot changes",false,1,2,0,shotChoices,true,"Frames from another shot are never used for repair. Off: no extra care. Guard: repair frames next to a shot change more cautiously. Skip: leave frames next to a shot change unrepaired.","safeguards"},
- {"shot_guard","Shot-change guard",false,.75,1,0,nullptr,false,"How cautious Guard is next to a shot change.","safeguards"},
- {"flash_guard","Flash guard",true,0,1,0,nullptr,false,"Leave frames detected as single-frame flashes unrepaired.","safeguards"},
- {"detail_guard","Detail guard",true,0,1,0,nullptr,false,"Give back repaired spots that were real moving detail (grain, edges, highlights), checked against the frames before and after. Leave off on stain-damaged colour negative.","safeguards"}};
+ {"analyse","Analyse",false,0,1,0,analyseChoices,true,"Luma finds spots in brightness; RGB also finds spots that differ only in colour.","cleaning_group"},
+ {"remove_dark","Remove dark spots",true,1,1,0,nullptr,false,"Repair spots darker than their surroundings (dust on a print, emulsion specks).","advanced_cleaning_group"},
+ {"remove_light","Remove light spots",true,1,1,0,nullptr,false,"Repair spots brighter than their surroundings (dirt on a negative, scratches through to the base).","advanced_cleaning_group"},
+ {"sensitivity","Sensitivity",false,.75,1,0,nullptr,false,"How aggressively temporary spots are treated as dirt. Raise if dirt remains; lower if real detail is touched.","cleaning_group"},
+ {"extra_sensitivity","Extra sensitivity",true,0,1,0,nullptr,false,"For heavily damaged material: drop detail preservation wherever enough neighbouring frames agree. Can remove real detail.","advanced_cleaning_group"},
+ {"analysis_detail","Analysis detail",false,.5,1,0,nullptr,false,"Balance of fine versus coarse analysis when separating dirt from grain and noise.","advanced_cleaning_group"},
+ {"limit_spot_size","Limit spot size",true,0,1,0,nullptr,false,"Ignore spots larger than Largest spot.","advanced_cleaning_group"},
+ {"largest_spot","Largest spot (px)",false,25,256,1,nullptr,true,"Largest spot diameter repaired when Limit spot size is on.","advanced_cleaning_group"},
+ {"extended_range","Extended-range input",true,0,1,0,nullptr,false,"Analyse values below 0 or above 1 (scene-referred or log-to-linear material) instead of the normal display range.","advanced_cleaning_group"},
+ {"repair_amount","Repair amount",false,1,2,0,nullptr,false,"How strongly detected spots are replaced from neighbouring frames.","advanced_cleaning_group"},
+ {"blend_repairs","Blend repairs",true,1,1,0,nullptr,false,"Soften the edges of repairs so they blend with grain.","advanced_cleaning_group"},
+ {"blend_amount","Blend amount",false,.5,1,0,nullptr,false,"How much repair edges are softened.","advanced_cleaning_group"},
+ {"motion_guard","Motion guard",false,.25,1,0,nullptr,false,"Protect moving detail from being mistaken for dirt. Higher protects more and cleans less in motion.","cleaning_group"},
+ {"shot_changes","Shot changes",false,1,2,0,shotChoices,true,"Frames from another shot are never used for repair. Off: no extra care. Guard: repair frames next to a shot change more cautiously. Skip: leave frames next to a shot change unrepaired.","advanced_cleaning_group"},
+ {"shot_guard","Shot-change guard",false,.75,1,0,nullptr,false,"How cautious Guard is next to a shot change.","advanced_cleaning_group"},
+ {"flash_guard","Flash guard",true,0,1,0,nullptr,false,"Leave frames detected as single-frame flashes unrepaired.","advanced_cleaning_group"},
+ {"detail_guard","Detail guard (high frequency)",true,0,1,0,nullptr,false,"Fast automatic detail protection: checks repaired spots in high frequency against neighbouring frames and puts back real grain, edges and highlights. Works live with no pre-calculation. Leave off on stain-damaged colour negative.","cleaning_group"}};
 bool isExtraParam(const char*name);
 // ADR_HASH_LOG=<folder>: append the SHA-256 of every float32 RGB frame handed to and returned
 // by the engine (top-down, interleaved), so a render in any host, including GUI-only ones, can be
@@ -339,13 +342,61 @@ void hashFrame(const char* what,int frame,const float* rgb,size_t samples){
 // serialized by the plugin lock; the context also locks internally.
 adr_context* engineContext=nullptr;
 std::string engineBackend;
-// Row-parallel loop for host image conversion (CPU-bound copies).
+// Persistent worker pool for row-parallel host image conversion (avoids per-frame thread creation).
+struct RowPool {
+ std::mutex lock;
+ std::condition_variable cv,doneCv;
+ std::vector<std::thread> workers;
+ std::function<void(int,int)> task;
+ int height=0,threads=1,generation=0,remaining=0;
+ bool stop=false;
+ RowPool() {
+  threads=std::max(1,std::min<int>(16,int(std::thread::hardware_concurrency())));
+  workers.reserve(size_t(threads-1));
+  for(int id=1;id<threads;++id) {
+   workers.emplace_back([this,id]{
+    int seen=0;
+    for(;;) {
+     std::function<void(int,int)> fn;
+     int h=0,n=1;
+     {
+      std::unique_lock<std::mutex> ul(lock);
+      cv.wait(ul,[&]{return stop||generation!=seen;});
+      if(stop)return;
+      seen=generation;fn=task;h=height;n=threads;
+     }
+     const int step=(h+n-1)/n,a=id*step,b=std::min(h,a+step);
+     if(a<b)fn(a,b);
+     std::lock_guard<std::mutex> g(lock);
+     if(--remaining==0)doneCv.notify_one();
+    }
+   });
+  }
+ }
+ ~RowPool() {
+  {std::lock_guard<std::mutex> g(lock);stop=true;}
+  cv.notify_all();
+  for(auto& t:workers)if(t.joinable())t.join();
+ }
+ void run(int h,const std::function<void(int,int)>& fn) {
+  if(threads==1||h<64){fn(0,h);return;}
+  std::unique_lock<std::mutex> ul(lock);
+  // Nested or concurrent calls fall back inline so we never deadlock on the shared pool.
+  if(remaining>0){ul.unlock();fn(0,h);return;}
+  task=fn;height=h;remaining=threads-1;++generation;
+  ul.unlock();
+  cv.notify_all();
+  const int step=(h+threads-1)/threads;
+  fn(0,std::min(h,step));
+  ul.lock();
+  doneCv.wait(ul,[&]{return remaining==0;});
+  task=nullptr;
+ }
+};
+RowPool& rowPool(){static RowPool pool;return pool;}
 template<class F> void parallelRows(int h,F f){
- const int n=std::max(1,std::min<int>(16,int(std::thread::hardware_concurrency())));
- if(n==1||h<64){f(0,h);return;}
- std::vector<std::thread> pool;const int step=(h+n-1)/n;
- for(int k=0;k<n;++k){int a=k*step,b=std::min(h,a+step);if(a<b)pool.emplace_back([=,&f]{f(a,b);});}
- for(auto&t:pool)t.join();
+ if(h<64){f(0,h);return;}
+ rowPool().run(h,[&](int a,int b){f(a,b);});
 }
 inline bool finiteBits(float v){uint32_t b;std::memcpy(&b,&v,4);return (b&0x7f800000u)!=0x7f800000u;}
 // ADR_TRACE=<file>: append one line per render request
@@ -533,11 +584,26 @@ void packSource(Instance&i,OfxImageEffectHandle e,Image&image,int time,int w,int
    float*row=rgb.data()+size_t(y)*w*3;
    if(image.depth==PixelDepth::Float){
     const float*src=reinterpret_cast<const float*>(image.row(y));const int ch=image.channels;
-    for(int x=0;x<w;++x){const float*p=src+size_t(x)*ch;float*q=row+size_t(x)*3;q[0]=p[0];q[1]=p[1];q[2]=p[2];ok&=finiteBits(p[0])&finiteBits(p[1])&finiteBits(p[2]);}
+    if(ch==4){
+     for(int x=0;x<w;++x){
+      const float r=src[size_t(x)*4+0],g=src[size_t(x)*4+1],b=src[size_t(x)*4+2];
+      row[size_t(x)*3+0]=r;row[size_t(x)*3+1]=g;row[size_t(x)*3+2]=b;
+      ok&=finiteBits(r)&finiteBits(g)&finiteBits(b);
+      mn=std::min(mn,std::min(r,std::min(g,b)));mx=std::max(mx,std::max(r,std::max(g,b)));
+     }
+    }else{
+     std::memcpy(row,src,size_t(w)*12);
+     for(size_t k=0;k<size_t(w)*3;++k){
+      const float v=row[k];
+      ok&=finiteBits(v);mn=std::min(mn,v);mx=std::max(mx,v);
+     }
+    }
    }else{
-    for(int x=0;x<w;++x)for(int c=0;c<3;++c){float v=image.read(x,y,c);row[size_t(x)*3+c]=v;ok&=finiteBits(v);}
+    for(int x=0;x<w;++x)for(int c=0;c<3;++c){
+     const float v=image.read(x,y,c);
+     row[size_t(x)*3+c]=v;ok&=finiteBits(v);mn=std::min(mn,v);mx=std::max(mx,v);
+    }
    }
-   if(ok)for(size_t k=0;k<size_t(w)*3;++k){mn=std::min(mn,row[k]);mx=std::max(mx,row[k]);}
   }
   if(!ok)finite=false;
   std::lock_guard<std::mutex> g(rangeLock);lo=std::min(lo,mn);hi=std::max(hi,mx);
@@ -667,9 +733,9 @@ const Extra extras[]={
  {"recovery_calculate","Calculate recovery","Calculate the auto-recovery matte for the whole shot. Progress is shown during calculation; click again to cancel. Valid saved mattes are reused.","auto_recovery_group",ExtraButton,0,0,0},
  {"recovery_status","Calculation","Status and timing of this instance's whole-shot recovery calculation.","auto_recovery_group",ExtraString,0,0,0},
  {"recovery_request","Recovery request","Internal: changed by Calculate recovery so the host renders again.","auto_recovery_group",ExtraInt,0,0,1000000},
- {"auto_recovery","Auto recovery","On: give back repaired spots the model judges to be real picture detail. The matte is calculated once per shot and cleaning settings, and recalculated automatically when Input encoding or any cleaning control changes (Calculate recovery does the whole shot at once).","auto_recovery_group",ExtraChoice,0,0,1,recoveryModeChoices,2},
- {"figue_check","Dirt check","On: after auto recovery has given detail back, a second model that recognises dirt looks at the result with its neighbouring frames and keeps the repair on the spots it recognises as dirt. Needs a build that includes the dirt detection model. The matte is then calculated for the whole shot at once.","auto_recovery_group",ExtraChoice,0,0,1,recoveryModeChoices,2},
- {"recovery_confidence","Confidence","Give back only spots the model is at least this sure were real picture detail. Higher gives back less. Lower it if real picture is being removed; raise it if dirt comes back.","auto_recovery_group",ExtraDouble,.5,.2,.99},
+ {"auto_recovery","Auto recovery (AI)","Model-based detail protection: a trained neural network inspects repaired spots and saves an editable matte for the shot (Calculate recovery does the whole shot at once). Slower than Detail guard (high frequency); can be used instead of or alongside it.","auto_recovery_group",ExtraChoice,0,0,1,recoveryModeChoices,2},
+ {"figue_check","Dirt check","On: after Auto recovery (AI) has given detail back, a second model that recognises dirt looks at the result with its neighbouring frames and keeps the repair on the spots it recognises as dirt. Needs a build that includes the dirt detection model. The matte is then calculated for the whole shot at once.","auto_recovery_group",ExtraChoice,0,0,1,recoveryModeChoices,2},
+ {"recovery_confidence","Confidence","Give back only spots the AI model is at least this sure were real picture detail. Higher gives back less. Lower it if real picture is being removed; raise it if dirt comes back.","auto_recovery_group",ExtraDouble,.5,.2,.99},
  {"recovery_folder","Matte folder","Where calculated mattes are stored. Empty: the user's application data folder.","auto_recovery_group",ExtraString,0,0,0},
  {"cleaning_profiles","Saved cleaning configurations","Internal: independent Automatic/Recovery and Spanish cleaning settings.","auto_recovery_group",ExtraString,0,0,0},
  {"cleaning_default_save","Save as my default","Save the selected method's cleaning settings for this user, for explicit reuse across nodes and projects.","cleaning_defaults_group",ExtraButton,0,0,0},
@@ -702,7 +768,7 @@ void defineExtraParam(OfxParamSetHandle ps,const Extra&x,const char*parent,const
  OfxPropertySetHandle p;
  const char*type=x.kind==ExtraChoice?kOfxParamTypeChoice:x.kind==ExtraBool?kOfxParamTypeBoolean:x.kind==ExtraDouble?kOfxParamTypeDouble:x.kind==ExtraInt?kOfxParamTypeInteger:x.kind==ExtraString?kOfxParamTypeString:kOfxParamTypePushButton;
   check(params->paramDefine(ps,type,x.name,&p),"define extra control");ss(p,kOfxPropLabel,label?label:x.label);ss(p,kOfxParamPropHint,x.hint);if(parent)ss(p,kOfxParamPropParent,parent);
-  if(label&&!std::strcmp(x.name,"mask_mode"))ss(p,kOfxParamPropHint,"Recovery: paint original detail back over automatic cleanup. Spanish dirt removal: apply cleanup only where painted. Each method remembers its Detection, Processing and Safeguards settings.");
+  if(label&&!std::strcmp(x.name,"mask_mode"))ss(p,kOfxParamPropHint,"Recovery: paint original detail back over automatic cleanup. Spanish dirt removal: apply cleanup only where painted. Each method remembers its Cleaning and Advanced cleaning settings.");
   if(x.kind==ExtraButton)return;
   si(p,kOfxParamPropAnimates,0);
   if(x.kind==ExtraChoice){for(int k=0;k<x.count;++k)ss(p,kOfxParamPropChoiceOption,x.choices[k],k);si(p,kOfxParamPropDefault,int(x.initial));}
@@ -722,7 +788,7 @@ void defineExtraParam(OfxParamSetHandle ps,const Extra&x,const char*parent,const
   }
 }
 void defineExtraParams(OfxParamSetHandle ps,const char*group){
- if(group){OfxPropertySetHandle p;check(params->paramDefine(ps,kOfxParamTypeGroup,group,&p),"define group");ss(p,kOfxPropLabel,!std::strcmp(group,"auto_recovery_group")?"Auto recovery":!std::strcmp(group,"repeat_group")?"Repeated frames":"View options");si(p,kOfxParamPropGroupOpen,!std::strcmp(group,"auto_recovery_group"));}
+ if(group){OfxPropertySetHandle p;check(params->paramDefine(ps,kOfxParamTypeGroup,group,&p),"define group");ss(p,kOfxPropLabel,!std::strcmp(group,"auto_recovery_group")?"Auto recovery (AI)":!std::strcmp(group,"repeat_group")?"Repeated frames":"View options");si(p,kOfxParamPropGroupOpen,0);}
  for(auto&x:extras){const bool top=!x.group;if(group?(top||std::strcmp(x.group,group)):!top)continue;defineExtraParam(ps,x,x.group);}
 }
 void defineUserDefaults(OfxParamSetHandle ps,const char*parent=nullptr){
@@ -734,12 +800,21 @@ void defineUserDefaults(OfxParamSetHandle ps,const char*parent=nullptr){
   if(!parent){OfxParamHandle h=nullptr;check(params->paramGetHandle(ps,x.name,&h,&p),"default control");si(p,kOfxParamPropSecret,1);}
  }
 }
+// Display order for cleaning controls (independent of controls[], which keys caches and profiles).
+const char*const coreCleaningOrder[]={"sensitivity","motion_guard","detail_guard","analyse"};
+const char*const advancedCleaningOrder[]={
+ "remove_dark","remove_light","repair_amount","blend_repairs","blend_amount",
+ "extra_sensitivity","analysis_detail","limit_spot_size","largest_spot",
+ "shot_changes","shot_guard","flash_guard","extended_range"
+};
 // Inspector tabs (OFX pages). Children are listed in display order.
 void definePages(OfxParamSetHandle ps,bool paintHost){
- std::vector<std::string> cleaning={"encoding","view","repeat_mode","repeat_count","repeat_phase","repeat_tolerance"};
- for(auto&c:controls)if(std::strcmp(c.name,"enabled"))cleaning.push_back(c.name);
+ std::vector<std::string> cleaning={"encoding","view"};
+ for(auto name:coreCleaningOrder)cleaning.push_back(name);
+ for(auto name:advancedCleaningOrder)cleaning.push_back(name);
+ for(auto name:{"repeat_mode","repeat_count","repeat_phase","repeat_tolerance"})cleaning.push_back(name);
  if(paintHost)for(auto&x:extras)if(x.group&&!std::strcmp(x.group,"cleaning_defaults_group"))cleaning.push_back(x.name);
- std::vector<std::string> recovery={"recovery_calculate","recovery_status","auto_recovery","figue_check","recovery_confidence","recovery_folder"};
+ std::vector<std::string> recovery={"auto_recovery","figue_check","recovery_confidence","recovery_calculate","recovery_status","recovery_folder"};
  if(!paintHost)recovery.insert(recovery.begin(),"mask_mode");
  const std::vector<std::string> view={"difference_threshold","red_intensity","red_opacity","gray_background","difference_gain","hf_sigma","hf_gain"};
  struct Page{const char*name;const char*label;const std::vector<std::string>*kids;};
@@ -750,7 +825,7 @@ void definePages(OfxParamSetHandle ps,bool paintHost){
   "paint_opacity","paint_smoothing","paint_pressure","paint_keys",
   "paint_source_kind","paint_source_folder","paint_source_offset","prepare_shot","prepare_folder"
  };
- const Page pages[]={{"page_cleaning","Cleaning",&cleaning},{"page_recovery","Recovery",&recovery},{"page_paint","Paint",&paintPage},{"page_view","View",&view}};
+ const Page pages[]={{"page_cleaning","Cleaning",&cleaning},{"page_recovery","Auto recovery (AI)",&recovery},{"page_paint","Paint",&paintPage},{"page_view","View",&view}};
  for(auto&pg:pages){
   if(pg.kids==&paintPage&&!paintHost)continue;
   OfxPropertySetHandle p;check(params->paramDefine(ps,kOfxParamTypePage,pg.name,&p),"define page");ss(p,kOfxPropLabel,pg.label);
@@ -761,37 +836,38 @@ void definePages(OfxParamSetHandle ps,bool paintHost){
 void defineCleaningControl(OfxParamSetHandle ps,const Control&c,const char*parent){
  OfxPropertySetHandle p;check(params->paramDefine(ps,c.boolean?kOfxParamTypeBoolean:c.choices?kOfxParamTypeChoice:c.integral?kOfxParamTypeInteger:kOfxParamTypeDouble,c.name,&p),"define control");ss(p,kOfxPropLabel,c.label);if(parent)ss(p,kOfxParamPropParent,parent);if(!std::strcmp(c.name,"enabled"))si(p,kOfxParamPropSecret,1);if(c.hint)ss(p,kOfxParamPropHint,c.hint);si(p,kOfxParamPropAnimates,0);if(c.boolean||c.integral){si(p,kOfxParamPropDefault,int(c.initial));if(c.choices){for(int index=0;index<=int(c.maximum);++index)ss(p,kOfxParamPropChoiceOption,c.choices[index],index);}else if(c.integral){for(auto key:{kOfxParamPropMin,kOfxParamPropDisplayMin})si(p,key,c.minimum);for(auto key:{kOfxParamPropMax,kOfxParamPropDisplayMax})si(p,key,int(c.maximum));}}else{for(auto v:{std::make_pair(kOfxParamPropDefault,c.initial),{kOfxParamPropMin,0.},{kOfxParamPropMax,c.maximum},{kOfxParamPropDisplayMin,0.},{kOfxParamPropDisplayMax,c.maximum}})check(prop->propSetDouble(p,v.first,0,v.second),"control range");}
 }
+const Control& findControlDef(const char*name){
+ for(const auto&c:controls)if(!std::strcmp(c.name,name))return c;
+ require(false,std::string("missing cleaning control: ")+name);
+ return controls[0];
+}
 void defineControlPresentation(OfxParamSetHandle ps){
- if(!paintHost()){
-  defineEncodingParam(ps);defineExtraParams(ps,"repeat_group");std::set<std::string> definedGroups;
-  for(auto&c:controls){
-   if(c.group&&!definedGroups.count("top")){definedGroups.insert("top");defineExtraParams(ps,nullptr);defineExtraParams(ps,"auto_recovery_group");paint_ui::define(ps,false);}
-   if(c.group&&definedGroups.insert(c.group).second)for(auto&g:groups)if(!std::strcmp(g.name,c.group)){OfxPropertySetHandle p;check(params->paramDefine(ps,kOfxParamTypeGroup,g.name,&p),"define group");ss(p,kOfxPropLabel,g.label);si(p,kOfxParamPropGroupOpen,!std::strcmp(g.name,"detection"));}
-   defineCleaningControl(ps,c,c.group);
-  }
-  defineUserDefaults(ps);defineExtraParams(ps,"view_group");definePages(ps,false);return;
- }
  auto group=[&](const char*name,const char*label,bool open,const char*parent=nullptr){
   OfxPropertySetHandle p;check(params->paramDefine(ps,kOfxParamTypeGroup,name,&p),"define group");
   ss(p,kOfxPropLabel,label);si(p,kOfxParamPropGroupOpen,open);if(parent)ss(p,kOfxParamPropParent,parent);
  };
- auto extra=[&](const char*name,const char*parent){for(auto&x:extras)if(!std::strcmp(name,x.name)){defineExtraParam(ps,x,parent,!std::strcmp(name,"mask_mode")?"Method":nullptr);return;}require(false,"missing display extra");};
- defineEncodingParam(ps);extra("view",nullptr);defineExtraParams(ps,"view_group");defineExtraParams(ps,"repeat_group");
- const char*cleaningGroup="automatic_cleaning_group";
- group(cleaningGroup,"Automatic cleaning",false);
- // Preserve the original order inside the automatic cleaning section.
- std::set<std::string> definedGroups;
- for(auto&c:controls){
-  if(c.group&&definedGroups.insert(c.group).second)for(auto&g:groups)if(!std::strcmp(g.name,c.group))group(g.name,g.label,!std::strcmp(g.name,"detection"),cleaningGroup);
-  defineCleaningControl(ps,c,c.group);
- }
- group("auto_recovery_group","Auto recovery",false,cleaningGroup);
+ auto extra=[&](const char*name,const char*parent){for(auto&x:extras)if(!std::strcmp(name,x.name)){defineExtraParam(ps,x,parent,!std::strcmp(name,"mask_mode")&&paintHost()?"Method":nullptr);return;}require(false,"missing display extra");};
+ defineEncodingParam(ps);
+ extra("view",nullptr);
+ defineCleaningControl(ps,findControlDef("enabled"),nullptr);
+ group("cleaning_group","Cleaning",true);
+ for(auto name:coreCleaningOrder)defineCleaningControl(ps,findControlDef(name),"cleaning_group");
+ group("auto_recovery_group","Auto recovery (AI)",false);
+ if(!paintHost())extra("mask_mode","auto_recovery_group");
  for(auto name:{"auto_recovery","figue_check","recovery_confidence","recovery_calculate","recovery_status","recovery_request","recovery_folder","cleaning_profiles"})extra(name,"auto_recovery_group");
- defineUserDefaults(ps,cleaningGroup);
- group("paint_group","Paint",true);
- extra("mask_mode","paint_group");
- paint_ui::define(ps,true,true);
- definePages(ps,true);
+ if(paintHost()){
+  group("paint_group","Paint",true);
+  extra("mask_mode","paint_group");
+  paint_ui::define(ps,true,true);
+ }else{
+  paint_ui::define(ps,false);
+ }
+ group("advanced_cleaning_group","Advanced cleaning",false);
+ for(auto name:advancedCleaningOrder)defineCleaningControl(ps,findControlDef(name),"advanced_cleaning_group");
+ defineUserDefaults(ps,paintHost()?"advanced_cleaning_group":nullptr);
+ defineExtraParams(ps,"repeat_group");
+ defineExtraParams(ps,"view_group");
+ definePages(ps,paintHost());
 }
 // Spanish dirt removal makes auto recovery irrelevant: grey its controls out while it is on.
 void updateRecoveryEnabled(Instance&i){

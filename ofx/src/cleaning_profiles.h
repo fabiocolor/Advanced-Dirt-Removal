@@ -32,9 +32,10 @@ std::string encode(const Profiles&p){
  return out.str();
 }
 Profiles decode(const std::string&text){
- Profiles p;std::istringstream in(text);in.imbue(std::locale::classic());std::string version,extra;size_t fields=0;
- require(bool(in>>version>>p.active>>fields)&&version=="ADRCP1"&&fields==count&&(p.active==0||p.active==1),"Cannot read saved cleaning configurations");
- for(auto&v:p.values){for(auto&x:v)require(bool(in>>x),"Incomplete saved cleaning configuration");validate(v);}
+ Profiles p=defaults();std::istringstream in(text);in.imbue(std::locale::classic());std::string version,extra;size_t fields=0;
+ // Accept both the current field count and 2.2.0 projects saved before detail_guard (count - 1).
+ require(bool(in>>version>>p.active>>fields)&&version=="ADRCP1"&&(fields==count||fields+1==count)&&(p.active==0||p.active==1),"Cannot read saved cleaning configurations");
+ for(auto&v:p.values){for(size_t n=0;n<fields;++n)require(bool(in>>v[n]),"Incomplete saved cleaning configuration");validate(v);}
  require(!(in>>extra),"Unexpected saved cleaning configuration data");return p;
 }
 Values current(OfxImageEffectHandle e){
