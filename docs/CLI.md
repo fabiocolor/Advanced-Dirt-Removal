@@ -139,7 +139,7 @@ are refused (exit code 2).
 | Cleaning | `enabled` |
 | Detection | `analyse`, `remove_dark`, `remove_light`, `sensitivity`, `extra_sensitivity`, `analysis_detail`, `limit_spot_size`, `largest_spot`, `extended_range` |
 | Processing | `repair_amount`, `blend_repairs`, `blend_amount` |
-| Safeguards | `motion_guard`, `shot_changes`, `shot_guard`, `flash_guard` |
+| Safeguards | `motion_guard`, `shot_changes`, `shot_guard`, `flash_guard`, `detail_guard` |
 | Input | `encoding` (`video`, `cineon_log`) |
 | Repeated frames | `repeat_mode` (`off`, `every_n_frames`, `detect`), `repeat_count` (2–8), `repeat_phase` (0–7), `repeat_tolerance` (0–5 %) |
 | Recovery | `mask_mode` (`recovery`, `spanish_dirt_removal`), `auto_recovery`, `dirt_check`, `recovery_confidence` |

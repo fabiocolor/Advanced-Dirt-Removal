@@ -240,7 +240,7 @@ ADR_API int adr_sequence_pull(adr_sequence* s, float* rgb, size_t row_bytes, cha
 #endif
 
 ADR_API void adr_controls_default(adr_controls* c) {
-  *c = adr_controls{1, 0, 1, 1, 1.f, .5f, .75f, 0, .25f, 1, .75f, 1, .5f, 0, 0, 0, 25};
+  *c = adr_controls{1, 0, 1, 1, 1.f, .5f, .75f, 0, .25f, 1, .75f, 1, .5f, 0, 0, 0, 25, 0};
 }
 
 }  // extern "C"

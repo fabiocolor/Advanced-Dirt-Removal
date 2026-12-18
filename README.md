@@ -161,7 +161,7 @@ on the left and the plugin controls on the right
 | Repeated frames | Repeated frames (Off / Every N frames / Detect), Copies per frame, First new frame, Copy tolerance |
 | Detection | Analyse, Remove dark spots, Remove light spots, Sensitivity, Extra sensitivity, Analysis detail, Limit spot size, Largest spot, Extended-range input |
 | Processing | Repair amount, Blend repairs, Blend amount |
-| Safeguards | Motion guard, Shot changes, Shot-change guard, Flash guard |
+| Safeguards | Motion guard, Shot changes, Shot-change guard, Flash guard, Detail guard |
 | Paint (Resolve) | Method (Recovery / Spanish dirt removal), Paint in viewer, Show strokes, Tool, Brush, Size, Softness, Undo paint, Redo paint, Strokes, Dirt brushes, Brush options, Source setup |
 | Recovery | Method (Mode in other hosts), Calculate recovery, Auto recovery, Dirt check, Confidence, Matte folder |
 | Cleaning defaults (Resolve) | Save as my default, Load my default, Use factory settings |

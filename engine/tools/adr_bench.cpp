@@ -53,6 +53,7 @@ bool set_control(adr_controls& c, const std::string& assignment) {
   else if (k == "blend_amount") c.blend_amount = float(v);
   else if (k == "extended_range") c.extended_range = int(v);
   else if (k == "flash_guard") c.flash_guard = int(v);
+  else if (k == "detail_guard") c.detail_guard = int(v);
   else if (k == "limit_spot_size") c.limit_spot_size = int(v);
   else if (k == "largest_spot") c.largest_spot = int(v);
   else return false;

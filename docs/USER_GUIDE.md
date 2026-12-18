@@ -132,6 +132,7 @@ In three groups: on the **Cleaning** page in hosts that show pages, and under
 | Shot changes | Guard | Frames from another shot are never used for repair. Off: no extra care. Guard: repair frames next to a shot change more cautiously. Skip: leave frames next to a shot change unrepaired. |
 | Shot-change guard | 0.75 | How cautious Guard is next to a shot change (0 to 1). |
 | Flash guard | off | Leave frames detected as single-frame flashes unrepaired. |
+| Detail guard | off | Give back repaired spots that were real moving detail (grain, edges, highlights). Each repaired spot is checked against the previous and next frames of the same shot; the first and last frame of a shot are not checked. Leave off on stain-damaged colour negative, where it can give back one-frame colour stains. Off renders exactly as before. |
 
 Changing any cleaning control or the input encoding starts the analysis of the
 shot again, and auto recovery calculates a new matte for the new settings.

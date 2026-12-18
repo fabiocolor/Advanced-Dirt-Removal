@@ -157,6 +157,7 @@ adr_controls engine_controls(const Values& values, std::string& identity) {
   c.blend_amount = float(values.d("blend_amount"));
   c.extended_range = values.i("extended_range");
   c.flash_guard = values.i("flash_guard");
+  c.detail_guard = values.i("detail_guard");
   c.limit_spot_size = values.i("limit_spot_size");
   c.largest_spot = values.i("largest_spot");
   if (values.i("encoding") == 1) c.extended_range = 1;  // Cineon is cleaned as extended-range linear

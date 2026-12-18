@@ -36,6 +36,7 @@ Controls Controls::from_c(const adr_controls& c) {
   k.flash_guard = c.flash_guard != 0;
   k.limit_spot_size = c.limit_spot_size != 0;
   k.largest_spot = c.largest_spot;
+  k.detail_guard = c.detail_guard != 0;
   return k;
 }
 
@@ -58,6 +59,7 @@ Controls controls_from_scalars(const double* v) {
   c.flash_guard = int32_t(v[14]);
   c.limit_spot_size = int32_t(v[15]);
   c.largest_spot = int32_t(v[16]);
+  c.detail_guard = 0;
   Controls k = Controls::from_c(c);
   k.validate();
   return k;
