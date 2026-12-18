@@ -66,7 +66,7 @@ Prepared prepare_float(Device& device, const Buffer& rgb, int h, int w, int in_s
     const int oh = (ch + 1) / 2, ow = (cw + 1) / 2;
     ReduceParams r{ch, cw, oh, ow, level == 1 ? 2 : 1};
     Tensor tmp = empty(device, DType::u8, {ch, ow, 3});
-    device.launch("reduce_packed_h", Dim3{ow, ch, 3}, Dim3{64, 4, 1}, {out.packed.back().b(), tmp.b()}, r);
+    device.launch("reduce_packed_h", grid2(ow, ch), kGroup2, {out.packed.back().b(), tmp.b()}, r);
     Tensor next = empty(device, DType::u8, {oh, ow, 4});
     device.launch("reduce_packed_v", grid2(ow, oh), kGroup2, {tmp.b(), next.b()}, r);
     out.packed.push_back(next);

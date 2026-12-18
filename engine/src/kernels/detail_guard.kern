@@ -1,0 +1,167 @@
+/* Detail guard GPU kernels: sparse repaired-pixel detection/compaction,
+ * tight ROI extraction, and feathered restoration blend on GPU. */
+
+/* Full-frame perceptual diff and sparse compaction of repaired pixels. */
+KERNEL void dg_diff_compact(GLOBAL const float* curr_orig, GLOBAL const float* output, GLOBAL uchar* any_rep,
+                            GLOBAL int* active_pos, GLOBAL float* active_diff, GLOBAL ATOMIC_INT* active_count,
+                            PARAMS(DetailGuardDiffParams) KARGS) {
+  const int x = GID_X, y = GID_Y;
+  if (x >= p.w || y >= p.h) return;
+  const int i = y * p.w + x;
+  const int k = i * 3;
+  float md = 0.0f;
+  if (p.hdr) {
+    for (int c = 0; c < 3; ++c) {
+      const float d = adr_fabs(curr_orig[k + c] - output[k + c]);
+      if (d > md) md = d;
+    }
+    const int active = md > 1.0e-5f;
+    any_rep[i] = (uchar)0;
+    if (active) {
+      const int slot = ATOMIC_ADD(&active_count[0], 1);
+      if (slot < p.capacity) {
+        active_pos[slot] = i;
+        active_diff[slot] = md;
+      }
+    }
+  } else {
+    for (int c = 0; c < 3; ++c) {
+      const float vc = adr_clampf(curr_orig[k + c], 0.0f, 1.0f);
+      const float vl = adr_clampf(output[k + c], 0.0f, 1.0f);
+      const float d = adr_fabs(vc - vl);
+      if (d > md) md = d;
+    }
+    const int active = md > 0.015f;
+    any_rep[i] = (uchar)active;
+    if (active) {
+      const int slot = ATOMIC_ADD(&active_count[0], 1);
+      if (slot < p.capacity) {
+        active_pos[slot] = i;
+        active_diff[slot] = md;
+      }
+    }
+  }
+}
+
+/* Mark exact active pixels into any_rep (used for HDR/Cineon after exact host threshold). */
+KERNEL void dg_mark_active(GLOBAL const int* positions, GLOBAL uchar* any_rep, PARAMS(SizeParams) KARGS) {
+  const int i = GID_X;
+  if (i >= p.n) return;
+  any_rep[positions[i]] = (uchar)1;
+}
+
+/* Gather (curr_orig RGB, output RGB) for sparse candidate pixels (HDR/Cineon exact host threshold). */
+KERNEL void dg_gather_pairs(GLOBAL const float* curr_orig, GLOBAL const float* output, GLOBAL const int* positions,
+                            GLOBAL float* pairs, PARAMS(SizeParams) KARGS) {
+  const int i = GID_X;
+  if (i >= p.n) return;
+  const int sk = positions[i] * 3;
+  const int dk = i * 6;
+  pairs[dk + 0] = curr_orig[sk + 0];
+  pairs[dk + 1] = curr_orig[sk + 1];
+  pairs[dk + 2] = curr_orig[sk + 2];
+  pairs[dk + 3] = output[sk + 0];
+  pairs[dk + 4] = output[sk + 1];
+  pairs[dk + 5] = output[sk + 2];
+}
+
+/* Extract tight padded ROIs for all qualifying components into packed contiguous buffers.
+ * rois[r * 5 + 0..4] = {rx0, ry0, rw, rh, dst_pixel_offset}. */
+KERNEL void dg_extract_rois(GLOBAL const float* prev_orig, GLOBAL const float* curr_orig, GLOBAL const float* next_orig,
+                            GLOBAL const float* output, GLOBAL const uchar* any_rep, GLOBAL const int* rois,
+                            GLOBAL float* out_prv, GLOBAL float* out_cur, GLOBAL float* out_nxt, GLOBAL float* out_cln,
+                            GLOBAL uchar* out_rep, PARAMS(DetailGuardExtractParams) KARGS) {
+  const int idx = GID_X;
+  if (idx >= p.total_pixels) return;
+  /* Binary search for the ROI containing idx. */
+  int lo = 0, hi = p.n_rois - 1;
+  while (lo < hi) {
+    const int mid = (lo + hi + 1) >> 1;
+    if (rois[mid * 5 + 4] <= idx)
+      lo = mid;
+    else
+      hi = mid - 1;
+  }
+  const int rx0 = rois[lo * 5 + 0];
+  const int ry0 = rois[lo * 5 + 1];
+  const int rw = rois[lo * 5 + 2];
+  const int off = idx - rois[lo * 5 + 4];
+  const int ly = off / rw;
+  const int lx = off - ly * rw;
+  const int sx = adr_clampi(rx0 + lx, 0, p.w - 1);
+  const int sy = adr_clampi(ry0 + ly, 0, p.h - 1);
+  const int si = sy * p.w + sx;
+  const int sk = si * 3;
+  const int dk = idx * 3;
+  if (p.hdr) {
+    for (int c = 0; c < 3; ++c) {
+      out_prv[dk + c] = prev_orig[sk + c];
+      out_cur[dk + c] = curr_orig[sk + c];
+      out_nxt[dk + c] = next_orig[sk + c];
+      out_cln[dk + c] = output[sk + c];
+    }
+  } else {
+    for (int c = 0; c < 3; ++c) {
+      out_prv[dk + c] = adr_clampf(prev_orig[sk + c], 0.0f, 1.0f);
+      out_cur[dk + c] = adr_clampf(curr_orig[sk + c], 0.0f, 1.0f);
+      out_nxt[dk + c] = adr_clampf(next_orig[sk + c], 0.0f, 1.0f);
+      out_cln[dk + c] = adr_clampf(output[sk + c], 0.0f, 1.0f);
+    }
+  }
+  out_rep[idx] = any_rep[si];
+}
+
+/* Scatter rejected pixel mask (1.0f) into the union bounding box mask. */
+KERNEL void dg_scatter_mask(GLOBAL const int* rej_pixels, GLOBAL float* mask, PARAMS(DetailGuardMaskParams) KARGS) {
+  const int i = GID_X;
+  if (i >= p.n) return;
+  const int gp = rej_pixels[i];
+  const int gy = gp / p.w;
+  const int gx = gp - gy * p.w;
+  const int lx = gx - p.ux0;
+  const int ly = gy - p.uy0;
+  if (lx >= 0 && lx < p.uw && ly >= 0 && ly < p.uh) mask[ly * p.uw + lx] = 1.0f;
+}
+
+/* Radius-1 horizontal box blur on 1-channel union bbox mask (replicate padded). */
+KERNEL void dg_box1_h(GLOBAL const float* src, GLOBAL float* dst, PARAMS(DetailGuardBlendParams) KARGS) {
+  const int lx = GID_X, ly = GID_Y;
+  if (lx >= p.uw || ly >= p.uh) return;
+  const int row = ly * p.uw;
+  const float a = src[row + adr_maxi(lx - 1, 0)];
+  const float b = src[row + lx];
+  const float c = src[row + adr_mini(lx + 1, p.uw - 1)];
+  dst[row + lx] = (a + b + c) * (1.0f / 3.0f);
+}
+
+/* Radius-1 vertical box blur on 1-channel union bbox mask (replicate padded). */
+KERNEL void dg_box1_v(GLOBAL const float* src, GLOBAL float* dst, PARAMS(DetailGuardBlendParams) KARGS) {
+  const int lx = GID_X, ly = GID_Y;
+  if (lx >= p.uw || ly >= p.uh) return;
+  const float a = src[adr_maxi(ly - 1, 0) * p.uw + lx];
+  const float b = src[ly * p.uw + lx];
+  const float c = src[adr_mini(ly + 1, p.uh - 1) * p.uw + lx];
+  dst[ly * p.uw + lx] = (a + b + c) * (1.0f / 3.0f);
+}
+
+/* Blend feathered restoration mask directly into GPU output in place. */
+KERNEL void dg_blend_restore(GLOBAL const float* curr_orig, GLOBAL const float* ralpha, GLOBAL float* output,
+                             PARAMS(DetailGuardBlendParams) KARGS) {
+  const int lx = GID_X, ly = GID_Y;
+  if (lx >= p.uw || ly >= p.uh) return;
+  const float a = adr_clampf(ralpha[ly * p.uw + lx] * 1.4f, 0.0f, 1.0f);
+  if (a <= 0.0f) return;
+  const int gx = p.ux0 + lx;
+  const int gy = p.uy0 + ly;
+  const int k = (gy * p.w + gx) * 3;
+  if (a >= 1.0f) {
+    output[k + 0] = curr_orig[k + 0];
+    output[k + 1] = curr_orig[k + 1];
+    output[k + 2] = curr_orig[k + 2];
+  } else {
+    const float ia = 1.0f - a;
+    output[k + 0] = output[k + 0] * ia + curr_orig[k + 0] * a;
+    output[k + 1] = output[k + 1] * ia + curr_orig[k + 1] * a;
+    output[k + 2] = output[k + 2] * ia + curr_orig[k + 2] * a;
+  }
+}

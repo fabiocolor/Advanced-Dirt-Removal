@@ -18,6 +18,8 @@ void repair_finish_codes(Device& device, const Tensor& features, const Buffer& o
                          const Tensor* bounds, int channel);
 void repair_finish_blend(Device& device, const Tensor& features, const Tensor& vblur, const Tensor* blends,
                          const Buffer& output, int h, int w, const Tensor& bounds);
+void repair_finish_fused(Device& device, const Tensor& features, const Buffer& original, const Tensor* table,
+                         const Buffer& output, int h, int w, const Controls& controls, const Tensor& bounds);
 
 namespace {
 
@@ -134,15 +136,8 @@ void finish_rgb(Device& device, const Tensor& repaired_features, const Buffer& o
   }
   require(h >= 10 && w >= 10, "finish_rgb: post-repair requires dimensions of at least ten");
   Tensor table = controls.extended_range ? hdr_curve_device(device, false) : Tensor();
-  Tensor codes[6], vblur, blends[3];
-  // One channel at a time: two code planes live instead of six.
-  for (int c = 0; c < 3; ++c) {
-    repair_finish_codes(device, repaired_features, original, controls.extended_range ? &table : nullptr, codes, &vblur,
-                        output, h, w, controls.extended_range, true, &bounds, c);
-    blends[c] = contrast_blend(device, codes[c], codes[3 + c], controls);
-    codes[c] = codes[3 + c] = Tensor();
-  }
-  repair_finish_blend(device, repaired_features, vblur, blends, output, h, w, bounds);
+  repair_finish_fused(device, repaired_features, original, controls.extended_range ? &table : nullptr, output, h, w,
+                      controls, bounds);
 }
 
 namespace {

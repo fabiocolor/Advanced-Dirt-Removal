@@ -172,12 +172,19 @@ void Sequence::advance() {
     motion.levels[offset] = pair.levels;
   }
   if (frame + 1 < count_) {
-    // The single host synchronisation per frame: scene-error means.
+    // Batch all scene-error means into one 4-float GPU buffer for a single host sync per frame.
     std::map<int, float> host;
-    for (auto& entry : errors) {
-      float value = 0;
-      device_.download(&value, entry.second.buf, sizeof(float));
-      host[entry.first] = value;
+    if (!errors.empty()) {
+      Tensor packed = empty(device_, DType::f32, {int64_t(errors.size())});
+      int slot = 0;
+      for (auto& entry : errors) {
+        device_.copy(packed.buf, entry.second.buf, sizeof(float), size_t(slot) * sizeof(float), 0);
+        ++slot;
+      }
+      float values[4] = {};
+      device_.download(values, packed.buf, errors.size() * sizeof(float));
+      slot = 0;
+      for (auto& entry : errors) host[entry.first] = values[slot++];
     }
     shots_[frame + 1] = shots_.at(frame) + (next_shot_score(host) > .5f ? 1 : 0);
     const bool same_future = shots_[frame + 1] == shots_.at(frame);

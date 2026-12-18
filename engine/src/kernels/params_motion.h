@@ -41,6 +41,11 @@ typedef struct {
 } MotionGridParams;
 
 typedef struct {
+  int gh, gw;
+  int threshold;
+} MotionFilterCompactParams;
+
+typedef struct {
   int n;
   int has_noise; /* 1: use the supplied noise scalar instead of the error mean */
 } MotionNoiseParams;

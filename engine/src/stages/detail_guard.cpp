@@ -26,6 +26,9 @@
 #include <utility>
 #include <vector>
 
+#include "kernels/params_detail_guard.h"
+#include "stages/stages.h"
+
 namespace adr {
 
 namespace {
@@ -37,10 +40,10 @@ inline float linear_to_cineon_unit(float v) {
   return float(std::clamp(lv, 0.0, 1.0));
 }
 
-inline void parallel_for(int n, const std::function<void(int, int)>& fn) {
+inline void parallel_for(int n, const std::function<void(int, int)>& fn, int min_per_thread = 1) {
   if (n <= 0) return;
   const int hw = std::max(1, int(std::thread::hardware_concurrency()));
-  const int threads = std::min(hw, std::max(1, n / 16));
+  const int threads = std::min(hw, std::max(1, n / std::max(1, min_per_thread)));
   if (threads <= 1) {
     fn(0, n);
     return;
@@ -123,40 +126,29 @@ void gauss_blur_rgb_roi(const float* src, float* dst, float* tmp, int h, int w, 
   }
 }
 
-void box_blur_1ch(const float* src, float* dst, float* tmp, int h, int w, int r) {
-  const float inv = 1.0f / float(2 * r + 1);
-  parallel_for(h, [&](int y0, int y1) {
-    for (int y = y0; y < y1; ++y) {
-      const float* srow = src + size_t(y) * w;
-      float* trow = tmp + size_t(y) * w;
-      float s = srow[0] * float(r + 1);
-      for (int i = 1; i <= r; ++i) s += srow[std::min(i, w - 1)];
-      for (int x = 0; x < w; ++x) {
-        trow[x] = s * inv;
-        s += srow[std::min(x + r + 1, w - 1)] - srow[std::max(x - r, 0)];
-      }
+void extract_roi_u8(const uint8_t* full, int ux0, int uy0, int uw, int uh, int rx0, int ry0, int rw, int rh,
+                    std::vector<uint8_t>& out) {
+  out.resize(size_t(rh) * rw);
+  for (int y = 0; y < rh; ++y) {
+    const int sy = std::clamp(ry0 + y - uy0, 0, uh - 1);
+    const uint8_t* srow = full + size_t(sy) * uw;
+    uint8_t* drow = out.data() + size_t(y) * rw;
+    for (int x = 0; x < rw; ++x) {
+      const int sx = std::clamp(rx0 + x - ux0, 0, uw - 1);
+      drow[x] = srow[sx];
     }
-  });
-  parallel_for(w, [&](int x0, int x1) {
-    for (int x = x0; x < x1; ++x) {
-      float s = tmp[x] * float(r + 1);
-      for (int j = 1; j <= r; ++j) s += tmp[size_t(std::min(j, h - 1)) * w + x];
-      for (int y = 0; y < h; ++y) {
-        dst[size_t(y) * w + x] = s * inv;
-        s += tmp[size_t(std::min(y + r + 1, h - 1)) * w + x] - tmp[size_t(std::max(y - r, 0)) * w + x];
-      }
-    }
-  });
+  }
 }
 
-void extract_roi(const float* full, int fw, int fh, int x0, int y0, int rw, int rh, std::vector<float>& out) {
+void extract_roi_sub(const float* full, int ux0, int uy0, int uw, int uh, int rx0, int ry0, int rw, int rh,
+                     std::vector<float>& out) {
   out.resize(size_t(rh) * rw * 3);
   for (int y = 0; y < rh; ++y) {
-    const int sy = std::clamp(y0 + y, 0, fh - 1);
-    const float* srow = full + size_t(sy) * fw * 3;
+    const int sy = std::clamp(ry0 + y - uy0, 0, uh - 1);
+    const float* srow = full + size_t(sy) * uw * 3;
     float* drow = out.data() + size_t(y) * rw * 3;
     for (int x = 0; x < rw; ++x) {
-      const int sx = std::clamp(x0 + x, 0, fw - 1) * 3;
+      const int sx = std::clamp(rx0 + x - ux0, 0, uw - 1) * 3;
       drow[x * 3] = srow[sx];
       drow[x * 3 + 1] = srow[sx + 1];
       drow[x * 3 + 2] = srow[sx + 2];
@@ -165,23 +157,25 @@ void extract_roi(const float* full, int fw, int fh, int x0, int y0, int rw, int 
 }
 
 // Compute H = img - Gauss(img, sigma) on an ROI.
-void compute_hf_roi(const std::vector<float>& roi, int rw, int rh, float sigma, std::vector<float>& hf_out,
+void compute_hf_roi(const float* roi, int rw, int rh, float sigma, std::vector<float>& hf_out,
                     std::vector<float>& tmp) {
-  hf_out.resize(roi.size());
-  tmp.resize(roi.size());
-  gauss_blur_rgb_roi(roi.data(), hf_out.data(), tmp.data(), rh, rw, sigma);
-  for (size_t i = 0; i < roi.size(); ++i) hf_out[i] = roi[i] - hf_out[i];
+  const size_t n = size_t(rw) * rh * 3;
+  hf_out.resize(n);
+  tmp.resize(n);
+  gauss_blur_rgb_roi(roi, hf_out.data(), tmp.data(), rh, rw, sigma);
+  for (size_t i = 0; i < n; ++i) hf_out[i] = roi[i] - hf_out[i];
 }
 
 // Compute DoG = Gauss(img, 2.0) - Gauss(img, 16.0) on an ROI.
-void compute_dog_roi(const std::vector<float>& roi, int rw, int rh, std::vector<float>& dog_out,
+void compute_dog_roi(const float* roi, int rw, int rh, std::vector<float>& dog_out,
                      std::vector<float>& b2, std::vector<float>& tmp) {
-  dog_out.resize(roi.size());
-  b2.resize(roi.size());
-  tmp.resize(roi.size());
-  gauss_blur_rgb_roi(roi.data(), dog_out.data(), tmp.data(), rh, rw, 2.0f);
-  gauss_blur_rgb_roi(roi.data(), b2.data(), tmp.data(), rh, rw, 16.0f);
-  for (size_t i = 0; i < roi.size(); ++i) dog_out[i] -= b2[i];
+  const size_t n = size_t(rw) * rh * 3;
+  dog_out.resize(n);
+  b2.resize(n);
+  tmp.resize(n);
+  gauss_blur_rgb_roi(roi, dog_out.data(), tmp.data(), rh, rw, 2.0f);
+  gauss_blur_rgb_roi(roi, b2.data(), tmp.data(), rh, rw, 16.0f);
+  for (size_t i = 0; i < n; ++i) dog_out[i] -= b2[i];
 }
 
 struct Comp {
@@ -348,9 +342,8 @@ std::pair<float, float> const_vel_dog_roi(const float* Ds, const float* Dp, cons
 // signal is mostly colour, or when the spot is a contained anomaly against both neighbours without
 // extra high-frequency detail. h_prv and h_nxt hold Stage B's high-pass of r_prv and r_nxt.
 bool keep_stage_b_repair(const Comp& c, int w, int h, int rx0, int ry0, int rw, int rh, int max_shift,
-                         const std::vector<uint8_t>& any_rep, const std::vector<int>& mx, const std::vector<int>& my,
-                         const std::vector<float>& r_prv, const std::vector<float>& r_cur,
-                         const std::vector<float>& r_nxt, const std::vector<float>& r_cln,
+                         const uint8_t* roi_rep, const std::vector<int>& mx, const std::vector<int>& my,
+                         const float* r_prv, const float* r_cur, const float* r_nxt, const float* r_cln,
                          const std::vector<float>& h_cur, const std::vector<float>& h_prv,
                          const std::vector<float>& h_nxt, float src_rim) {
   std::vector<int> qx, qy;
@@ -372,7 +365,7 @@ bool keep_stage_b_repair(const Comp& c, int w, int h, int rx0, int ry0, int rw, 
           }
         }
       }
-      if (near && !inside && !any_rep[size_t(y) * w + x]) {
+      if (near && !inside && !roi_rep[size_t(y - ry0) * rw + (x - rx0)]) {
         qx.push_back(x - rx0);
         qy.push_back(y - ry0);
       }
@@ -396,10 +389,10 @@ bool keep_stage_b_repair(const Comp& c, int w, int h, int rx0, int ry0, int rw, 
 
   // Containment: residual against an aligned neighbour after removing the ring's mean offset, RMS inside
   // the spot over RMS on the ring; the better of the two neighbours counts.
-  auto at = [&](const std::vector<float>& a, int y, int x, int k) {
+  auto at = [&](const float* a, int y, int x, int k) {
     return double(a[(std::clamp(y, 0, rh - 1) * rw + std::clamp(x, 0, rw - 1)) * 3 + k]);
   };
-  auto contain = [&](const std::vector<float>& ref, std::pair<int, int> d) {
+  auto contain = [&](const float* ref, std::pair<int, int> d) {
     auto residual = [&](int y, int x, double* v) {
       for (int k = 0; k < 3; ++k) v[k] = at(r_cur, y, x, k) - at(ref, y + d.second, x + d.first, k);
     };
@@ -429,121 +422,11 @@ bool keep_stage_b_repair(const Comp& c, int w, int h, int rx0, int ry0, int rw, 
 }  // namespace
 
 void apply_detail_guard(Device& device, const Tensor& prev_orig, bool has_prev, const Tensor& curr_orig,
-                             const Tensor& next_orig, bool has_next, Tensor& output, int h, int w,
-                             const Controls& controls) {
+                        const Tensor& next_orig, bool has_next, Tensor& output, int h, int w,
+                        const Controls& controls) {
   if (!has_prev || !has_next || !prev_orig.buf || !next_orig.buf || !curr_orig.buf || !output.buf) return;
   const size_t npix = size_t(h) * w;
-  const size_t nfloats = npix * 3;
-  const size_t bytes = nfloats * sizeof(float);
-
-  // Download float RGB frames (zero copy on CPU backend; fast contiguous transfer on GPU).
-  std::vector<float> f_prv(nfloats), f_cur(nfloats), f_nxt(nfloats), f_cln(nfloats);
-  device.download(f_prv.data(), prev_orig.buf, bytes);
-  device.download(f_cur.data(), curr_orig.buf, bytes);
-  device.download(f_nxt.data(), next_orig.buf, bytes);
-  device.download(f_cln.data(), output.buf, bytes);
-
-  // Map to perceptual [0..1] domain (Cineon Log when extended_range is active, clamped RGB otherwise).
-  std::vector<float> p_prv(nfloats), p_cur(nfloats), p_nxt(nfloats), p_cln(nfloats);
-  std::vector<uint8_t> any_rep(npix, 0);
-  std::vector<float> diff_max(npix, 0.f);
   const bool hdr = controls.extended_range;
-
-  parallel_for(h, [&](int y0, int y1) {
-    for (int y = y0; y < y1; ++y) {
-      const size_t row = size_t(y) * w;
-      for (int x = 0; x < w; ++x) {
-        const size_t p = row + x;
-        const size_t k = p * 3;
-        float md = 0.f;
-        for (int c = 0; c < 3; ++c) {
-          const float vp = hdr ? linear_to_cineon_unit(f_prv[k + c]) : std::clamp(f_prv[k + c], 0.f, 1.f);
-          const float vc = hdr ? linear_to_cineon_unit(f_cur[k + c]) : std::clamp(f_cur[k + c], 0.f, 1.f);
-          const float vn = hdr ? linear_to_cineon_unit(f_nxt[k + c]) : std::clamp(f_nxt[k + c], 0.f, 1.f);
-          const float vl = hdr ? linear_to_cineon_unit(f_cln[k + c]) : std::clamp(f_cln[k + c], 0.f, 1.f);
-          p_prv[k + c] = vp;
-          p_cur[k + c] = vc;
-          p_nxt[k + c] = vn;
-          p_cln[k + c] = vl;
-          md = std::max(md, std::fabs(vc - vl));
-        }
-        diff_max[p] = md;
-        if (md > 0.015f) any_rep[p] = 1;
-      }
-    }
-  });
-
-  // Fast 8-connected components via union-find over active repaired pixels only.
-  std::vector<int> label(npix, -1);
-  std::vector<int> parent;
-  parent.reserve(4096);
-  auto find_root = [&](int a) {
-    while (parent[a] != a) {
-      parent[a] = parent[parent[a]];
-      a = parent[a];
-    }
-    return a;
-  };
-  auto unite = [&](int a, int b) {
-    a = find_root(a);
-    b = find_root(b);
-    if (a != b) parent[b] = a;
-  };
-
-  for (int y = 0; y < h; ++y) {
-    const size_t row = size_t(y) * w;
-    for (int x = 0; x < w; ++x) {
-      const size_t p = row + x;
-      if (!any_rep[p]) continue;
-      int best = -1;
-      if (x > 0 && label[p - 1] >= 0) best = label[p - 1];
-      if (y > 0) {
-        const size_t up = p - w;
-        for (int dx = -1; dx <= 1; ++dx) {
-          const int nx = x + dx;
-          if (nx >= 0 && nx < w && label[up + dx] >= 0) {
-            const int nl = label[up + dx];
-            if (best < 0)
-              best = nl;
-            else
-              unite(best, nl);
-          }
-        }
-      }
-      if (best < 0) {
-        best = int(parent.size());
-        parent.push_back(best);
-      }
-      label[p] = best;
-    }
-  }
-  if (parent.empty()) return;
-
-  std::vector<int> root_to_cid(parent.size(), -1);
-  std::vector<Comp> comps;
-  for (int y = 0; y < h; ++y) {
-    const size_t row = size_t(y) * w;
-    for (int x = 0; x < w; ++x) {
-      const size_t p = row + x;
-      const int l = label[p];
-      if (l < 0) continue;
-      const int r = find_root(l);
-      int cid = root_to_cid[r];
-      if (cid < 0) {
-        cid = int(comps.size());
-        root_to_cid[r] = cid;
-        comps.emplace_back();
-      }
-      Comp& c = comps[cid];
-      c.x0 = std::min(c.x0, x);
-      c.y0 = std::min(c.y0, y);
-      c.x1 = std::max(c.x1, x);
-      c.y1 = std::max(c.y1, y);
-      c.area++;
-      c.max_d = std::max(c.max_d, diff_max[p]);
-      c.pixels.push_back(int(p));
-    }
-  }
 
   const float scale = std::max(1.0f, float(w) / 1000.0f);
   const float sigma = std::min(10.0f, 6.0f * std::sqrt(scale));
@@ -551,11 +434,136 @@ void apply_detail_guard(Device& device, const Tensor& prev_orig, bool has_prev, 
   const int min_area = int(std::round(18.0f * scale));
   const int pad_hf = max_shift + int(std::ceil(sigma * 2.5f)) + 8;
 
+  // Step 1 (GPU): full-frame perceptual diff + sparse compaction of active repaired pixels.
+  Tensor d_any_rep = empty(device, DType::u8, {h, w});
+  Tensor d_active_pos = empty(device, DType::i32, {int64_t(npix)});
+  Tensor d_active_diff = empty(device, DType::f32, {int64_t(npix)});
+  Tensor d_active_count = zeros(device, DType::i32, {1});
+  DetailGuardDiffParams dp_params{h, w, hdr ? 1 : 0, int(npix)};
+  device.launch("dg_diff_compact", grid2(w, h), kGroup2,
+                {curr_orig.b(), output.b(), d_any_rep.b(), d_active_pos.b(), d_active_diff.b(), d_active_count.b()},
+                dp_params);
+
+  int raw_count = 0;
+  device.download(&raw_count, d_active_count.buf, sizeof(int));
+  if (raw_count < min_area) return;
+  const int count = std::min(raw_count, int(npix));
+
+  std::vector<int> active_pos(static_cast<size_t>(count));
+  std::vector<float> active_diff(static_cast<size_t>(count));
+  device.download(active_pos.data(), d_active_pos.buf, size_t(count) * sizeof(int));
+
+  if (hdr) {
+    // Exact double-precision Cineon threshold over the sparse candidate list only (100% cross-backend identical).
+    Tensor d_pairs = empty(device, DType::f32, {int64_t(count) * 6});
+    SizeParams gp{count};
+    device.launch("dg_gather_pairs", grid1(count), kGroup1,
+                  {curr_orig.b(), output.b(), d_active_pos.b(), d_pairs.b()}, gp);
+    std::vector<float> pairs(size_t(count) * 6);
+    device.download(pairs.data(), d_pairs.buf, pairs.size() * sizeof(float));
+    int out_n = 0;
+    for (int i = 0; i < count; ++i) {
+      const float* q = pairs.data() + size_t(i) * 6;
+      float md = 0.f;
+      for (int c = 0; c < 3; ++c) md = std::max(md, std::fabs(linear_to_cineon_unit(q[c]) - linear_to_cineon_unit(q[3 + c])));
+      if (md > 0.015f) {
+        active_pos[size_t(out_n)] = active_pos[size_t(i)];
+        active_diff[size_t(out_n)] = md;
+        ++out_n;
+      }
+    }
+    if (out_n < min_area) return;
+    active_pos.resize(size_t(out_n));
+    active_diff.resize(size_t(out_n));
+    Tensor d_exact_pos = upload(device, DType::i32, {int64_t(out_n)}, active_pos.data());
+    SizeParams mp{out_n};
+    device.launch("dg_mark_active", grid1(out_n), kGroup1, {d_exact_pos.b(), d_any_rep.b()}, mp);
+  } else {
+    device.download(active_diff.data(), d_active_diff.buf, size_t(count) * sizeof(float));
+  }
+
+  // Step 2: Sparse O(N_active) row-bucketed 8-connected components (no full-frame CPU allocations).
+  const int n_active = int(active_pos.size());
+  std::vector<int> row_cnt(size_t(h), 0);
+  for (int i = 0; i < n_active; ++i) ++row_cnt[size_t(active_pos[size_t(i)] / w)];
+  std::vector<int> row_off(size_t(h) + 1, 0);
+  for (int y = 0; y < h; ++y) row_off[size_t(y + 1)] = row_off[size_t(y)] + row_cnt[size_t(y)];
+  std::vector<int> row_cur = row_off;
+  struct ActiveItem {
+    int x;
+    float diff;
+  };
+  std::vector<ActiveItem> sorted(static_cast<size_t>(n_active));
+  for (int i = 0; i < n_active; ++i) {
+    const int p = active_pos[size_t(i)];
+    const int y = p / w, x = p - y * w;
+    sorted[size_t(row_cur[size_t(y)]++)] = {x, active_diff[size_t(i)]};
+  }
+  for (int y = 0; y < h; ++y) {
+    const int a = row_off[size_t(y)], b = row_off[size_t(y + 1)];
+    if (b - a > 1) {
+      std::sort(sorted.begin() + a, sorted.begin() + b,
+                [](const ActiveItem& u, const ActiveItem& v) { return u.x < v.x; });
+    }
+  }
+
+  std::vector<int> parent(static_cast<size_t>(n_active));
+  for (int i = 0; i < n_active; ++i) parent[size_t(i)] = i;
+  auto find_root = [&](int a) {
+    while (parent[size_t(a)] != a) {
+      parent[size_t(a)] = parent[size_t(parent[size_t(a)])];
+      a = parent[size_t(a)];
+    }
+    return a;
+  };
+  auto unite = [&](int a, int b) {
+    a = find_root(a);
+    b = find_root(b);
+    if (a != b) parent[size_t(b)] = a;
+  };
+
+  for (int y = 0; y < h; ++y) {
+    const int a = row_off[size_t(y)], b = row_off[size_t(y + 1)];
+    if (a == b) continue;
+    int up = y > 0 ? row_off[size_t(y - 1)] : 0;
+    const int up_end = y > 0 ? row_off[size_t(y)] : 0;
+    for (int i = a; i < b; ++i) {
+      const int x = sorted[size_t(i)].x;
+      if (i > a && sorted[size_t(i - 1)].x == x - 1) unite(i, i - 1);
+      while (up < up_end && sorted[size_t(up)].x < x - 1) ++up;
+      for (int u = up; u < up_end && sorted[size_t(u)].x <= x + 1; ++u) unite(i, u);
+    }
+  }
+
+  std::vector<int> root_to_cid(size_t(n_active), -1);
+  std::vector<Comp> comps;
+  for (int y = 0; y < h; ++y) {
+    const int a = row_off[size_t(y)], b = row_off[size_t(y + 1)];
+    for (int i = a; i < b; ++i) {
+      const int r = find_root(i);
+      int cid = root_to_cid[size_t(r)];
+      if (cid < 0) {
+        cid = int(comps.size());
+        root_to_cid[size_t(r)] = cid;
+        comps.emplace_back();
+      }
+      Comp& c = comps[size_t(cid)];
+      const int x = sorted[size_t(i)].x;
+      c.x0 = std::min(c.x0, x);
+      c.y0 = std::min(c.y0, y);
+      c.x1 = std::max(c.x1, x);
+      c.y1 = std::max(c.y1, y);
+      c.area++;
+      c.max_d = std::max(c.max_d, sorted[size_t(i)].diff);
+      c.pixels.push_back(y * w + x);
+    }
+  }
+
   // Filter qualifying components.
   std::vector<int> active_cids;
   active_cids.reserve(comps.size());
   for (int cid = 0; cid < int(comps.size()); ++cid) {
-    const Comp& c = comps[cid];
+    const Comp& c = comps[size_t(cid)];
     if (c.area < min_area) continue;
     const int bw = c.x1 - c.x0 + 1, bh = c.y1 - c.y0 + 1;
     if (bw > w / 2 && bh > h / 2) continue;
@@ -566,28 +574,121 @@ void apply_detail_guard(Device& device, const Tensor& prev_orig, bool has_prev, 
   }
   if (active_cids.empty()) return;
 
-  // Evaluate qualifying components in parallel (each works on its own tight padded ROI).
+  // Step 3 (GPU): Extract ONLY tight padded ROIs (or their union bbox if overlapping ROIs exceed it).
+  struct RoiDesc {
+    int rx0, ry0, rw, rh, offset, need_dog;
+  };
+  std::vector<RoiDesc> descs(active_cids.size());
+  int64_t sum_roi_pixels = 0;
+  int ux0 = w, uy0 = h, ux1 = -1, uy1 = -1;
+  for (size_t idx = 0; idx < active_cids.size(); ++idx) {
+    const Comp& c = comps[size_t(active_cids[idx])];
+    const int bw = c.x1 - c.x0 + 1, bh = c.y1 - c.y0 + 1;
+    const int need_dog = (c.max_d >= 0.08f && bw < 300 && bh < 300) ? 1 : 0;
+    const int pad = need_dog ? std::max(pad_hf, max_shift + 36) : pad_hf;
+    const int rx0 = c.x0 - pad, ry0 = c.y0 - pad;
+    const int rw = bw + 2 * pad, rh = bh + 2 * pad;
+    descs[idx] = {rx0, ry0, rw, rh, int(sum_roi_pixels), need_dog};
+    sum_roi_pixels += int64_t(rw) * rh;
+    ux0 = std::min(ux0, std::max(0, rx0));
+    uy0 = std::min(uy0, std::max(0, ry0));
+    ux1 = std::max(ux1, std::min(w - 1, rx0 + rw - 1));
+    uy1 = std::max(uy1, std::min(h - 1, ry0 + rh - 1));
+  }
+  const int uw = ux1 - ux0 + 1, uh = uy1 - uy0 + 1;
+  const bool use_union = sum_roi_pixels > int64_t(uw) * uh;
+  const int total_extract_pixels = use_union ? (uw * uh) : int(sum_roi_pixels);
+
+  std::vector<int> roi_table;
+  if (use_union) {
+    roi_table = {ux0, uy0, uw, uh, 0};
+  } else {
+    roi_table.resize(active_cids.size() * 5);
+    for (size_t idx = 0; idx < active_cids.size(); ++idx) {
+      roi_table[idx * 5 + 0] = descs[idx].rx0;
+      roi_table[idx * 5 + 1] = descs[idx].ry0;
+      roi_table[idx * 5 + 2] = descs[idx].rw;
+      roi_table[idx * 5 + 3] = descs[idx].rh;
+      roi_table[idx * 5 + 4] = descs[idx].offset;
+    }
+  }
+  const int n_extract_rois = use_union ? 1 : int(active_cids.size());
+  Tensor d_rois = upload(device, DType::i32, {int64_t(roi_table.size())}, roi_table.data());
+  Tensor d_out_prv = empty(device, DType::f32, {int64_t(total_extract_pixels) * 3});
+  Tensor d_out_cur = empty(device, DType::f32, {int64_t(total_extract_pixels) * 3});
+  Tensor d_out_nxt = empty(device, DType::f32, {int64_t(total_extract_pixels) * 3});
+  Tensor d_out_cln = empty(device, DType::f32, {int64_t(total_extract_pixels) * 3});
+  Tensor d_out_rep = empty(device, DType::u8, {int64_t(total_extract_pixels)});
+  DetailGuardExtractParams ep{h, w, n_extract_rois, total_extract_pixels, hdr ? 1 : 0};
+  device.launch("dg_extract_rois", grid1(total_extract_pixels), kGroup1,
+                {prev_orig.b(), curr_orig.b(), next_orig.b(), output.b(), d_any_rep.b(), d_rois.b(), d_out_prv.b(),
+                 d_out_cur.b(), d_out_nxt.b(), d_out_cln.b(), d_out_rep.b()},
+                ep);
+
+  std::vector<float> buf_prv(size_t(total_extract_pixels) * 3);
+  std::vector<float> buf_cur(size_t(total_extract_pixels) * 3);
+  std::vector<float> buf_nxt(size_t(total_extract_pixels) * 3);
+  std::vector<float> buf_cln(size_t(total_extract_pixels) * 3);
+  std::vector<uint8_t> buf_rep(static_cast<size_t>(total_extract_pixels));
+  device.download(buf_prv.data(), d_out_prv.buf, buf_prv.size() * sizeof(float));
+  device.download(buf_cur.data(), d_out_cur.buf, buf_cur.size() * sizeof(float));
+  device.download(buf_nxt.data(), d_out_nxt.buf, buf_nxt.size() * sizeof(float));
+  device.download(buf_cln.data(), d_out_cln.buf, buf_cln.size() * sizeof(float));
+  device.download(buf_rep.data(), d_out_rep.buf, buf_rep.size());
+
+  if (hdr) {
+    const int n_samples = int(buf_prv.size());
+    parallel_for(n_samples, [&](int a, int b) {
+      for (int i = a; i < b; ++i) {
+        buf_prv[size_t(i)] = linear_to_cineon_unit(buf_prv[size_t(i)]);
+        buf_cur[size_t(i)] = linear_to_cineon_unit(buf_cur[size_t(i)]);
+        buf_nxt[size_t(i)] = linear_to_cineon_unit(buf_nxt[size_t(i)]);
+        buf_cln[size_t(i)] = linear_to_cineon_unit(buf_cln[size_t(i)]);
+      }
+    }, 4096);
+  }
+
+  // Step 4: Evaluate qualifying components in parallel across all CPU cores (1+ component per thread).
   std::vector<uint8_t> rejected(comps.size(), 0);
   parallel_for(int(active_cids.size()), [&](int i0, int i1) {
-    std::vector<float> r_prv, r_cur, r_nxt, r_cln;
+    std::vector<float> s_prv, s_cur, s_nxt, s_cln;
+    std::vector<uint8_t> s_rep;
     std::vector<float> h_prv, h_cur, h_nxt, h_cln, tmp;
     std::vector<float> d_prv, d_cur, d_nxt, d_cln, b2;
     std::vector<uint8_t> loc_m, dil1, dil5;
     std::vector<int> mx, my, rx, ry;
 
     for (int idx = i0; idx < i1; ++idx) {
-      const int cid = active_cids[idx];
-      const Comp& c = comps[cid];
-      const int bw = c.x1 - c.x0 + 1, bh = c.y1 - c.y0 + 1;
-      const int need_dog = (c.max_d >= 0.08f && bw < 300 && bh < 300) ? 1 : 0;
-      const int pad = need_dog ? std::max(pad_hf, max_shift + 36) : pad_hf;
-      const int rx0 = c.x0 - pad, ry0 = c.y0 - pad;
-      const int rw = bw + 2 * pad, rh = bh + 2 * pad;
+      const int cid = active_cids[size_t(idx)];
+      const Comp& c = comps[size_t(cid)];
+      const RoiDesc& rd = descs[size_t(idx)];
+      const int rx0 = rd.rx0, ry0 = rd.ry0, rw = rd.rw, rh = rd.rh;
+      const int need_dog = rd.need_dog;
 
-      extract_roi(p_prv.data(), w, h, rx0, ry0, rw, rh, r_prv);
-      extract_roi(p_cur.data(), w, h, rx0, ry0, rw, rh, r_cur);
-      extract_roi(p_nxt.data(), w, h, rx0, ry0, rw, rh, r_nxt);
-      extract_roi(p_cln.data(), w, h, rx0, ry0, rw, rh, r_cln);
+      const float* r_prv = nullptr;
+      const float* r_cur = nullptr;
+      const float* r_nxt = nullptr;
+      const float* r_cln = nullptr;
+      const uint8_t* roi_rep = nullptr;
+      if (use_union) {
+        extract_roi_sub(buf_prv.data(), ux0, uy0, uw, uh, rx0, ry0, rw, rh, s_prv);
+        extract_roi_sub(buf_cur.data(), ux0, uy0, uw, uh, rx0, ry0, rw, rh, s_cur);
+        extract_roi_sub(buf_nxt.data(), ux0, uy0, uw, uh, rx0, ry0, rw, rh, s_nxt);
+        extract_roi_sub(buf_cln.data(), ux0, uy0, uw, uh, rx0, ry0, rw, rh, s_cln);
+        extract_roi_u8(buf_rep.data(), ux0, uy0, uw, uh, rx0, ry0, rw, rh, s_rep);
+        r_prv = s_prv.data();
+        r_cur = s_cur.data();
+        r_nxt = s_nxt.data();
+        r_cln = s_cln.data();
+        roi_rep = s_rep.data();
+      } else {
+        const size_t off3 = size_t(rd.offset) * 3;
+        r_prv = buf_prv.data() + off3;
+        r_cur = buf_cur.data() + off3;
+        r_nxt = buf_nxt.data() + off3;
+        r_cln = buf_cln.data() + off3;
+        roi_rep = buf_rep.data() + size_t(rd.offset);
+      }
 
       compute_hf_roi(r_cur, rw, rh, sigma, h_cur, tmp);
       compute_hf_roi(r_cln, rw, rh, sigma, h_cln, tmp);
@@ -653,7 +754,7 @@ void apply_detail_guard(Device& device, const Tensor& prev_orig, bool has_prev, 
         for (int y = 0; y < lh; ++y) {
           for (int x = 0; x < lw; ++x) {
             const int li = y * lw + x;
-            if (dil5[li] && !dil1[li] && !any_rep[size_t(by0 + y) * w + (bx0 + x)]) {
+            if (dil5[li] && !dil1[li] && !roi_rep[size_t(by0 + y - ry0) * rw + (bx0 + x - rx0)]) {
               rx.push_back((bx0 + x) - rx0);
               ry.push_back((by0 + y) - ry0);
             }
@@ -790,56 +891,48 @@ void apply_detail_guard(Device& device, const Tensor& prev_orig, bool has_prev, 
       }
 
       // Stage B abstain rules, measured against the unrepaired ring within 8 px of the spot.
-      if (rej && stage == 1 && keep_stage_b_repair(c, w, h, rx0, ry0, rw, rh, max_shift, any_rep, mx, my, r_prv, r_cur,
+      if (rej && stage == 1 && keep_stage_b_repair(c, w, h, rx0, ry0, rw, rh, max_shift, roi_rep, mx, my, r_prv, r_cur,
                                                    r_nxt, r_cln, h_cur, h_prv, h_nxt, src_rim)) {
         rej = false;
       }
-      if (rej) rejected[cid] = 1;
+      if (rej) rejected[size_t(cid)] = 1;
     }
-  });
+  }, 1);
 
-  // Check if anything was rejected; if not, zero writes!
-  bool any_rej = false;
-  for (uint8_t r : rejected)
-    if (r) {
-      any_rej = true;
-      break;
-    }
-  if (!any_rej) return;
-
-  // Build feathered restoration mask (3-pass radius-1 box blur ~ sigma 1.4) and blend back to exact original.
-  std::vector<float> rmask(npix, 0.f), ralpha(npix, 0.f), rtmp(npix, 0.f);
+  // Step 5 (GPU): Scatter rejected pixels, 3-pass radius-1 box blur, and blend back to exact original in place.
+  std::vector<int> rej_pixels;
+  int rx_min = w, ry_min = h, rx_max = -1, ry_max = -1;
   for (int cid : active_cids) {
-    if (!rejected[cid]) continue;
-    for (int p : comps[cid].pixels) rmask[p] = 1.f;
+    if (!rejected[size_t(cid)]) continue;
+    const Comp& c = comps[size_t(cid)];
+    rx_min = std::min(rx_min, c.x0);
+    ry_min = std::min(ry_min, c.y0);
+    rx_max = std::max(rx_max, c.x1);
+    ry_max = std::max(ry_max, c.y1);
+    rej_pixels.insert(rej_pixels.end(), c.pixels.begin(), c.pixels.end());
   }
-  box_blur_1ch(rmask.data(), ralpha.data(), rtmp.data(), h, w, 1);
-  box_blur_1ch(ralpha.data(), rmask.data(), rtmp.data(), h, w, 1);
-  box_blur_1ch(rmask.data(), ralpha.data(), rtmp.data(), h, w, 1);
+  if (rej_pixels.empty()) return;
 
-  parallel_for(h, [&](int y0, int y1) {
-    for (int y = y0; y < y1; ++y) {
-      const size_t row = size_t(y) * w;
-      for (int x = 0; x < w; ++x) {
-        const size_t p = row + x;
-        const float a = std::clamp(ralpha[p] * 1.4f, 0.f, 1.f);
-        if (a <= 0.f) continue;
-        const size_t k = p * 3;
-        if (a >= 1.f) {
-          f_cln[k] = f_cur[k];
-          f_cln[k + 1] = f_cur[k + 1];
-          f_cln[k + 2] = f_cur[k + 2];
-        } else {
-          const float ia = 1.f - a;
-          f_cln[k] = f_cln[k] * ia + f_cur[k] * a;
-          f_cln[k + 1] = f_cln[k + 1] * ia + f_cur[k + 1] * a;
-          f_cln[k + 2] = f_cln[k + 2] * ia + f_cur[k + 2] * a;
-        }
-      }
-    }
-  });
+  const int bx0 = std::max(0, rx_min - 4), by0 = std::max(0, ry_min - 4);
+  const int bx1 = std::min(w - 1, rx_max + 4), by1 = std::min(h - 1, ry_max + 4);
+  const int bw = bx1 - bx0 + 1, bh = by1 - by0 + 1;
 
-  device.upload(output.buf, f_cln.data(), bytes);
+  Tensor d_rej = upload(device, DType::i32, {int64_t(rej_pixels.size())}, rej_pixels.data());
+  Tensor d_mask = zeros(device, DType::f32, {bh, bw});
+  Tensor d_tmp = empty(device, DType::f32, {bh, bw});
+  Tensor d_alpha = empty(device, DType::f32, {bh, bw});
+
+  DetailGuardMaskParams mp{int(rej_pixels.size()), w, bx0, by0, bw, bh};
+  device.launch("dg_scatter_mask", grid1(rej_pixels.size()), kGroup1, {d_rej.b(), d_mask.b()}, mp);
+
+  DetailGuardBlendParams bp{w, h, bx0, by0, bw, bh};
+  for (int pass = 0; pass < 3; ++pass) {
+    const Tensor& in = (pass == 0) ? d_mask : (pass == 1) ? d_alpha : d_mask;
+    Tensor& out = (pass == 1) ? d_mask : d_alpha;
+    device.launch("dg_box1_h", grid2(bw, bh), kGroup2, {in.b(), d_tmp.b()}, bp);
+    device.launch("dg_box1_v", grid2(bw, bh), kGroup2, {d_tmp.b(), out.b()}, bp);
+  }
+  device.launch("dg_blend_restore", grid2(bw, bh), kGroup2, {curr_orig.b(), d_alpha.b(), output.b()}, bp);
 }
 
 }  // namespace adr

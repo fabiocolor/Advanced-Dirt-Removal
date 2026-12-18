@@ -117,11 +117,7 @@ DEVICE_FN int refine_ray(GLOBAL const uchar* plane, int x, int y, int gw, int gh
 }
 
 /* Sum of absolute differences of four packed bytes. */
-DEVICE_FN int refine_sad4(uint a, uint b) {
-  int s = 0;
-  for (int c = 0; c < 32; c += 8) s += adr_absi((int)((a >> c) & 255u) - (int)((b >> c) & 255u));
-  return s;
-}
+DEVICE_FN int refine_sad4(uint a, uint b) { return adr_sad4(a, b); }
 
 /* Summary of values v[base + i*stride], i < count (dup: [v0,v0,v1,v2,v3]).
  * Writes the rounded mean and the span-adaptive mean/median blend. */
@@ -170,6 +166,9 @@ KERNEL void refine_blocks(GLOBAL const uint* current, GLOBAL const uint* referen
   LOCAL float s_factor[22];
   LOCAL int s_work[640];
   LOCAL int s_cost[44];
+  LOCAL int s_dup[44];
+  LOCAL int s_dx[44];
+  LOCAL int s_dy[44];
   const int t = LID_X, threads = LSIZE_X;
   const int count = counter[0];
   const int w = p.w, h = p.h, gw = p.gw, gh = p.gh, block = p.block, units = p.units;
@@ -307,16 +306,37 @@ KERNEL void refine_blocks(GLOBAL const uint* current, GLOBAL const uint* referen
       s_factor[fallback_count - 1] = (float)(-1 - logscale / 4) / 5.0f + 1.0f;
     }
     BARRIER;
+    if (main_branch && t < 2 * candidates) {
+      const int k = t / candidates, c = t % candidates;
+      const int dx = adr_round_div(s_cand[(k * 22 + c) * 2], units);
+      const int dy = adr_round_div(s_cand[(k * 22 + c) * 2 + 1], units);
+      s_dx[k * 22 + c] = dx;
+      s_dy[k * 22 + c] = dy;
+    }
+    BARRIER;
+    if (main_branch && t < 2 * candidates) {
+      const int k = t / candidates, c = t % candidates;
+      const int dx = s_dx[k * 22 + c], dy = s_dy[k * 22 + c];
+      int dup = -1;
+      for (int j = 0; j < c; ++j) {
+        if (s_dx[k * 22 + j] == dx && s_dy[k * 22 + j] == dy) {
+          dup = j;
+          break;
+        }
+      }
+      s_dup[k * 22 + c] = dup;
+    }
+    BARRIER;
 
     /* Phase 3: candidate costs. */
     if (main_branch) {
       const int items = 2 * candidates * 9;
       for (int i = t; i < items; i += threads) {
         const int k = i / (candidates * 9), r = i % (candidates * 9), c = r / 9, j = r % 9;
-        if (!(k ? p.valid1 : p.valid0)) continue;
+        if (!(k ? p.valid1 : p.valid0) || s_dup[k * 22 + c] >= 0) continue;
         GLOBAL const uint* reference = k ? reference1 : reference0;
-        const int dx = adr_round_div(s_cand[(k * 22 + c) * 2], units);
-        const int dy = adr_round_div(s_cand[(k * 22 + c) * 2 + 1], units);
+        const int dx = s_dx[k * 22 + c];
+        const int dy = s_dy[k * 22 + c];
         const int sx = s_nb[j * 2], sy = s_nb[j * 2 + 1], tx = sx + dx, ty = sy + dy;
         const int nw = adr_mini(block, w - sx), nh = adr_mini(block, h - sy);
         const int good = s_inside[j] && tx >= 0 && ty >= 0 && tx + nw <= w && ty + nh <= h;
@@ -370,15 +390,19 @@ KERNEL void refine_blocks(GLOBAL const uint* current, GLOBAL const uint* referen
       if (t < 2 * candidates) {
         const int k = t / candidates, c = t % candidates;
         if (k ? p.valid1 : p.valid0) {
-          int total = 0, n = 0;
-          for (int j = 0; j < 9; ++j) {
-            const int v = s_work[(k * candidates + c) * 9 + j];
-            if (v >= 0) {
-              total += v;
-              ++n;
+          if (s_dup[k * 22 + c] >= 0) {
+            s_cost[k * 22 + c] = REFINE_INT_MAX;
+          } else {
+            int total = 0, n = 0;
+            for (int j = 0; j < 9; ++j) {
+              const int v = s_work[(k * candidates + c) * 9 + j];
+              if (v >= 0) {
+                total += v;
+                ++n;
+              }
             }
+            s_cost[k * 22 + c] = n > 0 ? (total + n / 2) / n : REFINE_INT_MAX;
           }
-          s_cost[k * 22 + c] = n > 0 ? (total + n / 2) / n : REFINE_INT_MAX;
         }
       }
     } else if (t < candidates) {

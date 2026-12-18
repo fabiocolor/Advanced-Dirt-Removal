@@ -34,7 +34,10 @@ typedef struct CUctx_st* CUcontext;
 typedef struct CUmod_st* CUmodule;
 typedef struct CUfunc_st* CUfunction;
 typedef struct CUstream_st* CUstream;
+typedef struct CUevent_st* CUevent;
 constexpr unsigned CU_STREAM_NON_BLOCKING = 1;
+constexpr unsigned CU_MEMHOSTALLOC_PORTABLE = 1;
+constexpr unsigned CU_EVENT_DISABLE_TIMING = 2;
 
 struct Api {
   CUresult(ADR_CU_API* Init)(unsigned);
@@ -49,6 +52,12 @@ struct Api {
   CUresult(ADR_CU_API* StreamSynchronize)(CUstream);
   CUresult(ADR_CU_API* MemAlloc)(CUdeviceptr*, size_t);
   CUresult(ADR_CU_API* MemFree)(CUdeviceptr);
+  CUresult(ADR_CU_API* MemHostAlloc)(void**, size_t, unsigned);
+  CUresult(ADR_CU_API* MemFreeHost)(void*);
+  CUresult(ADR_CU_API* EventCreate)(CUevent*, unsigned);
+  CUresult(ADR_CU_API* EventDestroy)(CUevent);
+  CUresult(ADR_CU_API* EventRecord)(CUevent, CUstream);
+  CUresult(ADR_CU_API* EventSynchronize)(CUevent);
   CUresult(ADR_CU_API* MemcpyHtoDAsync)(CUdeviceptr, const void*, size_t, CUstream);
   CUresult(ADR_CU_API* MemcpyDtoHAsync)(void*, CUdeviceptr, size_t, CUstream);
   CUresult(ADR_CU_API* MemcpyDtoDAsync)(CUdeviceptr, CUdeviceptr, size_t, CUstream);
@@ -96,6 +105,17 @@ const Api& api() {
   bind(table.StreamSynchronize, "cuStreamSynchronize");
   bind(table.MemAlloc, "cuMemAlloc_v2");
   bind(table.MemFree, "cuMemFree_v2");
+  // Optional pinned-memory staging for faster PCIe DMA transfers.
+  auto opt = [&](auto& fn, const char* name) {
+    void* address = symbol(name);
+    if (address) std::memcpy(&fn, &address, sizeof(void*));
+  };
+  opt(table.MemHostAlloc, "cuMemHostAlloc");
+  opt(table.MemFreeHost, "cuMemFreeHost");
+  opt(table.EventCreate, "cuEventCreate");
+  opt(table.EventDestroy, "cuEventDestroy_v2");
+  opt(table.EventRecord, "cuEventRecord");
+  opt(table.EventSynchronize, "cuEventSynchronize");
   bind(table.MemcpyHtoDAsync, "cuMemcpyHtoDAsync_v2");
   bind(table.MemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2");
   bind(table.MemcpyDtoDAsync, "cuMemcpyDtoDAsync_v2");
@@ -138,6 +158,9 @@ class CudaDevice final : public Device {
     check(cu.DevicePrimaryCtxRetain(&context_, device_), "context");
     current();
     check(cu.StreamCreate(&stream_, CU_STREAM_NON_BLOCKING), "stream creation");
+    if (cu.EventCreate && cu.EventDestroy && cu.EventRecord && cu.EventSynchronize && cu.MemHostAlloc && cu.MemFreeHost) {
+      if (cu.EventCreate(&upload_event_, CU_EVENT_DISABLE_TIMING) != 0) upload_event_ = nullptr;
+    }
     check(cu.ModuleLoadData(&module_, cuda_fatbin()), "kernel module load");
   }
 
@@ -149,6 +172,9 @@ class CudaDevice final : public Device {
     current();
     release_resources();
     const Api& cu = api();
+    if (upload_pinned_ && cu.MemFreeHost) cu.MemFreeHost(upload_pinned_);
+    if (download_pinned_ && cu.MemFreeHost) cu.MemFreeHost(download_pinned_);
+    if (upload_event_ && cu.EventDestroy) cu.EventDestroy(upload_event_);
     if (module_) cu.ModuleUnload(module_);
     if (stream_) cu.StreamDestroy(stream_);
     cu.DevicePrimaryCtxRelease(device_);
@@ -161,16 +187,38 @@ class CudaDevice final : public Device {
   void upload(const Buffer& dst, const void* src, size_t bytes, size_t offset) override {
     if (!bytes) return;
     current();
-    // Pageable source: the driver stages the copy before returning, and the
-    // stream orders it after earlier readers of a recycled destination.
+    // Large uploads stage through reusable pinned host memory so PCIe DMA runs
+    // asynchronously at full speed without stalling the stream.
+    if (bytes >= 65536 && upload_event_) {
+      if (upload_pending_) {
+        check(api().EventSynchronize(upload_event_), "upload stage sync");
+        upload_pending_ = false;
+      }
+      if (ensure_pinned(upload_pinned_, upload_pinned_bytes_, bytes)) {
+        std::memcpy(upload_pinned_, src, bytes);
+        check(api().MemcpyHtoDAsync(ptr(dst) + offset, upload_pinned_, bytes, stream_), "upload");
+        check(api().EventRecord(upload_event_, stream_), "upload event");
+        upload_pending_ = true;
+        return;
+      }
+    }
     check(api().MemcpyHtoDAsync(ptr(dst) + offset, src, bytes, stream_), "upload");
   }
 
   void download(void* dst, const Buffer& src, size_t bytes, size_t offset) override {
     if (!bytes) return;
     current();
+    if (bytes >= 65536 && api().MemHostAlloc && api().MemFreeHost &&
+        ensure_pinned(download_pinned_, download_pinned_bytes_, bytes)) {
+      check(api().MemcpyDtoHAsync(download_pinned_, ptr(src) + offset, bytes, stream_), "download");
+      check(api().StreamSynchronize(stream_), "download");
+      upload_pending_ = false;
+      std::memcpy(dst, download_pinned_, bytes);
+      return;
+    }
     check(api().MemcpyDtoHAsync(dst, ptr(src) + offset, bytes, stream_), "download");
     check(api().StreamSynchronize(stream_), "download");
+    upload_pending_ = false;
   }
 
   void fill(const Buffer& dst, uint8_t value, size_t bytes, size_t offset) override {
@@ -209,6 +257,7 @@ class CudaDevice final : public Device {
   void synchronize() override {
     current();
     check(api().StreamSynchronize(stream_), "synchronize");
+    upload_pending_ = false;
   }
 
  protected:
@@ -237,11 +286,35 @@ class CudaDevice final : public Device {
  private:
   static CUdeviceptr ptr(const Buffer& b) { return static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(b.native())); }
   void current() { api().CtxSetCurrent(context_); }
+  bool ensure_pinned(void*& ptr_ref, size_t& cap, size_t bytes) {
+    if (cap >= bytes && ptr_ref) return true;
+    const Api& cu = api();
+    if (!cu.MemHostAlloc || !cu.MemFreeHost) return false;
+    if (ptr_ref) {
+      cu.MemFreeHost(ptr_ref);
+      ptr_ref = nullptr;
+      cap = 0;
+    }
+    const size_t alloc_bytes = (bytes + 65535u) & ~size_t(65535u);
+    if (cu.MemHostAlloc(&ptr_ref, alloc_bytes, CU_MEMHOSTALLOC_PORTABLE) != 0) {
+      ptr_ref = nullptr;
+      cap = 0;
+      return false;
+    }
+    cap = alloc_bytes;
+    return true;
+  }
 
   CUdevice device_ = 0;
   CUcontext context_ = nullptr;
   CUstream stream_ = nullptr;
   CUmodule module_ = nullptr;
+  CUevent upload_event_ = nullptr;
+  void* upload_pinned_ = nullptr;
+  size_t upload_pinned_bytes_ = 0;
+  void* download_pinned_ = nullptr;
+  size_t download_pinned_bytes_ = 0;
+  bool upload_pending_ = false;
   std::string name_;
 };
 

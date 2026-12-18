@@ -5,16 +5,36 @@ Longer notes for each release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.
 ## Unreleased
 
 Added
-- **Detail guard** (Safeguards, off by default; `detail_guard` on the command
-  line): after cleaning, every repaired spot is checked against the previous
-  and next frames of the same shot, and the source is given back where the
-  cleaning removed real moving detail (grain, edges, highlights) rather than
-  dirt. Spots whose removed signal is mostly colour, contained one-frame
-  defects and spots with no detail to protect keep their repair. In blind
-  tests on unseen frames its few losses were all on stain-damaged colour
-  negative, so leave it off on such material. Off
-  renders exactly as before; the check runs on the host, so every backend
-  gives the same frames.
+- **Detail guard (high frequency)** (**Cleaning**, off by default; `detail_guard`
+  on the command line): after cleaning, every repaired spot is checked against the
+  previous and next frames of the same shot, and the source is given back where
+  the cleaning removed real moving detail (grain, edges, highlights) rather than
+  dirt. Spots whose removed signal is mostly colour, contained one-frame defects
+  and spots with no detail to protect keep their repair. In blind tests on unseen
+  frames its few losses were all on stain-damaged colour negative, so leave it off
+  on such material. Off renders bit-identically to 2.2; the check runs on the GPU
+  across Metal, CUDA, OpenCL and CPU with identical output on every backend.
+
+Changed
+- **Simplified Inspector menu**: flattened the nested cleaning sub-groups into a
+  single **Cleaning** group holding the four everyday controls (**Sensitivity**,
+  **Motion guard**, **Detail guard (high frequency)**, **Analyse**), with
+  **Auto recovery (AI)** clearly separated and collapsed by default, and expert
+  controls moved into **Advanced cleaning** (collapsed by default). Existing
+  project files and saved cleaning profiles remain compatible.
+- **GPU engine and host transport performance**:
+  - Ported Detail guard difference detection, ROI extraction, feathered masking
+    and blending onto the GPU (cutting Detail guard overhead from ~2–3× slower to
+    a few milliseconds per frame across Metal, CUDA and OpenCL).
+  - Optimized core GPU kernels across Metal, CUDA and OpenCL (hardware 4-byte SAD
+    instructions on CUDA/AMD OpenCL and SWAR lanes on Metal, compacted active-block
+    byte searches, tiled Gaussian/contrast/finish passes, GPU-side bounds init,
+    and batched scene-error downloads) while preserving bit-exact output on all
+    58 reference engine hashes.
+  - Optimized OFX host GPU transport and backends: Apple Silicon zero-copy Shared
+    input path, pooled staging buffers, unbroken Metal compute encoders, pinned
+    CUDA staging buffers, persistent OFX row thread pool and single-pass source
+    packing.
 
 ## 2.2.0
 

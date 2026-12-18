@@ -10,6 +10,7 @@
 
 #include "gpu/device.h"
 #include "kernels/kernel_source.h"
+#include "kernels/params.h"
 
 namespace adr {
 namespace {
@@ -23,6 +24,8 @@ class MetalDevice final : public Device {
       if (index < 0 || index >= (int)devices.count) throw Error("Metal device index out of range");
       device_ = devices[index];
       queue_ = [device_ newCommandQueue];
+      free_stages_ = [NSMutableArray array];
+      inflight_stages_ = [NSMutableArray array];
       NSError* error = nil;
       MTLCompileOptions* options = [MTLCompileOptions new];
       if (@available(macOS 15.0, *)) {
@@ -58,11 +61,18 @@ class MetalDevice final : public Device {
 
   void upload(const Buffer& dst, const void* src, size_t bytes, size_t offset) override {
     if (!bytes) return;
-    // Stage through a fresh buffer so pooled destinations still read by queued
-    // work are never overwritten early. The command buffer retains the stage.
-    id<MTLBuffer> stage = [device_ newBufferWithBytes:src
-                                               length:bytes
-                                              options:MTLResourceStorageModeShared];
+    reclaim_completed();
+    // On unified/shared storage with no GPU work in flight, copy directly into
+    // dst without allocating a staging buffer or opening a blit encoder.
+    if (!command_ && !last_) {
+      std::memcpy(static_cast<char*>(buffer(dst).contents) + offset, src, bytes);
+      return;
+    }
+    // Stage through a pooled shared buffer so destinations still read by queued
+    // work are never overwritten early. Reclaimed once the command buffer completes.
+    id<MTLBuffer> stage = acquire_stage(bytes);
+    std::memcpy(stage.contents, src, bytes);
+    [inflight_stages_ addObject:stage];
     id<MTLBlitCommandEncoder> blit = blit_encoder();
     [blit copyFromBuffer:stage sourceOffset:0 toBuffer:buffer(dst) destinationOffset:offset size:bytes];
   }
@@ -74,12 +84,25 @@ class MetalDevice final : public Device {
 
   void fill(const Buffer& dst, uint8_t value, size_t bytes, size_t offset) override {
     if (!bytes) return;
+    if (compute_ && (offset & 3) == 0 && (bytes & 3) == 0 && bytes <= 16u * 1024u * 1024u) {
+      const int words = int(bytes / 4);
+      FillParams p{words, int(offset / 4), 0x01010101u * uint32_t(value)};
+      Device::launch("adr_fill_words", Dim3{words, 1, 1}, Dim3{256, 1, 1}, {&dst}, p);
+      return;
+    }
     [blit_encoder() fillBuffer:buffer(dst) range:NSMakeRange(offset, bytes) value:value];
   }
 
   void copy(const Buffer& dst, const Buffer& src, size_t bytes, size_t dst_offset,
             size_t src_offset) override {
     if (!bytes) return;
+    if (compute_ && (dst_offset & 3) == 0 && (src_offset & 3) == 0 && (bytes & 3) == 0 &&
+        bytes <= 16u * 1024u * 1024u) {
+      const int words = int(bytes / 4);
+      CopyParams p{words, int(dst_offset / 4), int(src_offset / 4)};
+      Device::launch("adr_copy_words", Dim3{words, 1, 1}, Dim3{256, 1, 1}, {&dst, &src}, p);
+      return;
+    }
     [blit_encoder() copyFromBuffer:buffer(src)
                       sourceOffset:src_offset
                           toBuffer:buffer(dst)
@@ -127,6 +150,7 @@ class MetalDevice final : public Device {
       }
       last_ = nil;
     }
+    recycle_inflight_stages();
   }
 
  protected:
@@ -195,6 +219,46 @@ class MetalDevice final : public Device {
     return blit_;
   }
 
+  id<MTLBuffer> acquire_stage(size_t bytes) {
+    NSUInteger best_idx = NSNotFound;
+    size_t best_len = SIZE_MAX;
+    const size_t max_len = bytes * 2 + 65536;
+    for (NSUInteger i = 0; i < free_stages_.count; ++i) {
+      const size_t len = free_stages_[i].length;
+      if (len >= bytes && len <= max_len && len < best_len) {
+        best_len = len;
+        best_idx = i;
+      }
+    }
+    if (best_idx != NSNotFound) {
+      id<MTLBuffer> b = free_stages_[best_idx];
+      [free_stages_ removeObjectAtIndex:best_idx];
+      free_stage_bytes_ -= b.length;
+      return b;
+    }
+    id<MTLBuffer> b = [device_ newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (!b) throw Error("Metal staging allocation failed");
+    return b;
+  }
+
+  void recycle_inflight_stages() {
+    static constexpr size_t kMaxStagePoolBytes = 128u * 1024u * 1024u;
+    for (id<MTLBuffer> b in inflight_stages_) {
+      if (free_stage_bytes_ + b.length <= kMaxStagePoolBytes) {
+        [free_stages_ addObject:b];
+        free_stage_bytes_ += b.length;
+      }
+    }
+    [inflight_stages_ removeAllObjects];
+  }
+
+  void reclaim_completed() {
+    if (last_ && last_.status == MTLCommandBufferStatusCompleted) {
+      last_ = nil;
+      if (!command_) recycle_inflight_stages();
+    }
+  }
+
   std::recursive_mutex mutex_;
   std::vector<void*> pipelines_;
   id<MTLDevice> device_ = nil;
@@ -204,6 +268,9 @@ class MetalDevice final : public Device {
   id<MTLCommandBuffer> last_ = nil;
   id<MTLComputeCommandEncoder> compute_ = nil;
   id<MTLBlitCommandEncoder> blit_ = nil;
+  NSMutableArray<id<MTLBuffer>>* free_stages_ = nil;
+  NSMutableArray<id<MTLBuffer>>* inflight_stages_ = nil;
+  size_t free_stage_bytes_ = 0;
 };
 
 }  // namespace
