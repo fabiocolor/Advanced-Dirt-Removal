@@ -3,6 +3,7 @@
 #include <array>
 #include <cstring>
 
+#include "kernels/params_detect.h"
 #include "kernels/params_repair.h"
 #include "stages/repair.h"
 
@@ -76,11 +77,39 @@ RepairFinishParams repair_finish_params(int h, int w, bool hdr, bool smoothing) 
 // codes: six (H,W) int32 planes (repaired RGB, original RGB). table: HDR codes or unused.
 // channel >= 0 computes only codes[channel], codes[3 + channel] and that vblur plane.
 Tensor repair_source_bounds(Device& device, const Buffer& original, int h, int w) {
-  const int32_t init[2] = {0x7fffffff, int32_t(0x80000000)};
-  Tensor bounds = upload(device, DType::i32, {2}, init);
+  Tensor bounds = empty(device, DType::i32, {2});
+  SizeParams init_p{2};
+  device.launch("repair_init_bounds", grid1(1), Dim3{1, 1, 1}, {bounds.b()}, init_p);
   SizeParams p{h * w * 3};
-  device.launch("repair_source_bounds", grid1(256 * 1024), kGroup1, {&original, bounds.b()}, p);
+  device.launch("repair_source_bounds", grid1(256 * 128), kGroup1, {&original, bounds.b()}, p);
   return bounds;
+}
+
+void repair_finish_fused(Device& device, const Tensor& features, const Buffer& original, const Tensor* table,
+                         const Buffer& output, int h, int w, const Controls& controls, const Tensor& bounds) {
+  RepairFinishParams fp = repair_finish_params(h, w, controls.extended_range, true);
+  const Buffer* tb = table ? table->b() : features.b();
+  Tensor mask = empty(device, DType::u8, {3, h, w});
+  Tensor row_sums = zeros(device, DType::i32, {3, h});
+  Tensor vblur = empty(device, DType::f32, {3, h, w});
+  device.launch("repair_finish_codes_fused", grid2(w, h), kGroup2,
+                {features.b(), &original, tb, bounds.b(), mask.b(), row_sums.b(), vblur.b()}, fp);
+
+  const int blocks = (w - 2) / 8;
+  const long long denominator = (long long)(w - 2) * 2 + (long long)(blocks + 1) * 8 * (h - 2);
+  const float factor = float(1.5 - std::max(.5, double(controls.repair_weight())));
+  const auto thresholds = controls.blend_thresholds();
+  DetectContrastParams cp{h, w, float(denominator), factor, thresholds.first, thresholds.second};
+
+  Tensor totals = empty(device, DType::i32, {3});
+  device.launch("detect_contrast_totals", Dim3{256, 3, 1}, Dim3{256, 1, 1}, {row_sums.b(), totals.b()}, cp);
+  row_sums = Tensor();
+
+  const auto g = repair_gaussian_coefficients();
+  RepairFinishFusedParams bp{h, w, g[0], g[1], g[2], g[3], g[4], float(denominator), factor, thresholds.first,
+                             thresholds.second};
+  device.launch("repair_finish_blend_fused", grid2(w, h), kGroup2,
+                {features.b(), vblur.b(), bounds.b(), mask.b(), totals.b(), &output}, bp);
 }
 
 void repair_finish_codes(Device& device, const Tensor& features, const Buffer& original, const Tensor* table,

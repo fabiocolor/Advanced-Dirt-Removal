@@ -113,8 +113,7 @@ Search packed_search(Device& device, const Tensor& current, const Tensor& refere
   require(p.ph / 2 <= p.h - 8 && p.pw / 2 <= p.w - 8, "motion: search window too large for the analysis image");
   require(p.ph * p.pw <= 1024, "motion: search window too large");
   p.scale = scale, p.blend_amount = blend_amount, p.gated = list ? 2 : gate ? 1 : 0, p.threshold = -1;
-  // Strip width 4 (motion_packed_search_4); 5 for 13/25-wide windows measured
-  // equal overall (Metal slightly faster, OpenCL slightly slower).
+  // Strip width 4 (motion_packed_search_4).
   const int strip = 4;
   strip_layout(p, strip);
   Search out;
@@ -237,10 +236,8 @@ Regularized regularize(Device& device, const Tensor& current, const Tensor& refe
   out.retested = empty(device, DType::u8, {gh, gw});
   out.vectors = empty(device, DType::i16, {gh, gw, 2});
   Tensor list = empty(device, DType::i32, {gh * gw});
-  MotionRegularizeParams p{h, w, gh, gw, scale, 40, 20, 2, penalty.dim(0) + penalty.dim(1), repair_amount, 2, 128};
-  p.bpg = kGroupThreads / p.tpb;
-  require(p.bpg <= 128 && 64 % p.tpb == 0, "motion: regularize segment size");
-  device.launch("motion_regularize", grid1(size_t(grid_size(gh * gw, p.bpg)) * kGroupThreads), kGroup1,
+  MotionRegularizeParams p{h, w, gh, gw, scale, 40, 20, 2, penalty.dim(0) + penalty.dim(1), repair_amount, 8, 32};
+  device.launch("motion_regularize", grid1(size_t(grid_size(gh * gw, 32)) * kGroupThreads), kGroup1,
           {current.b(), reference.b(), prior.b(), block_error.b(), global_vector.b(), rows.b(), texture.b(),
            out.selected.b(), out.retested.b(), out.vectors.b(), list.b(), count.b()},
           p);
@@ -358,8 +355,36 @@ PairMotion estimate_pair(Device& device, const Prepared& current, const Prepared
       const std::string tag = "B" + std::to_string(block) + " ";
       Search up = upsample(device, a, b, flow, block, 1, 1, 8, 52);
       profile_step(device, tag + "upsample");
-      Tensor gate = filter_error(device, up.error);
-      search = byte_search(device, a, b, up.vectors, table, block, 4, &up.error, &gate, &thresholds, index - 1, false);
+      if ((a.dim(1) & 3) == 0 && ((block == 8 && table.dim(0) == 9 && table.dim(1) == 9) ||
+                                  (block == 4 && table.dim(0) == 5 && table.dim(1) == 5))) {
+        MotionSearchParams p = search_params(a, table, block);
+        p.scale = 1, p.blend_amount = 4, p.gated = 2, p.threshold = index - 1;
+        search.vectors = empty(device, DType::i16, {p.gh, p.gw, 2});
+        search.error = empty(device, DType::u8, {p.gh, p.gw});
+        Tensor active_list = empty(device, DType::i32, {std::max(p.gh * p.gw, 1)});
+        Tensor active_count = zeros(device, DType::i32, {1});
+        MotionFilterCompactParams fp{p.gh, p.gw, index - 1};
+        device.launch("motion_filter_compact", grid2(p.gw, p.gh), kGroup2,
+                      {up.error.b(), up.vectors.b(), thresholds.b(), search.vectors.b(), search.error.b(),
+                       active_list.b(), active_count.b()},
+                      fp);
+        if (block == 4) {
+          device.launch("motion_byte_search_4_5_list", grid1(size_t(p.gh) * p.gw), Dim3{64, 1, 1},
+                        {a.b(), b.b(), up.vectors.b(), table.b(), active_list.b(), active_count.b(),
+                         search.vectors.b(), search.error.b()},
+                        p);
+        } else {
+          strip_layout(p, 9);
+          device.launch("motion_byte_search_8_9_list",
+                        grid1(size_t(grid_size(p.gh * p.gw, p.bpg)) * p.tpb * p.bpg), Dim3{p.tpb * p.bpg, 1, 1},
+                        {a.b(), b.b(), up.vectors.b(), table.b(), active_list.b(), active_count.b(),
+                         search.vectors.b(), search.error.b()},
+                        p);
+        }
+      } else {
+        Tensor gate = filter_error(device, up.error);
+        search = byte_search(device, a, b, up.vectors, table, block, 4, &up.error, &gate, &thresholds, index - 1, false);
+      }
       profile_step(device, tag + "search");
     }
     out.levels.push_back(search.vectors);

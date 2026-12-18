@@ -89,6 +89,9 @@ class Device {
                     size_t src_offset = 0) = 0;
 
   KernelHandle* kernel(const std::string& name);
+  void profile_launch(KernelHandle* kernel, Dim3 threads, Dim3 group,
+                      std::initializer_list<const Buffer*> buffers, const void* params,
+                      size_t params_bytes);
   // threads: total work items (rounded up to whole groups); group: work-group size.
   virtual void launch(KernelHandle* kernel, Dim3 threads, Dim3 group,
                       std::initializer_list<const Buffer*> buffers, const void* params,
@@ -96,7 +99,7 @@ class Device {
   template <class P>
   void launch(const std::string& name, Dim3 threads, Dim3 group,
               std::initializer_list<const Buffer*> buffers, const P& params) {
-    launch(kernel(name), threads, group, buffers, &params, sizeof(P));
+    profile_launch(kernel(name), threads, group, buffers, &params, sizeof(P));
   }
   // Submits queued work without waiting.
   virtual void flush() = 0;

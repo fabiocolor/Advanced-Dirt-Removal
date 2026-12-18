@@ -1,9 +1,59 @@
 #include "gpu/device.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 namespace adr {
+
+namespace {
+struct KernelProfiler {
+  bool on = std::getenv("ADR_KERNEL_PROFILE") != nullptr;
+  std::mutex mu;
+  struct Entry { int calls = 0; double ms = 0; };
+  std::map<std::string, Entry> stats;
+  void record(const std::string& name, double ms) {
+    std::lock_guard<std::mutex> lock(mu);
+    auto& e = stats[name];
+    e.calls++;
+    e.ms += ms;
+  }
+  ~KernelProfiler() {
+    if (!on || stats.empty()) return;
+    std::vector<std::pair<std::string, Entry>> rows(stats.begin(), stats.end());
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+    double sum = 0;
+    for (const auto& r : rows) sum += r.second.ms;
+    std::fprintf(stderr, "=== KERNEL PROFILE (total %.1f ms) ===\n", sum);
+    for (const auto& r : rows)
+      std::fprintf(stderr, "  %-28s %5d calls  %8.1f ms  (%5.1f%%)  avg %.3f ms\n",
+                   r.first.c_str(), r.second.calls, r.second.ms, 100.0 * r.second.ms / std::max(sum, 1e-6),
+                   r.second.ms / std::max(1, r.second.calls));
+  }
+};
+KernelProfiler& kernel_profiler() {
+  static KernelProfiler p;
+  return p;
+}
+}  // namespace
+
+void Device::profile_launch(KernelHandle* kernel, Dim3 threads, Dim3 group,
+                            std::initializer_list<const Buffer*> buffers, const void* params,
+                            size_t params_bytes) {
+  auto& prof = kernel_profiler();
+  if (!prof.on) {
+    launch(kernel, threads, group, buffers, params, params_bytes);
+    return;
+  }
+  synchronize();
+  auto t0 = std::chrono::steady_clock::now();
+  launch(kernel, threads, group, buffers, params, params_bytes);
+  synchronize();
+  double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  prof.record(kernel->name, ms);
+}
 
 Buffer::Buffer(Device* device, BufferHandle handle) : state_(std::make_shared<State>()) {
   state_->device = device;

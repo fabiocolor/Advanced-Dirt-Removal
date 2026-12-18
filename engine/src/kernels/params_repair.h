@@ -42,6 +42,13 @@ typedef struct {
 } RepairGaussianParams;
 
 typedef struct {
+  int h, w;
+  float g0, g1, g2, g3, g4;
+  float denominator, factor;
+  int base_low, base_high;
+} RepairFinishFusedParams;
+
+typedef struct {
   int n;
   int channel;
   int channels;

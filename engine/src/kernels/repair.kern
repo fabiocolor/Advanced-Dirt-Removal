@@ -19,31 +19,45 @@ DEVICE_FN float repair_compensate_at(GLOBAL const float* ref, int h, int w, int 
   const int x2 = xx * 2 + vx, y2 = yy * 2 + vy;
   const int x = x2 >> 1, y = y2 >> 1, fx = x2 & 1, fy = y2 & 1;
   if (!(fx | fy)) return repair_px(ref, h, w, x, y);
-  float a[4][4];
-  for (int j = 0; j < 4; ++j)
-    for (int i = 0; i < 4; ++i) a[j][i] = repair_px(ref, h, w, x + i - 1, y + j - 1);
   float value;
   if (!fy) {
-    value = ((a[1][0] + a[1][3]) * (-8.0f) + (a[1][1] + a[1][2]) * 40.0f) * (1.0f / 64.0f);
+    const int cy = adr_clampi(y, 0, h - 1) * w;
+    const float a0 = ref[cy + adr_clampi(x - 1, 0, w - 1)];
+    const float a1 = ref[cy + adr_clampi(x, 0, w - 1)];
+    const float a2 = ref[cy + adr_clampi(x + 1, 0, w - 1)];
+    const float a3 = ref[cy + adr_clampi(x + 2, 0, w - 1)];
+    value = ((a0 + a3) * (-8.0f) + (a1 + a2) * 40.0f) * (1.0f / 64.0f);
   } else if (!fx) {
-    value = ((a[0][1] + a[3][1]) * (-8.0f) + (a[1][1] + a[2][1]) * 40.0f) * (1.0f / 64.0f);
-  } else if (block == 4 || ((h | w) & 1)) {
-    /* General stencil: also used for 2x2 blocks on odd planes. */
-    const float outer_y = (-(a[0][1] + a[0][2]) - (a[3][1] + a[3][2])) * 5.0f;
-    const float outer_x = ((a[1][0] + a[1][3]) + (a[2][0] + a[2][3])) * (-5.0f);
-    const float middle = ((a[1][1] + a[1][2]) + (a[2][1] + a[2][2])) * 25.0f;
-    const float corners = ((a[0][0] + a[0][3]) + a[3][0]) + a[3][3];
-    value = (outer_y + (outer_x + (middle + corners))) * (1.0f / 64.0f);
+    const int cx = adr_clampi(x, 0, w - 1);
+    const float a0 = ref[adr_clampi(y - 1, 0, h - 1) * w + cx];
+    const float a1 = ref[adr_clampi(y, 0, h - 1) * w + cx];
+    const float a2 = ref[adr_clampi(y + 1, 0, h - 1) * w + cx];
+    const float a3 = ref[adr_clampi(y + 2, 0, h - 1) * w + cx];
+    value = ((a0 + a3) * (-8.0f) + (a1 + a2) * 40.0f) * (1.0f / 64.0f);
   } else {
-    const int bx = x - (xx & 1), by = y - (yy & 1);
-    const int edge = bx < 1 || bx >= w - 3 || by < 1 || by >= h - 3;
-    const int alt = (xx & 1) && edge;
-    float r[4];
+    float a[4][4];
     for (int j = 0; j < 4; ++j) {
-      const float middle = (a[j][1] + a[j][2]) * 5.0f;
-      r[j] = alt ? (a[j][0] - middle) + a[j][3] : (a[j][0] + a[j][3]) - middle;
+      const int ry = adr_clampi(y + j - 1, 0, h - 1) * w;
+      for (int i = 0; i < 4; ++i) a[j][i] = ref[ry + adr_clampi(x + i - 1, 0, w - 1)];
     }
-    value = ((r[0] - (r[1] + r[2]) * 5.0f) + r[3]) * (1.0f / 64.0f);
+    if (block == 4 || ((h | w) & 1)) {
+      /* General stencil: also used for 2x2 blocks on odd planes. */
+      const float outer_y = (-(a[0][1] + a[0][2]) - (a[3][1] + a[3][2])) * 5.0f;
+      const float outer_x = ((a[1][0] + a[1][3]) + (a[2][0] + a[2][3])) * (-5.0f);
+      const float middle = ((a[1][1] + a[1][2]) + (a[2][1] + a[2][2])) * 25.0f;
+      const float corners = ((a[0][0] + a[0][3]) + a[3][0]) + a[3][3];
+      value = (outer_y + (outer_x + (middle + corners))) * (1.0f / 64.0f);
+    } else {
+      const int bx = x - (xx & 1), by = y - (yy & 1);
+      const int edge = bx < 1 || bx >= w - 3 || by < 1 || by >= h - 3;
+      const int alt = (xx & 1) && edge;
+      float r[4];
+      for (int j = 0; j < 4; ++j) {
+        const float middle = (a[j][1] + a[j][2]) * 5.0f;
+        r[j] = alt ? (a[j][0] - middle) + a[j][3] : (a[j][0] + a[j][3]) - middle;
+      }
+      value = ((r[0] - (r[1] + r[2]) * 5.0f) + r[3]) * (1.0f / 64.0f);
+    }
   }
   return adr_clampf(value, -REPAIR_FLT_MAX, REPAIR_FLT_MAX);
 }
@@ -127,6 +141,14 @@ DEVICE_FN int repair_float_key(float v) {
 }
 DEVICE_FN float repair_key_float(int k) { return adr_as_float(k >= 0 ? k : k ^ 0x7fffffff); }
 
+/* Device-side init of bounds {INT_MAX, INT_MIN} to avoid blocking host uploads. */
+KERNEL void repair_init_bounds(GLOBAL int* bounds, PARAMS(SizeParams) KARGS) {
+  if (GID_X == 0) {
+    bounds[0] = 0x7fffffff;
+    bounds[1] = (int)0x80000000;
+  }
+}
+
 /* Per-frame source min/max over every channel as two order-preserving keys.
  * bounds must be pre-filled with {INT_MAX, INT_MIN}. */
 KERNEL void repair_source_bounds(GLOBAL const float* source, GLOBAL ATOMIC_INT* bounds, PARAMS(SizeParams) KARGS) {
@@ -134,7 +156,7 @@ KERNEL void repair_source_bounds(GLOBAL const float* source, GLOBAL ATOMIC_INT* 
   LOCAL int hi[256];
   const int lid = LID_X;
   int a = 0x7fffffff, b = (int)0x80000000;
-  for (int i = GID_X; i < p.n; i += LSIZE_X * 1024) {
+  for (int i = GID_X; i < p.n; i += LSIZE_X * 128) {
     const int k = repair_float_key(source[i]);
     a = adr_mini(a, k);
     b = adr_maxi(b, k);
@@ -383,5 +405,221 @@ KERNEL void repair_finish_blend(GLOBAL const float* features, GLOBAL const float
     t = t + row[xp2] * p.g4;
     const int mask = c == 0 ? (int)b0[i] : c == 1 ? (int)b1[i] : (int)b2[i];
     out[top * 3 + c] = repair_blend_value(t, repair_rgb_out_at(features, n, i, c, bounds), mask, 1, x, y, p.w);
+  }
+}
+
+/* Fused finish_rgb pass 1: single LOCAL-tiled pass over all 3 channels.
+ * Converts YUV -> RGB once, computes vertical Gaussian vblur (3,H,W),
+ * 3x3 contrast mask (3,H,W), and per-row noise sums without intermediate rc/oc buffers. */
+KERNEL void repair_finish_codes_fused(GLOBAL const float* features, GLOBAL const float* original,
+                                      GLOBAL const int* table, GLOBAL const int* bounds, GLOBAL uchar* mask,
+                                      GLOBAL ATOMIC_INT* row_sums, GLOBAL float* vblur,
+                                      PARAMS(RepairFinishParams) KARGS) {
+  LOCAL float s_v[3 * 20 * 16];
+  LOCAL ushort s_rc[3 * 18 * 18];
+  LOCAL ushort s_oc[3 * 18 * 18];
+  LOCAL int s_rsum[3 * 256];
+  const int lx = LID_X, ly = LID_Y, lid = ly * 16 + lx;
+  const int gx0 = GROUP_X * 16, gy0 = GROUP_Y * 16;
+  const int n = p.h * p.w;
+  const float m = repair_key_float(bounds[0]), M = repair_key_float(bounds[1]);
+  const float hi = M > 1.0f ? M : 1.0f;
+  const int clamp_lo = m >= 0.0f;
+  const int sx = adr_mini(gx0 + lx, p.w - 1);
+  for (int ry = ly; ry < 20; ry += 16) {
+    const int sy = adr_clampi(gy0 + ry - 2, 0, p.h - 1);
+    const int si = sy * p.w + sx;
+    const float Y = features[si], U = features[n + si], V = features[2 * n + si];
+    float r = repair_rgb(Y, U, V, 0);
+    float g = repair_rgb(Y, U, V, 1);
+    float b = repair_rgb(Y, U, V, 2);
+    r = r < hi ? r : hi;
+    g = g < hi ? g : hi;
+    b = b < hi ? b : hi;
+    if (clamp_lo) {
+      r = r > 0.0f ? r : 0.0f;
+      g = g > 0.0f ? g : 0.0f;
+      b = b > 0.0f ? b : 0.0f;
+    }
+    const int vo = ry * 16 + lx;
+    s_v[0 * 320 + vo] = r;
+    s_v[1 * 320 + vo] = g;
+    s_v[2 * 320 + vo] = b;
+    if (ry >= 1 && ry <= 18) {
+      const int co = (ry - 1) * 18 + (lx + 1);
+      s_rc[0 * 324 + co] = (ushort)repair_code(r, p.hdr, table);
+      s_rc[1 * 324 + co] = (ushort)repair_code(g, p.hdr, table);
+      s_rc[2 * 324 + co] = (ushort)repair_code(b, p.hdr, table);
+    }
+  }
+  if (lid < 36) {
+    const int side = lid / 18, ty = lid - side * 18;
+    const int hsx = adr_clampi(side ? gx0 + 16 : gx0 - 1, 0, p.w - 1);
+    const int hsy = adr_clampi(gy0 + ty - 1, 0, p.h - 1);
+    const int si = hsy * p.w + hsx;
+    const float Y = features[si], U = features[n + si], V = features[2 * n + si];
+    float r = repair_rgb(Y, U, V, 0);
+    float g = repair_rgb(Y, U, V, 1);
+    float b = repair_rgb(Y, U, V, 2);
+    r = r < hi ? r : hi;
+    g = g < hi ? g : hi;
+    b = b < hi ? b : hi;
+    if (clamp_lo) {
+      r = r > 0.0f ? r : 0.0f;
+      g = g > 0.0f ? g : 0.0f;
+      b = b > 0.0f ? b : 0.0f;
+    }
+    const int co = ty * 18 + (side ? 17 : 0);
+    s_rc[0 * 324 + co] = (ushort)repair_code(r, p.hdr, table);
+    s_rc[1 * 324 + co] = (ushort)repair_code(g, p.hdr, table);
+    s_rc[2 * 324 + co] = (ushort)repair_code(b, p.hdr, table);
+  }
+  for (int k = lid; k < 324; k += 256) {
+    const int ty = k / 18, tx = k - ty * 18;
+    const int osx = adr_clampi(gx0 + tx - 1, 0, p.w - 1);
+    const int osy = adr_clampi(gy0 + ty - 1, 0, p.h - 1);
+    const int top3 = ((p.h - 1 - osy) * p.w + osx) * 3;
+    s_oc[0 * 324 + k] = (ushort)repair_code(original[top3 + 0], p.hdr, table);
+    s_oc[1 * 324 + k] = (ushort)repair_code(original[top3 + 1], p.hdr, table);
+    s_oc[2 * 324 + k] = (ushort)repair_code(original[top3 + 2], p.hdr, table);
+  }
+  BARRIER;
+  const int x = gx0 + lx, y = gy0 + ly;
+  int contrib0 = 0, contrib1 = 0, contrib2 = 0;
+  if (x < p.w && y < p.h) {
+    const int i = y * p.w + x;
+    const int cidx = (ly + 1) * 18 + (lx + 1);
+    const int is_border_y = (y == 0 || y == p.h - 1);
+    const int blocks = (p.w - 2) / 8;
+    const int row_mult = is_border_y ? (x >= 1 && x < p.w - 1 ? 1 : 0)
+                                     : ((x >= 1 && x < 1 + blocks * 8 ? 1 : 0) + (x >= p.w - 9 && x < p.w - 1 ? 1 : 0));
+    for (int c = 0; c < 3; ++c) {
+      const int vbase = c * 320 + lx;
+      float t = 0.0f;
+      t = t + s_v[vbase + (ly + 0) * 16] * p.g0;
+      t = t + s_v[vbase + (ly + 1) * 16] * p.g1;
+      t = t + s_v[vbase + (ly + 2) * 16] * p.g2;
+      t = t + s_v[vbase + (ly + 3) * 16] * p.g3;
+      t = t + s_v[vbase + (ly + 4) * 16] * p.g4;
+      vblur[c * n + i] = t;
+
+      const int cbase = c * 324;
+      const int rc = (int)s_rc[cbase + cidx], oc = (int)s_oc[cbase + cidx];
+      int a_sum = 0, b_sum = 0, d_sum = 0, d_max = 0;
+      for (int dy = 0; dy < 3; ++dy) {
+        const int row = cbase + (ly + dy) * 18 + lx;
+        for (int dx = 0; dx < 3; ++dx) {
+          if (dx == 1 && dy == 1) continue;
+          const int a = adr_absi((int)s_rc[row + dx] - rc);
+          const int b = adr_absi((int)s_oc[row + dx] - oc);
+          const int d = adr_maxi(a - b, 0);
+          a_sum += a;
+          b_sum += b;
+          d_sum += d;
+          d_max = adr_maxi(d_max, d);
+        }
+      }
+      const int scale = adr_maxi(128 - ((a_sum + b_sum) >> 4), 1);
+      mask[c * n + i] = (uchar)adr_clampi(((d_sum + 2 * d_max) * scale + 256) >> 9, 0, 255);
+      const int contrib = is_border_y ? (row_mult ? ((b_sum + 4) >> 3) : 0) : (b_sum * row_mult);
+      if (c == 0) contrib0 = contrib;
+      else if (c == 1) contrib1 = contrib;
+      else contrib2 = contrib;
+    }
+  }
+  s_rsum[0 * 256 + lid] = contrib0;
+  s_rsum[1 * 256 + lid] = contrib1;
+  s_rsum[2 * 256 + lid] = contrib2;
+  BARRIER;
+  if (lx < 8) {
+    s_rsum[0 * 256 + lid] += s_rsum[0 * 256 + lid + 8];
+    s_rsum[1 * 256 + lid] += s_rsum[1 * 256 + lid + 8];
+    s_rsum[2 * 256 + lid] += s_rsum[2 * 256 + lid + 8];
+  }
+  BARRIER;
+  if (lx < 4) {
+    s_rsum[0 * 256 + lid] += s_rsum[0 * 256 + lid + 4];
+    s_rsum[1 * 256 + lid] += s_rsum[1 * 256 + lid + 4];
+    s_rsum[2 * 256 + lid] += s_rsum[2 * 256 + lid + 4];
+  }
+  BARRIER;
+  if (lx < 2) {
+    s_rsum[0 * 256 + lid] += s_rsum[0 * 256 + lid + 2];
+    s_rsum[1 * 256 + lid] += s_rsum[1 * 256 + lid + 2];
+    s_rsum[2 * 256 + lid] += s_rsum[2 * 256 + lid + 2];
+  }
+  BARRIER;
+  if (lx == 0 && y < p.h) {
+    const int s0 = s_rsum[0 * 256 + lid] + s_rsum[0 * 256 + lid + 1];
+    const int s1 = s_rsum[1 * 256 + lid] + s_rsum[1 * 256 + lid + 1];
+    const int s2 = s_rsum[2 * 256 + lid] + s_rsum[2 * 256 + lid + 1];
+    if (s0) ATOMIC_ADD(&row_sums[0 * p.h + y], s0);
+    if (s1) ATOMIC_ADD(&row_sums[1 * p.h + y], s1);
+    if (s2) ATOMIC_ADD(&row_sums[2 * p.h + y], s2);
+  }
+}
+
+/* Fused finish_rgb pass 2: single-barrier LOCAL-tiled horizontal Gaussian + inline
+ * contrast remap + coalesced vertical flip into interleaved top-down RGB. */
+KERNEL void repair_finish_blend_fused(GLOBAL const float* features, GLOBAL const float* vblur,
+                                      GLOBAL const int* bounds, GLOBAL const uchar* mask, GLOBAL const int* totals,
+                                      GLOBAL float* out, PARAMS(RepairFinishFusedParams) KARGS) {
+  LOCAL float s_vb[3 * 16 * 20];
+  LOCAL float s_out[16 * 48];
+  LOCAL int s_remap[12];
+  const int lx = LID_X, ly = LID_Y, lid = ly * 16 + lx;
+  if (lid < 3) {
+    const float noise = (float)totals[lid] / p.denominator;
+    const float value = (noise - 15.0f) * p.factor;
+    const int shift = (int)(value + (value >= 0.0f ? 0.5f : -0.5f));
+    const int low = adr_clampi(p.base_low + shift, 4, 251);
+    const int high = adr_mini(adr_maxi(p.base_high + shift, low + 4), 255);
+    const int span = high - low;
+    const int coarse = 255 / (span * 2);
+    const int fractional = (255 - 2 * coarse * span) * 8192 / span;
+    s_remap[lid * 4 + 0] = low;
+    s_remap[lid * 4 + 1] = span;
+    s_remap[lid * 4 + 2] = coarse;
+    s_remap[lid * 4 + 3] = fractional;
+  }
+  const int gx0 = GROUP_X * 16, gy0 = GROUP_Y * 16;
+  const int x = gx0 + lx, y = gy0 + ly;
+  const int n = p.h * p.w;
+  const int sy = adr_mini(y, p.h - 1);
+  for (int c = 0; c < 3; ++c) {
+    GLOBAL const float* row = vblur + c * n + sy * p.w;
+    for (int col = lx; col < 20; col += 16)
+      s_vb[c * 320 + ly * 20 + col] = row[adr_clampi(gx0 + col - 2, 0, p.w - 1)];
+  }
+  BARRIER;
+  if (x < p.w && y < p.h) {
+    const int i = y * p.w + x;
+    const int sx = adr_clampi(x, 1, p.w - 2);
+    const float m = repair_key_float(bounds[0]), M = repair_key_float(bounds[1]);
+    const float hi = M > 1.0f ? M : 1.0f;
+    const int clamp_lo = m >= 0.0f;
+    const float Y = features[i], U = features[n + i], V = features[2 * n + i];
+    for (int c = 0; c < 3; ++c) {
+      float v = repair_rgb(Y, U, V, c);
+      v = v < hi ? v : hi;
+      if (clamp_lo) v = v > 0.0f ? v : 0.0f;
+      const int base = c * 320 + ly * 20 + lx;
+      float t = 0.0f;
+      t = t + s_vb[base + 0] * p.g0;
+      t = t + s_vb[base + 1] * p.g1;
+      t = t + s_vb[base + 2] * p.g2;
+      t = t + s_vb[base + 3] * p.g3;
+      t = t + s_vb[base + 4] * p.g4;
+      const int bm = detect_remap(mask[c * n + y * p.w + sx], s_remap[c * 4 + 0], s_remap[c * 4 + 1], 0,
+                                  s_remap[c * 4 + 2], s_remap[c * 4 + 3]);
+      s_out[ly * 48 + lx * 3 + c] = repair_blend_value(t, v, bm, 1, x, y, p.w);
+    }
+  }
+  BARRIER;
+  if (y < p.h) {
+    const int cols = adr_mini(16, p.w - gx0);
+    const int total_f = cols * 3;
+    GLOBAL float* orow = out + ((p.h - 1 - y) * p.w + gx0) * 3;
+    for (int j = lx; j < total_f; j += 16) orow[j] = s_out[ly * 48 + j];
   }
 }

@@ -31,4 +31,8 @@ typedef struct {
   unsigned int value;
 } FillParams;
 
+typedef struct {
+  int n, dst_offset, src_offset;
+} CopyParams;
+
 #endif

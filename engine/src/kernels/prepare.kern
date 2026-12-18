@@ -43,9 +43,8 @@ KERNEL void prepare_float(GLOBAL const float* rgb, GLOBAL float* features, GLOBA
   for (int c = 0; c < 3; ++c) {
     features[c * n + i] = adr_feature(r, g, b, c);
     planes[i * 3 + c] = q[c];
-    packed[i * 4 + c] = q[c];
   }
-  packed[i * 4 + 3] = q[0];
+  ((GLOBAL uint*)packed)[i] = (uint)q[0] | ((uint)q[1] << 8) | ((uint)q[2] << 16) | ((uint)q[0] << 24);
   if (p.rgb_mode && p.hdr) {
     rgb_planes[i * 3 + 0] = hdr_bytes[adr_hdr_index(r)];
     rgb_planes[i * 3 + 1] = hdr_bytes[adr_hdr_index(g)];
@@ -69,16 +68,41 @@ DEVICE_FN int adr_reduce_weight(int mode, int k) {
 }
 
 /* Horizontal half of reduce_analysis_plane on packed (H,W,4) input: output
- * (H,OW,3) bytes, one thread per output sample and channel. */
-KERNEL void reduce_packed_h(GLOBAL const uchar* src, GLOBAL uchar* dst, PARAMS(ReduceParams) KARGS) {
-  const int x = GID_X, y = GID_Y, c = GID_Z;
-  if (x >= p.ow || y >= p.h || c >= 3) return;
-  int total = 0;
-  for (int k = 0; k < 8; ++k) {
-    const int wgt = adr_reduce_weight(p.mode, k);
-    if (wgt) total += (int)src[(y * p.w + adr_clampi(2 * x + k - 3, 0, p.w - 1)) * 4 + c] * wgt;
+ * (H,OW,3) bytes, one thread per output pixel reading each packed uint once. */
+KERNEL void reduce_packed_h(GLOBAL const uint* src, GLOBAL uchar* dst, PARAMS(ReduceParams) KARGS) {
+  const int x = GID_X, y = GID_Y;
+  if (x >= p.ow || y >= p.h) return;
+  GLOBAL const uint* row = src + y * p.w;
+  int t0 = 0, t1 = 0, t2 = 0;
+  if (p.mode == 0) {
+    const uint a = row[adr_clampi(2 * x, 0, p.w - 1)];
+    const uint b = row[adr_clampi(2 * x + 1, 0, p.w - 1)];
+    t0 = ((int)(a & 255u) + (int)(b & 255u)) * 64;
+    t1 = ((int)((a >> 8) & 255u) + (int)((b >> 8) & 255u)) * 64;
+    t2 = ((int)((a >> 16) & 255u) + (int)((b >> 16) & 255u)) * 64;
+  } else if (p.mode == 1) {
+    const int w1[6] = {2, 17, 45, 45, 17, 2};
+    for (int k = 0; k < 6; ++k) {
+      const uint px = row[adr_clampi(2 * x + k - 2, 0, p.w - 1)];
+      const int wgt = w1[k];
+      t0 += (int)(px & 255u) * wgt;
+      t1 += (int)((px >> 8) & 255u) * wgt;
+      t2 += (int)((px >> 16) & 255u) * wgt;
+    }
+  } else {
+    const int w2[8] = {6, 12, 20, 26, 26, 20, 12, 6};
+    for (int k = 0; k < 8; ++k) {
+      const uint px = row[adr_clampi(2 * x + k - 3, 0, p.w - 1)];
+      const int wgt = w2[k];
+      t0 += (int)(px & 255u) * wgt;
+      t1 += (int)((px >> 8) & 255u) * wgt;
+      t2 += (int)((px >> 16) & 255u) * wgt;
+    }
   }
-  dst[(y * p.ow + x) * 3 + c] = (uchar)((total + 64) >> 7);
+  const int o = (y * p.ow + x) * 3;
+  dst[o + 0] = (uchar)((t0 + 64) >> 7);
+  dst[o + 1] = (uchar)((t1 + 64) >> 7);
+  dst[o + 2] = (uchar)((t2 + 64) >> 7);
 }
 
 /* Vertical half: (H,OW,3) -> packed (OH,OW,4) with Y duplicated last. */
@@ -118,10 +142,16 @@ KERNEL void double_v(GLOBAL const uchar* src, GLOBAL uchar* dst, PARAMS(DoublePa
   dst[(2 * y + 1) * p.w + x] = (uchar)adr_clampi((p.side * (a + d) + p.center * (b + c) + 8) >> 4, 0, 255);
 }
 
-/* Device-side fill used by the OpenCL backend (some runtimes ignore
- * clEnqueueFillBuffer). n counts 32-bit words starting at word offset. */
+/* Device-side fill used by OpenCL and Metal (keeps compute encoder unbroken). */
 KERNEL void adr_fill_words(GLOBAL uint* dst, PARAMS(FillParams) KARGS) {
   const int i = GID_X;
   if (i >= p.n) return;
   dst[p.offset + i] = p.value;
+}
+
+/* Device-side word copy (keeps Metal compute encoder unbroken across copies). */
+KERNEL void adr_copy_words(GLOBAL uint* dst, GLOBAL const uint* src, PARAMS(CopyParams) KARGS) {
+  const int i = GID_X;
+  if (i >= p.n) return;
+  dst[p.dst_offset + i] = src[p.src_offset + i];
 }
