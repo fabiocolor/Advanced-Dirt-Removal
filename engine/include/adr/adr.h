@@ -62,6 +62,7 @@ typedef struct adr_controls {
   int32_t flash_guard;        /* 0 */
   int32_t limit_spot_size;    /* 0 */
   int32_t largest_spot;       /* 1..256, 25 */
+  int32_t detail_guard;       /* 0; appended last so earlier fields keep their offsets */
 } adr_controls;
 
 ADR_API void adr_controls_default(adr_controls* controls);

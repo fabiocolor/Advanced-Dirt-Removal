@@ -2,6 +2,20 @@
 
 Longer notes for each release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased
+
+Added
+- **Detail guard** (Safeguards, off by default; `detail_guard` on the command
+  line): after cleaning, every repaired spot is checked against the previous
+  and next frames of the same shot, and the source is given back where the
+  cleaning removed real moving detail (grain, edges, highlights) rather than
+  dirt. Spots whose removed signal is mostly colour, contained one-frame
+  defects and spots with no detail to protect keep their repair. In blind
+  tests on unseen frames its few losses were all on stain-damaged colour
+  negative, so leave it off on such material. Off
+  renders exactly as before; the check runs on the host, so every backend
+  gives the same frames.
+
 ## 2.2.0
 
 Added

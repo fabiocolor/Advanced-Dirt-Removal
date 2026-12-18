@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include "stages/detail_guard.h"
 #include "stages/refine.h"
 #include "stages/repair.h"
 
@@ -243,6 +244,16 @@ Tensor Sequence::render(int frame) {
                                             detection, current.prepared, references, controls_);
     finish_rgb(device_, repair.output, current.original.buf, h_, w_, controls_, output.buf);
     profile().mark(device_, "repair");
+    if (controls_.detail_guard) {
+      const bool has_prev = frame > 0 && frames_.count(frame - 1) && frames_.at(frame - 1).original.buf &&
+                            shots_.at(frame - 1) == shots_.at(frame);
+      const bool has_next = frame + 1 < count_ && frames_.count(frame + 1) && shots_.at(frame + 1) == shots_.at(frame);
+      if (has_prev && has_next) {
+        apply_detail_guard(device_, frames_.at(frame - 1).original, true, current.original,
+                           frames_.at(frame + 1).original, true, output, h_, w_, controls_);
+      }
+      profile().mark(device_, "detail_guard");
+    }
   }
   return output;
 }
@@ -257,8 +268,10 @@ void Sequence::finish(int frame) {
   }
   const int keep = controls_.enabled ? std::max(0, frame - 1) : frame + 1;
   for (auto it = frames_.begin(); it != frames_.end();) it = it->first < keep ? frames_.erase(it) : std::next(it);
-  // Later frames use only its prepared images and features; free the float source now.
-  if (auto it = frames_.find(frame); it != frames_.end()) it->second.original = Tensor();
+  // Later frames use only its prepared images and features; free the float source now (the detail
+  // guard of the next frame still reads it, so then the previous frame's source is freed instead).
+  const int free_source = controls_.detail_guard ? frame - 1 : frame;
+  if (auto it = frames_.find(free_source); it != frames_.end()) it->second.original = Tensor();
   ++output_;
   device_.flush();
 }

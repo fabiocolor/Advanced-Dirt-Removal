@@ -308,7 +308,8 @@ const Control controls[]={
  {"motion_guard","Motion guard",false,.25,1,0,nullptr,false,"Protect moving detail from being mistaken for dirt. Higher protects more and cleans less in motion.","safeguards"},
  {"shot_changes","Shot changes",false,1,2,0,shotChoices,true,"Frames from another shot are never used for repair. Off: no extra care. Guard: repair frames next to a shot change more cautiously. Skip: leave frames next to a shot change unrepaired.","safeguards"},
  {"shot_guard","Shot-change guard",false,.75,1,0,nullptr,false,"How cautious Guard is next to a shot change.","safeguards"},
- {"flash_guard","Flash guard",true,0,1,0,nullptr,false,"Leave frames detected as single-frame flashes unrepaired.","safeguards"}};
+ {"flash_guard","Flash guard",true,0,1,0,nullptr,false,"Leave frames detected as single-frame flashes unrepaired.","safeguards"},
+ {"detail_guard","Detail guard",true,0,1,0,nullptr,false,"Give back repaired spots that were real moving detail (grain, edges, highlights), checked against the frames before and after. Leave off on stain-damaged colour negative.","safeguards"}};
 bool isExtraParam(const char*name);
 // ADR_HASH_LOG=<folder>: append the SHA-256 of every float32 RGB frame handed to and returned
 // by the engine (top-down, interleaved), so a render in any host, including GUI-only ones, can be
@@ -493,10 +494,12 @@ std::array<int,2> sourceRange(Instance&i){
 adr_controls readControls(Instance&i,double time,std::string&identity){
  adr_controls c;adr_controls_default(&c);std::ostringstream out;out.precision(17);
  for(auto&k:controls){
-  if(k.boolean||k.integral){int v=0;check(params->paramGetValueAtTime(i.parameters.at(k.name),time,&v),"integer control");require(v>=k.minimum&&v<=k.maximum,"invalid integer control");out<<k.name<<'='<<v<<';';
+  if(k.boolean||k.integral){int v=0;check(params->paramGetValueAtTime(i.parameters.at(k.name),time,&v),"integer control");require(v>=k.minimum&&v<=k.maximum,"invalid integer control");
+   // Detail guard off keeps the identity (and every saved auto-recovery folder) as before.
+   if(std::string(k.name)!="detail_guard"||v)out<<k.name<<'='<<v<<';';
    std::string n=k.name;
    if(n=="enabled")c.enabled=v;else if(n=="analyse")c.mode=v;else if(n=="largest_spot")c.largest_spot=v;else if(n=="shot_changes")c.shot_changes=v;
-   else if(n=="extended_range")c.extended_range=v;else if(n=="flash_guard")c.flash_guard=v;else if(n=="limit_spot_size")c.limit_spot_size=v;
+   else if(n=="extended_range")c.extended_range=v;else if(n=="flash_guard")c.flash_guard=v;else if(n=="detail_guard")c.detail_guard=v;else if(n=="limit_spot_size")c.limit_spot_size=v;
    else if(n=="extra_sensitivity")c.extra_sensitivity=v;else if(n=="remove_dark")c.remove_dark=v;else if(n=="remove_light")c.remove_light=v;else if(n=="blend_repairs")c.blend_repairs=v;
   }else{double v=0;check(params->paramGetValueAtTime(i.parameters.at(k.name),time,&v),"numeric control");require(std::isfinite(v)&&v>=0&&v<=k.maximum,"invalid numeric control");
    // The engine evaluates controls in float32.

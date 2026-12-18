@@ -53,6 +53,8 @@ inline const std::vector<Control>& controls() {
        "cautiously. Skip: leave frames next to a shot change unrepaired.", true},
       {"shot_guard", "Shot-change guard", Kind::Double, .75, 0, 1, {}, "safeguards", "How cautious Guard is next to a shot change.", true},
       {"flash_guard", "Flash guard", Kind::Bool, 0, 0, 1, {}, "safeguards", "Leave frames detected as single-frame flashes unrepaired.", true},
+      {"detail_guard", "Detail guard", Kind::Bool, 0, 0, 1, {}, "safeguards",
+       "Give back repaired spots that were real moving detail (grain, edges, highlights), checked against the frames before and after. Leave off on stain-damaged colour negative.", true},
       // Input encoding (part of the cleaning: Cineon is cleaned in linear).
       {"encoding", "Input encoding", Kind::Choice, 0, 0, 1, {"Video", "Cineon log"}, "input",
        "Video / already converted: values as delivered. Cineon log: Cineon-encoded film scans; cleaning works on linear values "
