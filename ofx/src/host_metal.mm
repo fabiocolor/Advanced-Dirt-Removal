@@ -1,5 +1,6 @@
 #include "host_metal.h"
 #import <Metal/Metal.h>
+#include <dispatch/dispatch.h>
 #include <cstring>
 #include <stdexcept>
 #include <limits>
@@ -22,7 +23,7 @@ struct StagePool {
  struct Entry { void* device; id<MTLBuffer> buffer; };
  std::vector<Entry> entries;
  size_t totalBytes=0;
- static constexpr size_t kMaxPoolBytes=256u*1024u*1024u;
+ static constexpr size_t kMaxPoolBytes=768u*1024u*1024u;
  id<MTLBuffer> acquire(id<MTLDevice> dev,size_t required) {
   std::lock_guard<std::mutex> guard(lock);
   void* key=(__bridge void*)dev;
@@ -111,8 +112,22 @@ public:
    }
    auto* dst=static_cast<char*>(image_.contents);
    const auto* src=static_cast<const char*>(stage_.contents);
-   if(stride==rowBytes)std::memcpy(dst+start,src+start,rowBytes*rows);
-   else for(size_t y=0;y<rows;++y){const size_t offset=start+y*stride;std::memcpy(dst+offset,src+offset,rowBytes);}
+   if(stride==rowBytes) {
+    const size_t total=rowBytes*rows;
+    if(total>=4u*1024u*1024u) {
+     const size_t chunks=4;
+     dispatch_apply(chunks,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^(size_t c) {
+      const size_t a=(total*c)/chunks,b=(total*(c+1))/chunks;
+      if(b>a)std::memcpy(dst+start+a,src+start+a,b-a);
+     });
+    } else std::memcpy(dst+start,src+start,total);
+   } else if(rows>=128&&rowBytes*rows>=4u*1024u*1024u) {
+    const size_t chunks=4;
+    dispatch_apply(chunks,dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^(size_t c) {
+     const size_t y0=(rows*c)/chunks,y1=(rows*(c+1))/chunks;
+     for(size_t y=y0;y<y1;++y){const size_t offset=start+y*stride;std::memcpy(dst+offset,src+offset,rowBytes);}
+    });
+   } else for(size_t y=0;y<rows;++y){const size_t offset=start+y*stride;std::memcpy(dst+offset,src+offset,rowBytes);}
    return;
   }
   @autoreleasepool {

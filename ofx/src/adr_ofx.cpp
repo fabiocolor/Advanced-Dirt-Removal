@@ -398,6 +398,110 @@ template<class F> void parallelRows(int h,F f){
  if(h<64){f(0,h);return;}
  rowPool().run(h,[&](int a,int b){f(a,b);});
 }
+// Reusable float-vector pool so 150 MB 4K frames recycle already-faulted pages
+// instead of hitting OS VirtualAlloc/VirtualFree page faults every frame.
+struct FloatPool {
+ std::mutex lock;
+ std::vector<std::vector<float>> entries;
+ size_t totalBytes=0;
+ static constexpr size_t kMaxBytes=1024u*1024u*1024u;
+ static constexpr size_t kMaxEntries=6;
+ std::vector<float> acquire(size_t n) {
+  std::vector<float> v;
+  {
+   std::lock_guard<std::mutex> g(lock);
+   size_t bestIdx=entries.size(),bestCap=std::numeric_limits<size_t>::max();
+   for(size_t k=0;k<entries.size();++k) {
+    const size_t cap=entries[k].capacity();
+    if(cap>=n&&cap<=n*2+65536&&cap<bestCap){bestCap=cap;bestIdx=k;}
+   }
+   if(bestIdx<entries.size()) {
+    v=std::move(entries[bestIdx]);
+    totalBytes-=v.capacity()*sizeof(float);
+    entries.erase(entries.begin()+ptrdiff_t(bestIdx));
+   }
+  }
+  v.resize(n);
+  return v;
+ }
+ void release(std::vector<float>&& v) {
+  const size_t capBytes=v.capacity()*sizeof(float);
+  if(capBytes<65536||capBytes>kMaxBytes)return;
+  std::lock_guard<std::mutex> g(lock);
+  while((totalBytes+capBytes>kMaxBytes||entries.size()>=kMaxEntries)&&!entries.empty()) {
+   totalBytes-=entries.front().capacity()*sizeof(float);
+   entries.erase(entries.begin());
+  }
+  totalBytes+=capBytes;
+  entries.push_back(std::move(v));
+ }
+ void clear() {
+  std::lock_guard<std::mutex> g(lock);
+  entries.clear();totalBytes=0;
+ }
+};
+const std::shared_ptr<FloatPool>& floatPool(){static auto p=std::make_shared<FloatPool>();return p;}
+frame_cache::Cache::Frame makeRecycledFrame(std::vector<float>&& v) {
+ std::weak_ptr<FloatPool> wp=floatPool();
+ auto* raw=new std::vector<float>(std::move(v));
+ return std::shared_ptr<const std::vector<float>>(raw,[wp](const std::vector<float>* ptr) {
+  if(auto sp=wp.lock()){auto* mut=const_cast<std::vector<float>*>(ptr);sp->release(std::move(*mut));}
+  delete ptr;
+ });
+}
+// Persistent 1-slot worker thread so sequential renders overlap adr_sequence_pull
+// with host prefetch without spawning/joining an OS thread every frame.
+struct PullWorker {
+ std::mutex lock;
+ std::condition_variable cv,doneCv;
+ std::thread worker;
+ std::function<int()> fn;
+ int result=0;
+ std::exception_ptr ex;
+ bool busy=false,stop=false,started=false;
+ void start(std::function<int()> job) {
+  std::unique_lock<std::mutex> ul(lock);
+  if(!started) {
+   started=true;
+   worker=std::thread([this]{
+    for(;;) {
+     std::function<int()> cur;
+     {
+      std::unique_lock<std::mutex> wl(lock);
+      cv.wait(wl,[&]{return stop||busy;});
+      if(stop)return;
+      cur=std::move(fn);
+     }
+     int r=0;std::exception_ptr e;
+     try{r=cur();}catch(...){e=std::current_exception();}
+     {
+      std::lock_guard<std::mutex> g(lock);
+      result=r;ex=e;busy=false;
+     }
+     doneCv.notify_one();
+    }
+   });
+  }
+  fn=std::move(job);ex=nullptr;busy=true;
+  ul.unlock();
+  cv.notify_one();
+ }
+ int wait() {
+  std::unique_lock<std::mutex> ul(lock);
+  doneCv.wait(ul,[&]{return !busy;});
+  auto e=ex;ex=nullptr;
+  int r=result;
+  ul.unlock();
+  if(e)std::rethrow_exception(e);
+  return r;
+ }
+ ~PullWorker() {
+  if(!started)return;
+  {std::lock_guard<std::mutex> g(lock);stop=true;}
+  cv.notify_all();
+  if(worker.joinable())worker.join();
+ }
+};
 inline bool finiteBits(float v){uint32_t b;std::memcpy(&b,&v,4);return (b&0x7f800000u)!=0x7f800000u;}
 // ADR_TRACE=<file>: append one line per render request
 // (instance, time, live sequence position, action, milliseconds).
@@ -470,9 +574,12 @@ struct Instance {
  paint_source::FrameCache originalSource;
  paint_source::PairCache preparedFrames;
  std::vector<float> scratch;
+ std::vector<float> currentSourceBuf,rgbBuf,linBuf,encBuf,finishedBuf;
  std::vector<float> prefetch;  // next source frame, fetched while the GPU renders
+ uint64_t prefetchPrint=0;
  int prefetchTime=std::numeric_limits<int>::min();
  std::string prefetchKey;
+ PullWorker pullWorker;
  std::mutex lock;            // serializes this instance's actions
  std::string recoveryId,recoveryIdFor; // auto-recovery shot folder and what it was computed for
  std::mutex recoveryIdLock;           // a UI-thread calculation may read them beside a render
@@ -512,14 +619,14 @@ struct Instance {
   }
   rendered=servedCached=0;renderMs=0;sourceSeen=flatWarned=rangeWarned=false;
  }
- void close(){sourcePrints.clear();fetchedPrints.clear();originalSource.clear();preparedFrames.clear();summary("closed");prefetchTime=std::numeric_limits<int>::min();const bool live=sequence!=nullptr;if(sequence)adr_sequence_destroy(sequence);sequence=nullptr;if(history)adr_history_destroy(history);history=nullptr;key.clear();cachedFrame=std::numeric_limits<int>::min();cached.reset();recentClear();clearPins();{std::lock_guard<std::mutex> g(recoveryIdLock);recoveryIdFor.clear();}
+ void close(){sourcePrints.clear();fetchedPrints.clear();originalSource.clear();preparedFrames.clear();summary("closed");prefetchTime=std::numeric_limits<int>::min();prefetchPrint=0;const bool live=sequence!=nullptr;if(sequence)adr_sequence_destroy(sequence);sequence=nullptr;if(history)adr_history_destroy(history);history=nullptr;key.clear();cachedFrame=std::numeric_limits<int>::min();cached.reset();recentClear();clearPins();{std::lock_guard<std::mutex> g(recoveryIdLock);recoveryIdFor.clear();}
   // A closed sequence (new settings or clip, error, instance gone) leaves its
   // buffers in the engine's reuse pool. Release them: the next sequence may use
   // other sizes, and on unified-memory Macs pooled buffers are system RAM.
   if(live&&engineContext)adr_context_trim(engineContext);}
  // Host memory purges drop frames and GPU buffers but keep the few-KB
  // motion-history checkpoints, which stay valid for the same key.
- void purge(){fetchedPrints.clear();originalSource.clear();preparedFrames.clear();summary("host purged caches");prefetchTime=std::numeric_limits<int>::min();prefetch.clear();prefetch.shrink_to_fit();if(sequence)adr_sequence_destroy(sequence);sequence=nullptr;if(engineContext)adr_context_trim(engineContext);cachedFrame=std::numeric_limits<int>::min();cached.reset();paintLayers.clear();recentClear();clearPins();scratch.clear();scratch.shrink_to_fit();}
+ void purge(){fetchedPrints.clear();originalSource.clear();preparedFrames.clear();summary("host purged caches");prefetchTime=std::numeric_limits<int>::min();prefetchPrint=0;prefetch.clear();prefetch.shrink_to_fit();currentSourceBuf.clear();currentSourceBuf.shrink_to_fit();rgbBuf.clear();rgbBuf.shrink_to_fit();linBuf.clear();linBuf.shrink_to_fit();encBuf.clear();encBuf.shrink_to_fit();finishedBuf.clear();finishedBuf.shrink_to_fit();if(sequence)adr_sequence_destroy(sequence);sequence=nullptr;if(engineContext)adr_context_trim(engineContext);cachedFrame=std::numeric_limits<int>::min();cached.reset();paintLayers.clear();recentClear();clearPins();scratch.clear();scratch.shrink_to_fit();}
  ~Instance(){recentClear();auto preparation=std::atomic_load(&prepareFeedback);if(preparation){preparation->cancel=true;if(preparation->phase<recovery_feedback::State::Complete)preparation->phase=recovery_feedback::State::Cancelled;}auto feedback=std::atomic_load(&recoveryFeedback);if(feedback){int busy=recovery_feedback::State::Queued;if(!feedback->phase.compare_exchange_strong(busy,recovery_feedback::State::Cancelled)){busy=recovery_feedback::State::Running;feedback->phase.compare_exchange_strong(busy,recovery_feedback::State::Cancelled);}feedback->cancel=true;}close();}
 };
 // All nodes' frame windows share one budget, so many nodes cannot add up to
@@ -565,8 +672,19 @@ adr_controls readControls(Instance&i,double time,std::string&identity){
   else if(mode==2){get("repeat_tolerance",tolerance);out<<"repeat=detect"<<float(tolerance)<<';';}}
  identity=out.str();return c;
 }
-// Packs a fetched source frame as top-down float RGB and validates it.
-void packSource(Instance&i,OfxImageEffectHandle e,Image&image,int time,int w,int h,std::vector<float>&rgb,double hostMs){
+void recordSourceDiagnostics(Instance&i,Image&image,int time,float lo,float hi,double hostMs,double convertMs){
+ if(uiFetch)return;
+ if(!i.sourceSeen){
+  i.sourceMin=lo;i.sourceMax=hi;i.sourceSeen=true;
+  adrlog::info(i.label()+" source frames are "+(image.depth==PixelDepth::Float?"float":image.depth==PixelDepth::Half?"half":"16-bit")+(image.channels==4?" RGBA":" RGB")+(image.premult?" premultiplied":"")+", first fetch "+std::to_string(int(hostMs))+" ms from the host");
+ }else{i.sourceMin=std::min(i.sourceMin,lo);i.sourceMax=std::max(i.sourceMax,hi);}
+ if(lo==hi&&!i.flatWarned){i.flatWarned=true;adrlog::warn(i.label()+" source frame "+std::to_string(time)+" is flat (every value "+std::to_string(lo)+"): the host may have delivered no picture");}
+ if((lo<0.f||hi>1.f)&&!i.rangeWarned){i.rangeWarned=true;adrlog::info(i.label()+" source frame "+std::to_string(time)+" has values outside 0..1 ("+std::to_string(lo)+".."+std::to_string(hi)+"); processed as delivered");}
+ trace(&i,time,-1,image.depth==PixelDepth::Float?(image.channels==4?"fetch-float-rgba":"fetch-float-rgb"):"fetch-other",hostMs,convertMs,0);
+}
+// Packs a fetched source frame as top-down float RGB, validates it, and computes
+// its exact frame_cache::fingerprint() in the same cache-hot pass.
+uint64_t packSource(Instance&i,OfxImageEffectHandle e,Image&image,int time,int w,int h,std::vector<float>&rgb,double hostMs,bool* allAlphaOne=nullptr){
  require(image.width()==w&&image.height()==h,"source geometry changed");
  auto tc=std::chrono::steady_clock::now();
  rgb.resize(size_t(w)*h*3);
@@ -577,11 +695,15 @@ void packSource(Instance&i,OfxImageEffectHandle e,Image&image,int time,int w,int
  // unpremultiply genuinely semi-transparent content upstream. Finite
  // excursions (superwhites, negatives) are processed as delivered.
  std::atomic<bool> finite{true};
+ std::atomic<bool> alphaOne{image.depth==PixelDepth::Float&&image.channels==4};
  std::mutex rangeLock;float lo=std::numeric_limits<float>::infinity(),hi=-lo;
+ std::vector<uint64_t> rowHashes(size_t(h),0);
+ const size_t perRow=size_t(w)*3;
  parallelRows(h,[&](int y0,int y1){
-  bool ok=true;float mn=std::numeric_limits<float>::infinity(),mx=-mn;
+  bool ok=true,aOne=(image.depth==PixelDepth::Float&&image.channels==4);
+  float mn=std::numeric_limits<float>::infinity(),mx=-mn;
   for(int y=y0;y<y1;++y){
-   float*row=rgb.data()+size_t(y)*w*3;
+   float*row=rgb.data()+size_t(y)*perRow;
    if(image.depth==PixelDepth::Float){
     const float*src=reinterpret_cast<const float*>(image.row(y));const int ch=image.channels;
     if(ch==4){
@@ -589,11 +711,12 @@ void packSource(Instance&i,OfxImageEffectHandle e,Image&image,int time,int w,int
       const float r=src[size_t(x)*4+0],g=src[size_t(x)*4+1],b=src[size_t(x)*4+2];
       row[size_t(x)*3+0]=r;row[size_t(x)*3+1]=g;row[size_t(x)*3+2]=b;
       ok&=finiteBits(r)&finiteBits(g)&finiteBits(b);
+      if(aOne){uint32_t ab;std::memcpy(&ab,src+size_t(x)*4+3,4);aOne&=(ab==0x3f800000u);}
       mn=std::min(mn,std::min(r,std::min(g,b)));mx=std::max(mx,std::max(r,std::max(g,b)));
      }
     }else{
      std::memcpy(row,src,size_t(w)*12);
-     for(size_t k=0;k<size_t(w)*3;++k){
+     for(size_t k=0;k<perRow;++k){
       const float v=row[k];
       ok&=finiteBits(v);mn=std::min(mn,v);mx=std::max(mx,v);
      }
@@ -604,28 +727,80 @@ void packSource(Instance&i,OfxImageEffectHandle e,Image&image,int time,int w,int
      row[size_t(x)*3+c]=v;ok&=finiteBits(v);mn=std::min(mn,v);mx=std::max(mx,v);
     }
    }
+   rowHashes[size_t(y)]=frame_cache::hashRow(row,perRow,y);
   }
   if(!ok)finite=false;
+  if(!aOne)alphaOne=false;
   std::lock_guard<std::mutex> g(rangeLock);lo=std::min(lo,mn);hi=std::max(hi,mx);
  });
  if(!finite.load())adrlog::error(i.label()+" source frame "+std::to_string(time)+" contains NaN or infinity");
  require(finite.load(),"Advanced Dirt Removal requires finite RGB input (NaN or infinity found)");
- // Diagnostics: a flat frame usually means the host delivered no picture (offline media, failed decode).
- // A UI-thread pass may run beside a render, which owns these statistics.
- if(uiFetch)return;
- if(!i.sourceSeen){
-  i.sourceMin=lo;i.sourceMax=hi;i.sourceSeen=true;
-  adrlog::info(i.label()+" source frames are "+(image.depth==PixelDepth::Float?"float":image.depth==PixelDepth::Half?"half":"16-bit")+(image.channels==4?" RGBA":" RGB")+(image.premult?" premultiplied":"")+", first fetch "+std::to_string(int(hostMs))+" ms from the host");
- }else{i.sourceMin=std::min(i.sourceMin,lo);i.sourceMax=std::max(i.sourceMax,hi);}
- if(lo==hi&&!i.flatWarned){i.flatWarned=true;adrlog::warn(i.label()+" source frame "+std::to_string(time)+" is flat (every value "+std::to_string(lo)+"): the host may have delivered no picture");}
- if((lo<0.f||hi>1.f)&&!i.rangeWarned){i.rangeWarned=true;adrlog::info(i.label()+" source frame "+std::to_string(time)+" has values outside 0..1 ("+std::to_string(lo)+".."+std::to_string(hi)+"); processed as delivered");}
- trace(&i,time,-1,image.depth==PixelDepth::Float?(image.channels==4?"fetch-float-rgba":"fetch-float-rgb"):"fetch-other",hostMs,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tc).count(),0);
+ if(allAlphaOne)*allAlphaOne=alphaOne.load();
+ recordSourceDiagnostics(i,image,time,lo,hi,hostMs,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tc).count());
+ return frame_cache::combineRows(rowHashes,size_t(w)*h*3);
 }
-// Reads one temporal source frame from the host as packed top-down float RGB.
-void readSource(Instance&i,OfxImageEffectHandle e,int time,int w,int h,const std::array<int,4>&bounds,std::vector<float>&rgb){
+// Validates and computes the exact frame_cache::fingerprint() directly on the host
+// Image without allocating or writing a full-frame packed RGB buffer (48 KB L1 row scratch).
+uint64_t scanAndFingerprintSource(Instance&i,OfxImageEffectHandle e,Image&image,int time,int w,int h,double hostMs,bool* allAlphaOne=nullptr){
+ require(image.width()==w&&image.height()==h,"source geometry changed");
+ auto tc=std::chrono::steady_clock::now();
+ require(!fx->abort(e),"render aborted",kOfxStatFailed);
+ std::atomic<bool> finite{true};
+ std::atomic<bool> alphaOne{image.depth==PixelDepth::Float&&image.channels==4};
+ std::mutex rangeLock;float lo=std::numeric_limits<float>::infinity(),hi=-lo;
+ std::vector<uint64_t> rowHashes(size_t(h),0);
+ const size_t perRow=size_t(w)*3;
+ parallelRows(h,[&](int y0,int y1){
+  bool ok=true,aOne=(image.depth==PixelDepth::Float&&image.channels==4);
+  float mn=std::numeric_limits<float>::infinity(),mx=-mn;
+  std::vector<float> rowBuf;
+  if(image.depth!=PixelDepth::Float||image.channels!=3)rowBuf.resize(perRow);
+  for(int y=y0;y<y1;++y){
+   const float* rowPtr=nullptr;
+   if(image.depth==PixelDepth::Float){
+    const float*src=reinterpret_cast<const float*>(image.row(y));const int ch=image.channels;
+    if(ch==4){
+     float*row=rowBuf.data();
+     for(int x=0;x<w;++x){
+      const float r=src[size_t(x)*4+0],g=src[size_t(x)*4+1],b=src[size_t(x)*4+2];
+      row[size_t(x)*3+0]=r;row[size_t(x)*3+1]=g;row[size_t(x)*3+2]=b;
+      ok&=finiteBits(r)&finiteBits(g)&finiteBits(b);
+      if(aOne){uint32_t ab;std::memcpy(&ab,src+size_t(x)*4+3,4);aOne&=(ab==0x3f800000u);}
+      mn=std::min(mn,std::min(r,std::min(g,b)));mx=std::max(mx,std::max(r,std::max(g,b)));
+     }
+     rowPtr=row;
+    }else{
+     for(size_t k=0;k<perRow;++k){
+      const float v=src[k];
+      ok&=finiteBits(v);mn=std::min(mn,v);mx=std::max(mx,v);
+     }
+     rowPtr=src;
+    }
+   }else{
+    float*row=rowBuf.data();
+    for(int x=0;x<w;++x)for(int c=0;c<3;++c){
+     const float v=image.read(x,y,c);
+     row[size_t(x)*3+c]=v;ok&=finiteBits(v);mn=std::min(mn,v);mx=std::max(mx,v);
+    }
+    rowPtr=row;
+   }
+   rowHashes[size_t(y)]=frame_cache::hashRow(rowPtr,perRow,y);
+  }
+  if(!ok)finite=false;
+  if(!aOne)alphaOne=false;
+  std::lock_guard<std::mutex> g(rangeLock);lo=std::min(lo,mn);hi=std::max(hi,mx);
+ });
+ if(!finite.load())adrlog::error(i.label()+" source frame "+std::to_string(time)+" contains NaN or infinity");
+ require(finite.load(),"Advanced Dirt Removal requires finite RGB input (NaN or infinity found)");
+ if(allAlphaOne)*allAlphaOne=alphaOne.load();
+ recordSourceDiagnostics(i,image,time,lo,hi,hostMs,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tc).count());
+ return frame_cache::combineRows(rowHashes,size_t(w)*h*3);
+}
+// Reads one temporal source frame from the host as packed top-down float RGB and returns its fingerprint.
+uint64_t readSource(Instance&i,OfxImageEffectHandle e,int time,int w,int h,const std::array<int,4>&bounds,std::vector<float>&rgb){
  auto th=std::chrono::steady_clock::now();
  Image image(i.source,time,e,"temporal source");require(image.b==bounds,"source geometry changed");
- packSource(i,e,image,time,w,h,rgb,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-th).count());
+ return packSource(i,e,image,time,w,h,rgb,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-th).count());
 }
 // The Additional source input (the aligned original of a processed picture), packed RGB like readSource.
 bool clipConnected(OfxImageClipHandle clip){
@@ -1128,13 +1303,56 @@ bool untouchedSpanish(OfxImageEffectHandle e,int time){
 }
 // Cineon log (black 95, white 685, film gamma 0.6) <-> linear; values as code / 1023.
 const double cineonOffset=std::pow(10.0,(95.0-685.0)*0.002/0.6),cineonGain=1.0/(1.0-cineonOffset);
-inline float cineonToLinear(float v){return float(cineonGain*std::pow(10.0,(double(v)*1023.0-685.0)*0.002/0.6)-(cineonGain-1.0));}
+inline float cineonToLinearExact(float v){return float(cineonGain*std::pow(10.0,(double(v)*1023.0-685.0)*0.002/0.6)-(cineonGain-1.0));}
 inline float linearToCineon(float v){return float((685.0+std::log10(std::max((double(v)+cineonGain-1.0)/cineonGain,1e-10))*0.6/0.002)/1023.0);}
-void toLinear(const std::vector<float>&in,std::vector<float>&out){out.resize(in.size());parallelRows(int(in.size()/3/1024)+1,[&](int a,int b){for(size_t k=size_t(a)*3072;k<std::min(in.size(),size_t(b)*3072);++k)out[k]=cineonToLinear(in[k]);});}
+struct Cineon10BitLut {
+ uint32_t inBits[1024];
+ float lin[1024];
+ float logOfLin[1024];
+ Cineon10BitLut() {
+  for(int k=0;k<1024;++k) {
+   const float vf=float(k)/1023.f;
+   std::memcpy(&inBits[k],&vf,4);
+   lin[k]=cineonToLinearExact(vf);
+   logOfLin[k]=linearToCineon(lin[k]);
+  }
+ }
+};
+inline const Cineon10BitLut& cineonLut(){static const Cineon10BitLut lut;return lut;}
+void toLinear(const float*in,size_t n,std::vector<float>&out){
+ out.resize(n);
+ const auto& lut=cineonLut();
+ parallelRows(int(n/3/1024)+1,[&](int a,int b){
+  const size_t k0=size_t(a)*3072,k1=std::min(n,size_t(b)*3072);
+  for(size_t k=k0;k<k1;++k){
+   const float v=in[k];
+   if(v>=0.f&&v<=1.f){
+    const int idx=int(v*1023.f+0.5f);
+    uint32_t vb;std::memcpy(&vb,&v,4);
+    if(vb==lut.inBits[idx]){out[k]=lut.lin[idx];continue;}
+   }
+   out[k]=cineonToLinearExact(v);
+  }
+ });
+}
+void toLinear(const std::vector<float>&in,std::vector<float>&out){toLinear(in.data(),in.size(),out);}
 // Cineon: the engine's change, converted back to log, added to the original log values; exactly the source where nothing changed.
 void cineonDelta(const std::vector<float>&src,const std::vector<float>&cleanedLinear,std::vector<float>&out){
  out.resize(src.size());
- parallelRows(int(src.size()/3/1024)+1,[&](int a,int b){for(size_t k=size_t(a)*3072;k<std::min(src.size(),size_t(b)*3072);++k){const float ref=cineonToLinear(src[k]);const float c=cleanedLinear[k];out[k]=c==ref?src[k]:src[k]+(linearToCineon(c)-linearToCineon(ref));}});
+ const auto& lut=cineonLut();
+ parallelRows(int(src.size()/3/1024)+1,[&](int a,int b){
+  const size_t k0=size_t(a)*3072,k1=std::min(src.size(),size_t(b)*3072);
+  for(size_t k=k0;k<k1;++k){
+   const float sv=src[k],c=cleanedLinear[k];
+   float ref;int hit=-1;
+   if(sv>=0.f&&sv<=1.f){
+    const int idx=int(sv*1023.f+0.5f);
+    uint32_t vb;std::memcpy(&vb,&sv,4);
+    if(vb==lut.inBits[idx]){ref=lut.lin[idx];hit=idx;}else ref=cineonToLinearExact(sv);
+   }else ref=cineonToLinearExact(sv);
+   out[k]=c==ref?sv:sv+(linearToCineon(c)-(hit>=0?lut.logOfLin[hit]:linearToCineon(ref)));
+  }
+ });
 }
 std::string defaultRecoveryFolder(){
 #ifdef _WIN32
@@ -1806,9 +2024,32 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
   // so a stroke edit, a downstream stacked node, or a scrub reuses the exact
   // cleaned frame instead of restarting the temporal engine. Every hit requires
   // this frame's source to be bit-identical to the one that was cleaned.
-  std::vector<float> currentSource;bool haveCurrentSource=false;uint64_t currentPrint=0;double tShared=0;bool sharedHit=false;
+  std::vector<float>& currentSource=i.currentSourceBuf;
+  bool haveCurrentSource=false,haveCurrentPrint=false,sourceAllAlphaOne=false;
+  uint64_t currentPrint=0;double tShared=0;bool sharedHit=false;
+  // Pack directly up-front when finishing/Cineon will definitely need currentSource;
+  // otherwise fingerprint directly on source rows without writing a 150 MB buffer.
+  const bool needCurrentRgb=st.encoding||st.mode||painted||st.maskMode==2||st.rect||st.frames||st.amount<1||st.view!=0;
+  auto ensureCurrentSource=[&]{
+   if(!haveCurrentSource){
+    auto t0=std::chrono::steady_clock::now();
+    currentPrint=packSource(i,e,source,time,w,h,currentSource,currentFetchMs,&sourceAllAlphaOne);
+    haveCurrentSource=true;haveCurrentPrint=true;
+    tShared+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+   }
+  };
   auto sourcePrint=[&]{
-   if(!haveCurrentSource){auto t0=std::chrono::steady_clock::now();packSource(i,e,source,time,w,h,currentSource,currentFetchMs);currentPrint=frame_cache::fingerprint(currentSource,h,[](int n,auto f){parallelRows(n,f);});haveCurrentSource=true;tShared+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();}
+   if(!haveCurrentPrint){
+    auto t0=std::chrono::steady_clock::now();
+    if(needCurrentRgb){
+     currentPrint=packSource(i,e,source,time,w,h,currentSource,currentFetchMs,&sourceAllAlphaOne);
+     haveCurrentSource=true;
+    }else{
+     currentPrint=scanAndFingerprintSource(i,e,source,time,w,h,currentFetchMs,&sourceAllAlphaOne);
+    }
+    haveCurrentPrint=true;
+    tShared+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+   }
    return currentPrint;};
   if(!prepared&&!skipCleaning){
    const auto print=sourcePrint();
@@ -1910,7 +2151,7 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
    // Empty Spanish frames have no repair contribution. Do not start, advance,
    // replace or pollute the cleaned-frame cache; a later stroke still needs
    // the genuine cleaned picture. Diagnostic views use this same original.
-   packSource(i,e,source,time,w,h,working,currentFetchMs);traceWhat="untouched";
+   packSource(i,e,source,time,w,h,working,currentFetchMs,&sourceAllAlphaOne);traceWhat="untouched";
    adrlog::info(i.label()+" Spanish frame "+std::to_string(time)+": no active strokes; current source only, cleaning engine bypassed");
   }else if(i.cachedFrame!=time){
    char error[2048]={};
@@ -1929,9 +2170,8 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
       require(!fx->abort(e),"render aborted",kOfxStatFailed);
       if(k==t){prints[size_t(k)]=sourcePrint();continue;}
       auto tf=std::chrono::steady_clock::now();
-      readSource(i,e,cad.toHost(first+k),w,h,source.b,held[size_t(k)]);
+      prints[size_t(k)]=readSource(i,e,cad.toHost(first+k),w,h,source.b,held[size_t(k)]);
       tFetch+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tf).count();
-      prints[size_t(k)]=frame_cache::fingerprint(held[size_t(k)],h,[](int rows,auto f){parallelRows(rows,f);});
      }
      int a=0,b=n-1;
      while(a<t&&prints[size_t(a)]==prints[size_t(a+1)])++a;
@@ -1944,7 +2184,7 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
     require(seq!=nullptr,std::string("Advanced Dirt Removal sequence: ")+error,kOfxStatFailed);
     i.key=key.str();i.first=range[0];
     if(hashLogDir())hashLog("window "+std::to_string(w)+"x"+std::to_string(h)+" first="+std::to_string(first)+" last="+std::to_string(last)+" target="+std::to_string(time)+" key="+i.key);
-    i.scratch.resize(size_t(w)*h*3);std::vector<float> rgb,raw,lin;
+    i.scratch=floatPool()->acquire(size_t(w)*h*3);std::vector<float>& rgb=i.rgbBuf;std::vector<float>& lin=i.linBuf;
     for(int next=adr_sequence_next_output(seq.get());next>=0&&next<=target;next=adr_sequence_next_output(seq.get())){
      require(!fx->abort(e),"render aborted",kOfxStatFailed);
      auto te=std::chrono::steady_clock::now();
@@ -1957,12 +2197,12 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
      // The current frame is the one fingerprinted above, so cached results
      // always describe the pixels that were cleaned.
      const float* pixels=nullptr;
-     if(first+pending==vtime){sourcePrint();pixels=currentSource.data();}
+     if(first+pending==vtime){ensureCurrentSource();pixels=currentSource.data();}
      else if(!held.empty())pixels=held[size_t(pending)].data();
      else{readSource(i,e,cad.toHost(first+pending),w,h,source.b,rgb);pixels=rgb.data();}
      tFetch+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tf).count();
      hashFrame("in",cad.toHost(first+pending),pixels,size_t(w)*h*3);
-     if(st.encoding){raw.assign(pixels,pixels+size_t(w)*h*3);toLinear(raw,lin);pixels=lin.data();}
+     if(st.encoding){toLinear(pixels,size_t(w)*h*3,lin);pixels=lin.data();}
      {const int pushed=adr_sequence_push(seq.get(),pixels,size_t(w)*12,error,sizeof(error));require(pushed==0,std::string("Advanced Dirt Removal upload: ")+error,kOfxStatFailed);}
     }
    }else{
@@ -2005,23 +2245,24 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
     if(std::getenv("ADR_DEBUG"))std::fprintf(stderr,"adr seek instance=%p time=%d origin=%d resume=%d\n",(void*)&i,time,i.first,adr_sequence_next_output(i.sequence));
    }
    const int target=vtime-i.first;
-   std::vector<float> rgb;
+   std::vector<float>& rgb=i.rgbBuf;
+   std::vector<float>& lin=i.linBuf;
    for(int next=adr_sequence_next_output(i.sequence);next>=0&&next<=target;next=adr_sequence_next_output(i.sequence)){
     require(!fx->abort(e),"render aborted",kOfxStatFailed);
     const bool wanted=next==target;
     int produced=-1;
     auto te=std::chrono::steady_clock::now();
     if(wanted){
-     i.scratch.resize(size_t(w)*h*3);
-     // Render on a worker thread while this (host) thread fetches the source
-     // frame the next request will need: host decode overlaps GPU work.
+     i.scratch=floatPool()->acquire(size_t(w)*h*3);
+     // Render on a persistent worker thread while this (host) thread fetches the
+     // source frame the next request will need: host decode overlaps GPU work.
      const int ahead=adr_sequence_next_source(i.sequence);
-     auto job=std::async(std::launch::async,[&]{return adr_sequence_pull(i.sequence,i.scratch.data(),size_t(w)*12,error,sizeof(error));});
+     i.pullWorker.start([&]{return adr_sequence_pull(i.sequence,i.scratch.data(),size_t(w)*12,error,sizeof(error));});
      if(ahead>=0&&i.first+ahead<=std::min(vrange[1],vtime+kLookAhead)&&i.prefetchTime!=i.first+ahead){
-      try{readSource(i,e,cad.toHost(i.first+ahead),w,h,source.b,i.prefetch);i.prefetchTime=i.first+ahead;i.prefetchKey=i.key;}
-      catch(...){job.wait();throw;}
+      try{i.prefetchPrint=readSource(i,e,cad.toHost(i.first+ahead),w,h,source.b,i.prefetch);i.prefetchTime=i.first+ahead;i.prefetchKey=i.key;}
+      catch(...){try{i.pullWorker.wait();}catch(...){}throw;}
      }
-     produced=job.get();
+     produced=i.pullWorker.wait();
      if(produced>=0)hashFrame("out",cad.toHost(i.first+produced),i.scratch.data(),i.scratch.size());
     }
     else produced=adr_sequence_skip(i.sequence,error,sizeof(error));
@@ -2031,22 +2272,21 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
     const int pending=adr_sequence_next_source(i.sequence);require(pending>=0,"Advanced Dirt Removal sequence stalled",kOfxStatFailed);
     const int srcTime=i.first+pending;  // virtual; the host frame is cad.toHost(srcTime)
     auto tf=std::chrono::steady_clock::now();
-    const float* pixels=nullptr;
-    if(srcTime==vtime){sourcePrint();pixels=currentSource.data();if(i.prefetchTime==srcTime)i.prefetchTime=std::numeric_limits<int>::min();}
-    else if(i.prefetchTime==srcTime&&i.prefetchKey==i.key){pixels=i.prefetch.data();i.prefetchTime=std::numeric_limits<int>::min();}
-    else{readSource(i,e,cad.toHost(srcTime),w,h,source.b,rgb);pixels=rgb.data();}
+    const float* pixels=nullptr;uint64_t fetchedPrint=0;
+    if(srcTime==vtime){ensureCurrentSource();pixels=currentSource.data();fetchedPrint=currentPrint;if(i.prefetchTime==srcTime)i.prefetchTime=std::numeric_limits<int>::min();}
+    else if(i.prefetchTime==srcTime&&i.prefetchKey==i.key){pixels=i.prefetch.data();fetchedPrint=i.prefetchPrint;i.prefetchTime=std::numeric_limits<int>::min();}
+    else{fetchedPrint=readSource(i,e,cad.toHost(srcTime),w,h,source.b,rgb);pixels=rgb.data();}
     if(srcTime!=vtime&&cad.identity()&&!i.relativeNeighbours){
-     const auto& fetched=pixels==i.prefetch.data()?i.prefetch:rgb;
-     i.fetchedPrints[srcTime]=frame_cache::fingerprint(fetched,h,[](int n,auto f){parallelRows(n,f);});
+     i.fetchedPrints[srcTime]=fetchedPrint;
      while(!i.fetchedPrints.empty()&&i.fetchedPrints.begin()->first<time-kWarmupBack)i.fetchedPrints.erase(i.fetchedPrints.begin());
     }
     tFetch+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tf).count();
     hashFrame("in",cad.toHost(srcTime),pixels,size_t(w)*h*3);
-    std::vector<float> raw,lin;if(st.encoding){raw.assign(pixels,pixels+size_t(w)*h*3);toLinear(raw,lin);pixels=lin.data();}
+    if(st.encoding){toLinear(pixels,size_t(w)*h*3,lin);pixels=lin.data();}
     {const int pushed=adr_sequence_push(i.sequence,pixels,size_t(w)*12,error,sizeof(error));require(pushed==0,std::string("Advanced Dirt Removal upload: ")+error,kOfxStatFailed);}
    }
    }
-   i.cached=std::make_shared<const std::vector<float>>(std::move(i.scratch));i.cachedFrame=time;i.sourcePrints[time]=sourcePrint();
+   i.cached=makeRecycledFrame(std::move(i.scratch));i.cachedFrame=time;i.sourcePrints[time]=sourcePrint();
    if(useShared){const uint64_t print=sourcePrint();auto t0=std::chrono::steady_clock::now();frame_cache::shared().put(cleanKey,print,i.cached);tShared+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();}
    // Every node keeps a small bounded LRU window of cleaned frames around recent
    // renders, so a downstream stacked node, a seek, or a scrub does not clean
@@ -2082,60 +2322,126 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
   const float* pixels=preparedClean?preparedClean->data():prepared||skipCleaning?working.data():i.cached->data();
   // Finishing: Cineon delta, auto recovery, the Mask input, limits and views. Skipped (output = the
   // engine's picture) when none of them is active.
-  std::vector<float> finished;
+  std::vector<float>& finished=i.finishedBuf;
+  std::vector<float>& enc=i.encBuf;
   {std::vector<float> mm,ms;
    // Existing projects retain the optional external-mask route. Once the
    // built-in brush is used, its document owns manual recovery on every frame,
    // including frames without a stroke and while editing is switched off.
    const bool haveMask=sourceKind!=1&&!builtInBrush&&readMask(i,time,w,h,source.b,mm,ms);  // with Additional source the mask input may carry the original
    // Spanish dirt removal with nothing painted leaves the picture unrepaired.
-   const bool active=prepared||st.encoding||st.mode||haveMask||painted||st.maskMode==2||st.rect||st.frames||st.amount<1||st.view!=0;
+   const bool finishActive=prepared||st.mode||haveMask||painted||st.maskMode==2||st.rect||st.frames||st.amount<1||st.view!=0;
+   const bool active=st.encoding||finishActive;
    if(active){
-    std::vector<float> fetchedSource;const std::vector<float>* sourcePixels=prepared?original.get():skipCleaning?&working:haveCurrentSource?&currentSource:nullptr;
-    if(!sourcePixels){packSource(i,e,source,time,w,h,fetchedSource,currentFetchMs);sourcePixels=&fetchedSource;}const auto&src=*sourcePixels;
-    std::vector<float> enc;const float*rep=pixels;if(st.encoding&&!skipCleaning&&!prepared){cineonDelta(src,*i.cached,enc);rep=enc.data();}
-    std::vector<uint8_t> matte;
-    if(st.mode&&st.maskMode==2)throw Error(kOfxStatFailed,spanishRecoveryError);  // shown by the host as a render error
-    if(st.mode&&st.maskMode!=2){  // Spanish dirt removal repairs only inside the mask: nothing to give back
-     const std::string dir=recoveryShotFolder(i,e,st,identity,range,w,h,source.b);
-     std::vector<uint8_t> prob;bool have=loadProbability(dir,time,w,h,prob);
-     bool keep=true;  // a per-frame matte is saved for reuse unless Dirt check still owes this shot its pass
-     if(!have&&st.figue){
-      // Figue check needs the neighbours' restored pictures: calculate the whole shot once.
-      // While Calculate recovery runs on Resolve's UI thread, or after Resolve
-      // could not serve the shot inside a render, show this frame without it.
-      if(i.recoveryState==Instance::Running||i.dirtCheckPending)keep=false;
-      else try{
-       calculateShot(e,i,hostTime);have=loadProbability(dir,time,w,h,prob);require(have,"auto recovery: Dirt check could not save its matte",kOfxStatFailed);
-      }catch(const StaleFrames&){
-       i.recoveryState=Instance::Idle;i.dirtCheckPending=true;keep=false;syncRecoveryFeedback(i);
-       adrlog::warn(i.label()+" Dirt check: Resolve could not serve the whole shot inside a render; frames show without Dirt check until Calculate recovery");
+    const std::vector<float>* sourcePixels=prepared?original.get():skipCleaning?&working:nullptr;
+    if(!sourcePixels){ensureCurrentSource();sourcePixels=&currentSource;}
+    const auto&src=*sourcePixels;
+    const float*rep=pixels;
+    if(st.encoding&&!skipCleaning&&!prepared){cineonDelta(src,*i.cached,enc);rep=enc.data();}
+    if(finishActive){
+     std::vector<uint8_t> matte;
+     if(st.mode&&st.maskMode==2)throw Error(kOfxStatFailed,spanishRecoveryError);  // shown by the host as a render error
+     if(st.mode&&st.maskMode!=2){  // Spanish dirt removal repairs only inside the mask: nothing to give back
+      const std::string dir=recoveryShotFolder(i,e,st,identity,range,w,h,source.b);
+      std::vector<uint8_t> prob;bool have=loadProbability(dir,time,w,h,prob);
+      bool keep=true;  // a per-frame matte is saved for reuse unless Dirt check still owes this shot its pass
+      if(!have&&st.figue){
+       // Figue check needs the neighbours' restored pictures: calculate the whole shot once.
+       // While Calculate recovery runs on Resolve's UI thread, or after Resolve
+       // could not serve the shot inside a render, show this frame without it.
+       if(i.recoveryState==Instance::Running||i.dirtCheckPending)keep=false;
+       else try{
+        calculateShot(e,i,hostTime);have=loadProbability(dir,time,w,h,prob);require(have,"auto recovery: Dirt check could not save its matte",kOfxStatFailed);
+       }catch(const StaleFrames&){
+        i.recoveryState=Instance::Idle;i.dirtCheckPending=true;keep=false;syncRecoveryFeedback(i);
+        adrlog::warn(i.label()+" Dirt check: Resolve could not serve the whole shot inside a render; frames show without Dirt check until Calculate recovery");
+       }
+      }
+      if(!have){computeProbability(i,e,time,cad,w,h,source.b,src,rep,prob);if(keep)saveProbability(dir,time,w,h,prob);have=true;}
+      if(have){const uint8_t cut=uint8_t(1+std::nearbyint(st.confidence*254));matte.resize(prob.size());for(size_t k=0;k<prob.size();++k)matte[k]=prob[k]>=cut;}
+     }
+     auto layers=painted?i.paintLayers.get(strokes,time,w,h):nullptr;
+     finish(st,time,w,h,src,rep,matte,haveMask,mm,ms,layers.get(),finished);pixels=finished.data();
+    }else{
+     pixels=rep;
+    }
+   }}
+  // Validate every sample before publishing any output pixel. On staged GPU/Metal
+  // outputs with a full-frame window, nothing reaches the host until output.publish(),
+  // so validate and pack RGB->RGBA in a single memory pass.
+  bool stagedOutput=false;
+#if ADR_HOST_METAL_TRANSPORT
+  stagedOutput=(output.metalImage!=nullptr);
+#elif ADR_HOST_GPU_TRANSPORT
+  stagedOutput=(output.gpuImage!=nullptr);
+#endif
+  const bool fastFloat=output.depth==PixelDepth::Float&&source.depth==PixelDepth::Float;
+  const bool skipSrcAlpha=fastFloat&&output.channels==4&&sourceAllAlphaOne;
+  const auto tw=std::chrono::steady_clock::now();
+  if(stagedOutput&&window==source.b){
+   std::atomic<bool> valid{true};
+   parallelRows(h,[&](int r0,int r1){
+    bool ok=true;
+    for(int y=source.b[1]+r0;y<source.b[1]+r1;++y){
+     const int row=source.b[3]-1-y;
+     const float* pRow=pixels+size_t(row)*w*3;
+     if(fastFloat){
+      float*out=reinterpret_cast<float*>(output.row(row));const int ch=output.channels;
+      if(skipSrcAlpha){
+       for(int x=0;x<w;++x){
+        const float r=pRow[size_t(x)*3+0],g=pRow[size_t(x)*3+1],b=pRow[size_t(x)*3+2];
+        ok&=finiteBits(r)&finiteBits(g)&finiteBits(b);
+        float*q=out+size_t(x)*4;q[0]=r;q[1]=g;q[2]=b;q[3]=1.f;
+       }
+      }else if(ch==4){
+       const float*src=reinterpret_cast<const float*>(source.row(row));
+       for(int x=0;x<w;++x){
+        const float r=pRow[size_t(x)*3+0],g=pRow[size_t(x)*3+1],b=pRow[size_t(x)*3+2];
+        ok&=finiteBits(r)&finiteBits(g)&finiteBits(b);
+        float*q=out+size_t(x)*4;q[0]=r;q[1]=g;q[2]=b;q[3]=src[size_t(x)*4+3];
+       }
+      }else{
+       for(size_t k=0;k<size_t(w)*3;++k)ok&=finiteBits(pRow[k]);
+       std::memcpy(out,pRow,size_t(w)*12);
+      }
+     }else{
+      for(int x=0;x<w;++x){
+       for(int ch=0;ch<3;++ch){
+        const float v=pRow[size_t(x)*3+ch];
+        if(!finiteBits(v)){ok=false;continue;}
+        if(output.depth==PixelDepth::Half){try{output.write(x,row,ch,v);}catch(...){ok=false;}}
+        else output.write(x,row,ch,v);
+       }
+       if(output.channels==4){if(output.depth==source.depth)std::memcpy(output.sample(x,row,3),source.sample(x,row,3),size_t(source.sampleBytes));else output.write(x,row,3,source.read(x,row,3));}
       }
      }
-     if(!have){computeProbability(i,e,time,cad,w,h,source.b,src,rep,prob);if(keep)saveProbability(dir,time,w,h,prob);have=true;}
-     if(have){const uint8_t cut=uint8_t(1+std::nearbyint(st.confidence*254));matte.resize(prob.size());for(size_t k=0;k<prob.size();++k)matte[k]=prob[k]>=cut;}
     }
-    auto layers=painted?i.paintLayers.get(strokes,time,w,h):nullptr;
-    finish(st,time,w,h,src,rep,matte,haveMask,mm,ms,layers.get(),finished);pixels=finished.data();
-   }}
-  // Validate every sample before publishing any output pixel.
-  std::atomic<bool> valid{true};
-  parallelRows(h,[&](int y0,int y1){bool ok=true;for(size_t k=size_t(y0)*w*3;k<size_t(y1)*w*3;++k){ok&=finiteBits(pixels[k]);if(output.depth==PixelDepth::Half&&ok)try{(void)encodeHalf(pixels[k]);}catch(...){ok=false;}}if(!ok)valid=false;});
-  require(valid.load(),"nonfinite or unrepresentable repaired output");
-  require(!fx->abort(e),"render aborted",kOfxStatFailed);
-  const auto tw=std::chrono::steady_clock::now();
-  const bool fastFloat=output.depth==PixelDepth::Float&&source.depth==PixelDepth::Float;
-  parallelRows(window[3]-window[1],[&](int r0,int r1){
-   for(int y=window[1]+r0;y<window[1]+r1;++y){
-    const int row=source.b[3]-1-y;
-    if(fastFloat){
-     float*out=reinterpret_cast<float*>(output.row(row));const float*src=reinterpret_cast<const float*>(source.row(row));const int ch=output.channels;
-     for(int x=window[0];x<window[2];++x){const int col=x-source.b[0];const float*p=&pixels[(size_t(row)*w+col)*3];float*q=out+size_t(col)*ch;q[0]=p[0];q[1]=p[1];q[2]=p[2];if(ch==4)q[3]=src[size_t(col)*4+3];}
-    }else{
-     for(int x=window[0];x<window[2];++x){int col=x-source.b[0];for(int ch=0;ch<3;++ch)output.write(col,row,ch,pixels[(size_t(row)*w+col)*3+ch]);if(output.channels==4){if(output.depth==source.depth)std::memcpy(output.sample(col,row,3),source.sample(col,row,3),size_t(source.sampleBytes));else output.write(col,row,3,source.read(col,row,3));}}
+    if(!ok)valid=false;
+   });
+   require(valid.load(),"nonfinite or unrepresentable repaired output");
+   require(!fx->abort(e),"render aborted",kOfxStatFailed);
+  }else{
+   std::atomic<bool> valid{true};
+   parallelRows(h,[&](int y0,int y1){bool ok=true;for(size_t k=size_t(y0)*w*3;k<size_t(y1)*w*3;++k){ok&=finiteBits(pixels[k]);if(output.depth==PixelDepth::Half&&ok)try{(void)encodeHalf(pixels[k]);}catch(...){ok=false;}}if(!ok)valid=false;});
+   require(valid.load(),"nonfinite or unrepresentable repaired output");
+   require(!fx->abort(e),"render aborted",kOfxStatFailed);
+   parallelRows(window[3]-window[1],[&](int r0,int r1){
+    for(int y=window[1]+r0;y<window[1]+r1;++y){
+     const int row=source.b[3]-1-y;
+     if(fastFloat){
+      float*out=reinterpret_cast<float*>(output.row(row));const int ch=output.channels;
+      if(skipSrcAlpha){
+       for(int x=window[0];x<window[2];++x){const int col=x-source.b[0];const float*p=&pixels[(size_t(row)*w+col)*3];float*q=out+size_t(col)*4;q[0]=p[0];q[1]=p[1];q[2]=p[2];q[3]=1.f;}
+      }else{
+       const float*src=reinterpret_cast<const float*>(source.row(row));
+       for(int x=window[0];x<window[2];++x){const int col=x-source.b[0];const float*p=&pixels[(size_t(row)*w+col)*3];float*q=out+size_t(col)*ch;q[0]=p[0];q[1]=p[1];q[2]=p[2];if(ch==4)q[3]=src[size_t(col)*4+3];}
+      }
+     }else{
+      for(int x=window[0];x<window[2];++x){int col=x-source.b[0];for(int ch=0;ch<3;++ch)output.write(col,row,ch,pixels[(size_t(row)*w+col)*3+ch]);if(output.channels==4){if(output.depth==source.depth)std::memcpy(output.sample(col,row,3),source.sample(col,row,3),size_t(source.sampleBytes));else output.write(col,row,3,source.read(col,row,3));}}
+     }
     }
-   }
-  });
+   });
+  }
   output.publish(window);
   completeTiming.success=true;
   trace(&i,time-range[0],-1,"write",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tw).count());
@@ -2250,7 +2556,7 @@ OfxStatus entry(const char*action,const void*handle,OfxPropertySetHandle in,OfxP
  adr_host::GpuScope lifecycleTransport(adr_host::GpuBackend::Cpu,nullptr,!std::strcmp(action,kOfxActionUnload)||!std::strcmp(action,kOfxActionPurgeCaches),!std::strcmp(action,kOfxActionUnload));
 #endif
  if(!std::strcmp(action,kOfxActionLoad)){require(host,"missing host");fx=(OfxImageEffectSuiteV1*)host->fetchSuite(host->host,kOfxImageEffectSuite,1);prop=(OfxPropertySuiteV1*)host->fetchSuite(host->host,kOfxPropertySuite,1);params=(OfxParameterSuiteV1*)host->fetchSuite(host->host,kOfxParameterSuite,1);messages=(OfxMessageSuiteV1*)host->fetchSuite(host->host,kOfxMessageSuite,1);persistentMessages=(OfxMessageSuiteV2*)host->fetchSuite(host->host,kOfxMessageSuite,2);interacts=(OfxInteractSuiteV1*)host->fetchSuite(host->host,kOfxInteractSuite,1);timeline=(OfxTimeLineSuiteV1*)host->fetchSuite(host->host,kOfxTimeLineSuite,1);progressV2=(OfxProgressSuiteV2*)host->fetchSuite(host->host,kOfxProgressSuite,2);progressV1=progressV2?nullptr:(OfxProgressSuiteV1*)host->fetchSuite(host->host,kOfxProgressSuite,1);require(fx&&prop&&params,"required OFX suites unavailable",kOfxStatErrMissingHostFeature);logStartup();return kOfxStatOK;}
- if(!std::strcmp(action,kOfxActionUnload)){paint_navigation::shutdown();{auto c=frame_cache::shared().stats();adrlog::info("shared cleaned-frame cache: "+std::to_string(c.hits)+" hits, "+std::to_string(c.misses)+" misses, "+std::to_string(c.stale)+" stale (source changed), "+std::to_string(c.evicted)+" evicted");}frame_cache::shared().clear();recovery_feedback::shutdown();if(recoveryEngine){adr_recovery_destroy(recoveryEngine);recoveryEngine=nullptr;}if(engineContext){uint64_t a=0,p=0;adr_context_memory(engineContext,&a,&p);adrlog::info("unload: GPU memory peak "+std::to_string(p>>20)+" MiB");adr_context_destroy(engineContext);}else adrlog::info("unload");engineContext=nullptr;adrlog::close();return kOfxStatOK;}
+ if(!std::strcmp(action,kOfxActionUnload)){paint_navigation::shutdown();{auto c=frame_cache::shared().stats();adrlog::info("shared cleaned-frame cache: "+std::to_string(c.hits)+" hits, "+std::to_string(c.misses)+" misses, "+std::to_string(c.stale)+" stale (source changed), "+std::to_string(c.evicted)+" evicted");}frame_cache::shared().clear();floatPool()->clear();recovery_feedback::shutdown();if(recoveryEngine){adr_recovery_destroy(recoveryEngine);recoveryEngine=nullptr;}if(engineContext){uint64_t a=0,p=0;adr_context_memory(engineContext,&a,&p);adrlog::info("unload: GPU memory peak "+std::to_string(p>>20)+" MiB");adr_context_destroy(engineContext);}else adrlog::info("unload");engineContext=nullptr;adrlog::close();return kOfxStatOK;}
  if(!std::strcmp(action,kOfxActionDescribe)){auto p=properties(e);
 #if ADR_HOST_METAL_TRANSPORT
  // GPU extensions are optional. CPU-only hosts may reject this property;
@@ -2270,7 +2576,7 @@ ss(p,kOfxPropLabel,ADR_PLUGIN_LABEL);ss(p,kOfxImageEffectPluginPropGrouping,"Fab
  if(!std::strcmp(action,kOfxActionDestroyInstance)){auto&i=instance(e);i.close();frame_cache::shared().erasePrefix(std::to_string(i.id)+"|");i.clearPins();adrlog::info(i.label()+" destroyed");untrackInstance(e);paint_ui::changeBatches.erase(e);paint_ui::histories.erase(e);paint_ui::cursorTimes.erase(e);delete &i;check(prop->propSetPointer(properties(e),kOfxPropInstanceData,0,nullptr),"clear instance");return kOfxStatOK;}
  if(!std::strcmp(action,kOfxActionInstanceChanged)){auto&i=instance(e);if(invalidatesHistory(in)){++i.generation;frame_cache::shared().erasePrefix(std::to_string(i.id)+'|');  // this effect's cleaned frames only; other nodes are unaffected
  if(i.sequence){char*type=nullptr;char*name=nullptr;char*why=nullptr;if(in){prop->propGetString(in,kOfxPropType,0,&type);prop->propGetString(in,kOfxPropName,0,&name);prop->propGetString(in,kOfxPropChangeReason,0,&why);}adrlog::info(i.label()+" history reset: host reported a change ("+(type?type:"?")+" "+(name?name:"?")+", "+(why?why:"?")+")");}i.close();}return kOfxStatReplyDefault;}
- if(!std::strcmp(action,kOfxActionPurgeCaches)){auto&i=instance(e);adrlog::info(i.label()+" host asked to purge caches");i.purge();frame_cache::shared().clear();return kOfxStatOK;}
+ if(!std::strcmp(action,kOfxActionPurgeCaches)){auto&i=instance(e);adrlog::info(i.label()+" host asked to purge caches");i.purge();frame_cache::shared().clear();floatPool()->clear();return kOfxStatOK;}
  if(!std::strcmp(action,kOfxImageEffectActionIsIdentity)){
   const int t=frameTime(in);const auto range=sourceRange(instance(e));
   if(t>=range[0]&&t<=range[1]&&untouchedSpanish(e,t)&&readSettings(instance(e),t).view==0){

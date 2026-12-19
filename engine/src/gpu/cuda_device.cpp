@@ -1,9 +1,13 @@
 // CUDA backend using the driver API on the device's primary context, so OFX
 // hosts that render with CUDA share our context. The driver library is opened
 // at runtime; kernels come from the embedded nvcc fatbin (-fmad=false).
+#include <algorithm>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "gpu/device.h"
@@ -144,6 +148,84 @@ void check(CUresult status, const char* what) {
   throw Error(std::string("CUDA ") + what + " failed: " + (text ? text : std::to_string(status)));
 }
 
+// Persistent 4-thread memcpy helper for large (>= 4 MiB) pinned staging copies.
+struct CopyPool {
+  std::mutex lock;
+  std::condition_variable cv, done_cv;
+  std::vector<std::thread> workers;
+  char* dst = nullptr;
+  const char* src = nullptr;
+  size_t bytes = 0;
+  int threads = 1, generation = 0, remaining = 0;
+  bool stop = false;
+  CopyPool() {
+    threads = std::max(1, std::min<int>(6, int(std::thread::hardware_concurrency())));
+    workers.reserve(size_t(threads - 1));
+    for (int id = 1; id < threads; ++id) {
+      workers.emplace_back([this, id] {
+        int seen = 0;
+        for (;;) {
+          char* d = nullptr;
+          const char* s = nullptr;
+          size_t n = 0;
+          int t = 1;
+          {
+            std::unique_lock<std::mutex> ul(lock);
+            cv.wait(ul, [&] { return stop || generation != seen; });
+            if (stop) return;
+            seen = generation;
+            d = dst;
+            s = src;
+            n = bytes;
+            t = threads;
+          }
+          const size_t a = (n * size_t(id)) / size_t(t);
+          const size_t b = (n * size_t(id + 1)) / size_t(t);
+          if (b > a) std::memcpy(d + a, s + a, b - a);
+          std::lock_guard<std::mutex> g(lock);
+          if (--remaining == 0) done_cv.notify_one();
+        }
+      });
+    }
+  }
+  ~CopyPool() {
+    {
+      std::lock_guard<std::mutex> g(lock);
+      stop = true;
+    }
+    cv.notify_all();
+    for (auto& w : workers)
+      if (w.joinable()) w.join();
+  }
+  void copy(void* d, const void* s, size_t n) {
+    if (threads <= 1 || n < 4u * 1024u * 1024u) {
+      std::memcpy(d, s, n);
+      return;
+    }
+    std::unique_lock<std::mutex> ul(lock);
+    if (remaining > 0) {
+      ul.unlock();
+      std::memcpy(d, s, n);
+      return;
+    }
+    dst = static_cast<char*>(d);
+    src = static_cast<const char*>(s);
+    bytes = n;
+    remaining = threads - 1;
+    ++generation;
+    ul.unlock();
+    cv.notify_all();
+    const size_t b = n / size_t(threads);
+    if (b > 0) std::memcpy(d, s, b);
+    ul.lock();
+    done_cv.wait(ul, [&] { return remaining == 0; });
+  }
+};
+CopyPool& copy_pool() {
+  static CopyPool p;
+  return p;
+}
+
 class CudaDevice final : public Device {
  public:
   explicit CudaDevice(int index) {
@@ -195,7 +277,7 @@ class CudaDevice final : public Device {
         upload_pending_ = false;
       }
       if (ensure_pinned(upload_pinned_, upload_pinned_bytes_, bytes)) {
-        std::memcpy(upload_pinned_, src, bytes);
+        copy_pool().copy(upload_pinned_, src, bytes);
         check(api().MemcpyHtoDAsync(ptr(dst) + offset, upload_pinned_, bytes, stream_), "upload");
         check(api().EventRecord(upload_event_, stream_), "upload event");
         upload_pending_ = true;
@@ -213,7 +295,7 @@ class CudaDevice final : public Device {
       check(api().MemcpyDtoHAsync(download_pinned_, ptr(src) + offset, bytes, stream_), "download");
       check(api().StreamSynchronize(stream_), "download");
       upload_pending_ = false;
-      std::memcpy(dst, download_pinned_, bytes);
+      copy_pool().copy(dst, download_pinned_, bytes);
       return;
     }
     check(api().MemcpyDtoHAsync(dst, ptr(src) + offset, bytes, stream_), "download");
