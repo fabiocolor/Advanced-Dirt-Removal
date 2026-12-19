@@ -80,7 +80,7 @@ void weighted(Device& device, const Tensor& src, const Tensor& lut, const Tensor
               const Tensor* aux, Tensor& out, Tensor* out2, int h, int w, int nchan, int window, int mode, int lo,
               int hi) {
   DetectWeightedParams p{h, w, window, 128, nchan, lo, hi, mode};
-  device.launch("detect_weighted", Dim3{w, h, nchan}, kGroup2,
+  device.launch("detect_weighted", Dim3{w, (h + 3) / 4, nchan}, Dim3{32, 8, 1},
                 {src.b(), lut.b(), divisor.b(), rounding.b(), aux ? aux->b() : src.b(), out.b(),
                  out2 ? out2->b() : out.b()},
                 p);

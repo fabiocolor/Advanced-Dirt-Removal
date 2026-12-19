@@ -451,6 +451,7 @@ KERNEL void motion_regularize(GLOBAL const uint* current, GLOBAL const uint* ref
               break;
             }
           }
+          int aborted = 0;
           if (sad < 0) {
             if (rx >= 0 && ry >= 0 && rx <= p.w - bw && ry <= p.h - bh) {
               uint acc = 0u;
@@ -459,6 +460,11 @@ KERNEL void motion_regularize(GLOBAL const uint* current, GLOBAL const uint* ref
                   GLOBAL const uint* cp = current + (y + yy) * p.w + x;
                   GLOBAL const uint* rp = reference + (ry + yy) * p.w + rx;
                   for (int xx = 0; xx < 8; ++xx) acc = adr_sad4_acc(cp[xx], rp[xx], acc);
+                  if (have && (yy == 1 || yy == 3 || yy == 5) &&
+                      (float)(int)(adr_sad4_fold(acc) >> 1) * (1.0f / 64.0f) + pen_k >= best) {
+                    aborted = 1;
+                    break;
+                  }
                 }
               } else {
                 for (int yy = 0; yy < bh; ++yy) {
@@ -472,6 +478,7 @@ KERNEL void motion_regularize(GLOBAL const uint* current, GLOBAL const uint* ref
               sad = 0x3fc0;
             }
           }
+          if (aborted) continue;
           sads[k] = sad;
           eval_mask |= 1 << k;
           const float cost = (float)sad / (float)area + pen_k;

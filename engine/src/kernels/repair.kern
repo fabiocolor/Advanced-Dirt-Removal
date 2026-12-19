@@ -555,13 +555,14 @@ KERNEL void repair_finish_codes_fused(GLOBAL const float* features, GLOBAL const
   }
 }
 
-/* Fused finish_rgb pass 2: single-barrier LOCAL-tiled horizontal Gaussian + inline
- * contrast remap + coalesced vertical flip into interleaved top-down RGB. */
+/* Fused finish_rgb pass 2: 16x16 LOCAL-tiled horizontal Gaussian + inline
+ * contrast remap + per-row zero-blend vblur skip + coalesced top-down RGB store. */
 KERNEL void repair_finish_blend_fused(GLOBAL const float* features, GLOBAL const float* vblur,
                                       GLOBAL const int* bounds, GLOBAL const uchar* mask, GLOBAL const int* totals,
                                       GLOBAL float* out, PARAMS(RepairFinishFusedParams) KARGS) {
   LOCAL float s_vb[3 * 16 * 20];
   LOCAL float s_out[16 * 48];
+  LOCAL uchar s_bm_nz[256];
   LOCAL int s_remap[12];
   const int lx = LID_X, ly = LID_Y, lid = ly * 16 + lx;
   if (lid < 3) {
@@ -578,36 +579,54 @@ KERNEL void repair_finish_blend_fused(GLOBAL const float* features, GLOBAL const
     s_remap[lid * 4 + 2] = coarse;
     s_remap[lid * 4 + 3] = fractional;
   }
+  BARRIER;
   const int gx0 = GROUP_X * 16, gy0 = GROUP_Y * 16;
   const int x = gx0 + lx, y = gy0 + ly;
   const int n = p.h * p.w;
-  const int sy = adr_mini(y, p.h - 1);
-  for (int c = 0; c < 3; ++c) {
-    GLOBAL const float* row = vblur + c * n + sy * p.w;
-    for (int col = lx; col < 20; col += 16)
-      s_vb[c * 320 + ly * 20 + col] = row[adr_clampi(gx0 + col - 2, 0, p.w - 1)];
+  const float m = repair_key_float(bounds[0]), M = repair_key_float(bounds[1]);
+  const float hi = M > 1.0f ? M : 1.0f;
+  const int clamp_lo = m >= 0.0f;
+  int bm0 = 0, bm1 = 0, bm2 = 0;
+  if (x < p.w && y < p.h) {
+    const int sx = adr_clampi(x, 1, p.w - 2);
+    const int mi = y * p.w + sx;
+    bm0 = detect_remap(mask[0 * n + mi], s_remap[0], s_remap[1], 0, s_remap[2], s_remap[3]);
+    bm1 = detect_remap(mask[1 * n + mi], s_remap[4], s_remap[5], 0, s_remap[6], s_remap[7]);
+    bm2 = detect_remap(mask[2 * n + mi], s_remap[8], s_remap[9], 0, s_remap[10], s_remap[11]);
+  }
+  s_bm_nz[lid] = (uchar)((bm0 | bm1 | bm2) != 0);
+  BARRIER;
+  uint row_nz = clamp_lo ? 0u : 1u;
+  if (clamp_lo) {
+    const int rb = ly * 16;
+    for (int k = 0; k < 16; ++k) row_nz |= (uint)s_bm_nz[rb + k];
+  }
+  if (row_nz && y < p.h) {
+    for (int c = 0; c < 3; ++c) {
+      GLOBAL const float* row = vblur + c * n + y * p.w;
+      for (int col = lx; col < 20; col += 16)
+        s_vb[c * 320 + ly * 20 + col] = row[adr_clampi(gx0 + col - 2, 0, p.w - 1)];
+    }
   }
   BARRIER;
   if (x < p.w && y < p.h) {
     const int i = y * p.w + x;
-    const int sx = adr_clampi(x, 1, p.w - 2);
-    const float m = repair_key_float(bounds[0]), M = repair_key_float(bounds[1]);
-    const float hi = M > 1.0f ? M : 1.0f;
-    const int clamp_lo = m >= 0.0f;
     const float Y = features[i], U = features[n + i], V = features[2 * n + i];
+    const int bms[3] = {bm0, bm1, bm2};
     for (int c = 0; c < 3; ++c) {
       float v = repair_rgb(Y, U, V, c);
       v = v < hi ? v : hi;
       if (clamp_lo) v = v > 0.0f ? v : 0.0f;
-      const int base = c * 320 + ly * 20 + lx;
+      const int bm = bms[c];
       float t = 0.0f;
-      t = t + s_vb[base + 0] * p.g0;
-      t = t + s_vb[base + 1] * p.g1;
-      t = t + s_vb[base + 2] * p.g2;
-      t = t + s_vb[base + 3] * p.g3;
-      t = t + s_vb[base + 4] * p.g4;
-      const int bm = detect_remap(mask[c * n + y * p.w + sx], s_remap[c * 4 + 0], s_remap[c * 4 + 1], 0,
-                                  s_remap[c * 4 + 2], s_remap[c * 4 + 3]);
+      if (bm != 0 || !clamp_lo) {
+        const int base = c * 320 + ly * 20 + lx;
+        t = t + s_vb[base + 0] * p.g0;
+        t = t + s_vb[base + 1] * p.g1;
+        t = t + s_vb[base + 2] * p.g2;
+        t = t + s_vb[base + 3] * p.g3;
+        t = t + s_vb[base + 4] * p.g4;
+      }
       s_out[ly * 48 + lx * 3 + c] = repair_blend_value(t, v, bm, 1, x, y, p.w);
     }
   }
