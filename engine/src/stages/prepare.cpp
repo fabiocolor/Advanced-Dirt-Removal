@@ -65,20 +65,15 @@ Prepared prepare_float(Device& device, const Buffer& rgb, int h, int w, int in_s
   for (int level = 1; level < levels; ++level) {
     const int oh = (ch + 1) / 2, ow = (cw + 1) / 2;
     ReduceParams r{ch, cw, oh, ow, level == 1 ? 2 : 1};
-    Tensor tmp = empty(device, DType::u8, {ch, ow, 3});
-    device.launch("reduce_packed_h", grid2(ow, ch), kGroup2, {out.packed.back().b(), tmp.b()}, r);
     Tensor next = empty(device, DType::u8, {oh, ow, 4});
-    device.launch("reduce_packed_v", grid2(ow, oh), kGroup2, {tmp.b(), next.b()}, r);
+    device.launch("reduce_packed_2x", grid2(ow, oh), Dim3{16, 8, 1}, {out.packed.back().b(), next.b()}, r);
     out.packed.push_back(next);
     ch = oh;
     cw = ow;
   }
-  Tensor wide = empty(device, DType::u8, {h, 2 * w});
-  DoubleParams d{h, w, -2, 10};
-  device.launch("double_h", grid2(w, h), kGroup2, {packed0.b(), wide.b()}, d);
   out.half_luma = empty(device, DType::u8, {2 * h, 2 * w});
-  DoubleParams v{h, 2 * w, -2, 10};
-  device.launch("double_v", grid2(2 * w, h), kGroup2, {wide.b(), out.half_luma.b()}, v);
+  DoubleParams d{h, w, -2, 10};
+  device.launch("double_2x", grid2(w, h), kGroup2, {packed0.b(), out.half_luma.b()}, d);
   return out;
 }
 

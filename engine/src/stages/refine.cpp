@@ -116,16 +116,20 @@ MotionMasks prepare_motion_masks(Device& device, const Tensor& mask, const Tenso
   for (int level = 7; level >= 0; --level) gated[level] = classify(device, m.binary[level], mask_block(level), &gated[level + 1]);
   m.classes.resize(9);
   m.block_confidence.resize(9);
+  m.active_list.resize(9);
+  m.active_counter.resize(9);
   for (int level = 0; level < 9; ++level) {
     const int gh = gated[level].dim(0), gw = gated[level].dim(1);
     m.classes[level] = empty(device, DType::u8, {gh, gw});
     m.block_confidence[level] = empty(device, DType::u8, {gh, gw});
+    m.active_list[level] = empty(device, DType::i32, {std::max(gh * gw, 1)});
+    m.active_counter[level] = zeros(device, DType::i32, {});
     const Tensor& parent = level ? gated[level - 1] : gated[level];
     RefineFinalizeParams p{m.confidence[level].dim(0), m.confidence[level].dim(1), gh, gw, mask_block(level),
                            parent.dim(0), parent.dim(1), level ? 1 : 0};
     device.launch("refine_mask_finalize", grid2(gw, gh), kGroup2,
                   {gated[level].b(), parent.b(), m.confidence[level].b(), m.classes[level].b(),
-                   m.block_confidence[level].b()},
+                   m.block_confidence[level].b(), m.active_counter[level].b(), m.active_list[level].b()},
                   p);
   }
   return m;
@@ -173,7 +177,13 @@ std::map<int, Tensor> refine_frame_motion(Device& device, const MotionMasks& mas
           references[k] = self.packed.at(image_level);
         }
       }
-      if (!active[level].list.buf) active[level] = compact(device, classes);
+      if (!active[level].list.buf) {
+        if (level < int(masks.active_list.size()) && masks.active_list[level].buf) {
+          active[level] = {masks.active_list[level], masks.active_counter[level]};
+        } else {
+          active[level] = compact(device, classes);
+        }
+      }
       const int threshold = level <= 6 ? std::max(175, 162 + 15 * level) : level == 7 ? 250 : 255;
       previous = refine_level(device, initial, has_previous ? &previous : nullptr, classes,
                               masks.block_confidence[level], masks.confidence[level], self.packed.at(image_level),

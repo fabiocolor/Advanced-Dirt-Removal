@@ -25,7 +25,7 @@ FloatRepair repair_float_frame(Device& device, const Tensor& current_features,
                                const std::vector<Tensor>& reference_features, const std::vector<Tensor>& refined,
                                const std::vector<int>& reference_offsets, const FrameDetection& detection,
                                const Prepared& current, const std::vector<const Prepared*>& references,
-                               const Controls& controls);
+                               const Controls& controls, const Tensor* refined_classes = nullptr);
 
 // float_features_to_rgb + limit_float_repair_contrast per channel (when
 // blend_repairs) and the final vertical flip. original: top-down source

@@ -59,24 +59,43 @@ KERNEL void refine_mask_classify(GLOBAL const uchar* source, GLOBAL const uchar*
   classes[by * p.gw + bx] = (uchar)c;
 }
 
-/* Final classes (bit 4 when the coarser parent block is active) and
- * block_confidence (rounded block mean, sentinel 255 for inactive blocks). */
+/* Final classes (bit 4 when the coarser parent block is active),
+ * block_confidence (rounded block mean, sentinel 255 for inactive blocks),
+ * and workgroup-batched active-block compaction (eliminates refine_compact). */
 KERNEL void refine_mask_finalize(GLOBAL const uchar* gated, GLOBAL const uchar* parent, GLOBAL const uchar* confidence,
                                  GLOBAL uchar* classes, GLOBAL uchar* block_confidence,
+                                 GLOBAL ATOMIC_INT* active_counter, GLOBAL int* active_list,
                                  PARAMS(RefineFinalizeParams) KARGS) {
+  LOCAL int s_idx[256];
+  LOCAL ATOMIC_INT s_n[1];
+  LOCAL int s_base[1];
+  const int lx = LID_X, ly = LID_Y, lid = ly * 16 + lx;
+  if (lid == 0) ATOMIC_ADD(&s_n[0], -ATOMIC_ADD(&s_n[0], 0));
+  BARRIER;
   const int bx = GID_X, by = GID_Y;
-  if (bx >= p.gw || by >= p.gh) return;
-  const int i = by * p.gw + bx;
-  int c = gated[i];
-  if (p.has_parent && parent[(by / 2) * p.qw + bx / 2] != 0) c |= 4;
-  classes[i] = (uchar)c;
-  const int x0 = bx * p.block, y0 = by * p.block;
-  const int ew = adr_mini(p.block, p.pw - x0), eh = adr_mini(p.block, p.ph - y0);
-  int total = 0;
-  for (int yy = 0; yy < eh; ++yy)
-    for (int xx = 0; xx < ew; ++xx) total += confidence[(y0 + yy) * p.pw + x0 + xx];
-  const int count = ew * eh;
-  block_confidence[i] = (uchar)(c != 0 ? (total + count / 2) / count : 255);
+  if (bx < p.gw && by < p.gh) {
+    const int i = by * p.gw + bx;
+    int c = gated[i];
+    if (p.has_parent && parent[(by / 2) * p.qw + bx / 2] != 0) c |= 4;
+    classes[i] = (uchar)c;
+    if (c != 0) {
+      const int x0 = bx * p.block, y0 = by * p.block;
+      const int ew = adr_mini(p.block, p.pw - x0), eh = adr_mini(p.block, p.ph - y0);
+      int total = 0;
+      for (int yy = 0; yy < eh; ++yy)
+        for (int xx = 0; xx < ew; ++xx) total += confidence[(y0 + yy) * p.pw + x0 + xx];
+      const int count = ew * eh;
+      block_confidence[i] = (uchar)((total + count / 2) / count);
+      s_idx[ATOMIC_ADD(&s_n[0], 1)] = i;
+    } else {
+      block_confidence[i] = 255;
+    }
+  }
+  BARRIER;
+  const int n = ATOMIC_ADD(&s_n[0], 0);
+  if (lid == 0 && n > 0) s_base[0] = ATOMIC_ADD(active_counter, n);
+  BARRIER;
+  if (lid < n) active_list[s_base[0] + lid] = s_idx[lid];
 }
 
 /* ---------------------------------------------------------------------------
@@ -169,6 +188,11 @@ KERNEL void refine_blocks(GLOBAL const uint* current, GLOBAL const uint* referen
   LOCAL int s_dup[44];
   LOCAL int s_dx[44];
   LOCAL int s_dy[44];
+  LOCAL int s_uk[44];
+  LOCAL int s_uc[44];
+  LOCAL int s_nu[1];
+  LOCAL uint s_cur[144];
+  LOCAL uchar s_pix[144];
   const int t = LID_X, threads = LSIZE_X;
   const int count = counter[0];
   const int w = p.w, h = p.h, gw = p.gw, gh = p.gh, block = p.block, units = p.units;
@@ -326,14 +350,45 @@ KERNEL void refine_blocks(GLOBAL const uint* current, GLOBAL const uint* referen
       }
       s_dup[k * 22 + c] = dup;
     }
+    if (main_branch && block <= 4) {
+      const int b2 = block * block;
+      const int total_p = 9 * b2;
+      for (int i = t; i < total_p; i += threads) {
+        const int j = i / b2, q = i - j * b2;
+        if (!s_inside[j] || s_weight[j] == 0) continue;
+        const int yy = q / block, xx = q - yy * block;
+        const int sx = s_nb[j * 2] + xx, sy = s_nb[j * 2 + 1] + yy;
+        if (sx < w && sy < h) {
+          const int pi = sy * w + sx;
+          s_cur[i] = current[pi];
+          s_pix[i] = pixel[pi];
+        }
+      }
+    }
+    BARRIER;
+    if (main_branch && t == 0) {
+      int nu = 0;
+      for (int k = 0; k < 2; ++k) {
+        if (!(k ? p.valid1 : p.valid0)) continue;
+        for (int c = 0; c < candidates; ++c) {
+          if (s_dup[k * 22 + c] < 0) {
+            s_uk[nu] = k;
+            s_uc[nu] = c;
+            ++nu;
+          }
+        }
+      }
+      s_nu[0] = nu;
+    }
     BARRIER;
 
-    /* Phase 3: candidate costs. */
+    /* Phase 3: candidate costs (compacted over unique valid candidates). */
     if (main_branch) {
-      const int items = 2 * candidates * 9;
+      const int items = s_nu[0] * 9;
+      const int b2 = block * block;
       for (int i = t; i < items; i += threads) {
-        const int k = i / (candidates * 9), r = i % (candidates * 9), c = r / 9, j = r % 9;
-        if (!(k ? p.valid1 : p.valid0) || s_dup[k * 22 + c] >= 0) continue;
+        const int u = i / 9, j = i - u * 9;
+        const int k = s_uk[u], c = s_uc[u];
         GLOBAL const uint* reference = k ? reference1 : reference0;
         const int dx = s_dx[k * 22 + c];
         const int dy = s_dy[k * 22 + c];
@@ -341,14 +396,24 @@ KERNEL void refine_blocks(GLOBAL const uint* current, GLOBAL const uint* referen
         const int nw = adr_mini(block, w - sx), nh = adr_mini(block, h - sy);
         const int good = s_inside[j] && tx >= 0 && ty >= 0 && tx + nw <= w && ty + nh <= h;
         int sad = 0;
-        if (good) {
-          for (int yy = 0; yy < nh; ++yy) {
-            const int srow = (sy + yy) * w + sx, trow = (ty + yy) * w + tx;
-            for (int xx = 0; xx < nw; ++xx)
-              sad += refine_sad4(current[srow + xx], reference[trow + xx]) * (int)pixel[srow + xx];
+        if (good && s_weight[j] != 0) {
+          if (block <= 4) {
+            const int base_p = j * b2;
+            for (int yy = 0; yy < nh; ++yy) {
+              const int trow = (ty + yy) * w + tx;
+              const int lrow = base_p + yy * block;
+              for (int xx = 0; xx < nw; ++xx)
+                sad += refine_sad4(s_cur[lrow + xx], reference[trow + xx]) * (int)s_pix[lrow + xx];
+            }
+          } else {
+            for (int yy = 0; yy < nh; ++yy) {
+              const int srow = (sy + yy) * w + sx, trow = (ty + yy) * w + tx;
+              for (int xx = 0; xx < nw; ++xx)
+                sad += refine_sad4(current[srow + xx], reference[trow + xx]) * (int)pixel[srow + xx];
+            }
           }
         }
-        s_work[i] = good ? (sad >> 8) * s_weight[j] : -1;
+        s_work[(k * candidates + c) * 9 + j] = good ? (sad >> 8) * s_weight[j] : -1;
       }
     } else if (candidates) {
       const int items = candidates * block;

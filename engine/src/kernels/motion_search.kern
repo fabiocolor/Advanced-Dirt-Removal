@@ -297,6 +297,108 @@ KERNEL void motion_byte_search_##B##_##K(GLOBAL const uchar* current, GLOBAL con
 }
 
 MOTION_BYTE_SEARCH(16, 3)
+
+/* Fused B16 3x3 byte search + inline texture (1 thread/block, sliding 3-row ref window).
+ * Reads current once and reference 18 rows once (3.1x less traffic than separate texture + tpb=3). */
+KERNEL void motion_byte_search_16_3_fused(GLOBAL const uchar* current, GLOBAL const uchar* reference,
+                                          GLOBAL const short* prior, GLOBAL const int* penalty,
+                                          GLOBAL short* vectors, GLOBAL uchar* error,
+                                          PARAMS(MotionSearchParams) KARGS) {
+  const int index = GID_X;
+  if (index >= p.gh * p.gw) return;
+  const MotionBlockWindow g = motion_byte_block(prior, p, index, 1, 16);
+  const int w = p.w, h = p.h;
+  int best = MOTION_NO_KEY;
+  int factor;
+  if (g.bw == 16 && g.bh == 16 && g.ex <= g.limx && g.ey <= g.limy && (w & 3) == 0) {
+    const int wpr = w >> 2, base = g.sx, o = (base & 3) * 8, w0 = base >> 2;
+    GLOBAL const uint* cw = (GLOBAL const uint*)current;
+    GLOBAL const uint* rw = (GLOBAL const uint*)reference;
+    uint r0[5], r1[5], r2[5];
+    /* Preload ref rows g.sy and g.sy + 1. */
+    for (int pre = 0; pre < 2; ++pre) {
+      GLOBAL const uint* rrow = rw + adr_mini(g.sy + pre, h - 1) * wpr;
+      uint words[6];
+      for (int i = 0; i < 6; ++i) words[i] = rrow[adr_mini(w0 + i, wpr - 1)];
+      for (int i = 0; i < 5; ++i) {
+        const uint sh = o ? (words[i] >> o) | (words[i + 1] << (32 - o)) : words[i];
+        if (pre == 0) r0[i] = sh;
+        else r1[i] = sh;
+      }
+    }
+    uint acc[9];
+    for (int k = 0; k < 9; ++k) acc[k] = 0u;
+    int prev_even[8];
+    int gradient = 0;
+    for (int yy = 0; yy < 16; ++yy) {
+      GLOBAL const uint* rrow = rw + adr_mini(g.sy + yy + 2, h - 1) * wpr;
+      uint words[6];
+      for (int i = 0; i < 6; ++i) words[i] = rrow[adr_mini(w0 + i, wpr - 1)];
+      for (int i = 0; i < 5; ++i) r2[i] = o ? (words[i] >> o) | (words[i + 1] << (32 - o)) : words[i];
+
+      GLOBAL const uint* crow = cw + (g.y + yy) * wpr + (g.x >> 2);
+      uint cwords[4];
+      for (int i = 0; i < 4; ++i) cwords[i] = crow[i];
+      if ((yy & 1) == 0) {
+        int ev[8];
+        for (int i = 0; i < 4; ++i) {
+          ev[2 * i] = (int)(cwords[i] & 255u);
+          ev[2 * i + 1] = (int)((cwords[i] >> 16) & 255u);
+        }
+        for (int j = 0; j < 8; ++j) {
+          if (yy) gradient += adr_absi(ev[j] - prev_even[j]);
+          if (j) gradient += adr_absi(ev[j] - ev[j - 1]);
+          prev_even[j] = ev[j];
+        }
+      }
+      for (int i = 0; i < 4; ++i) {
+        const uint c = cwords[i];
+        acc[0] = adr_sad4_acc(c, r0[i], acc[0]);
+        acc[1] = adr_sad4_acc(c, motion_funnel(r0[i], r0[i + 1], 8), acc[1]);
+        acc[2] = adr_sad4_acc(c, motion_funnel(r0[i], r0[i + 1], 16), acc[2]);
+        acc[3] = adr_sad4_acc(c, r1[i], acc[3]);
+        acc[4] = adr_sad4_acc(c, motion_funnel(r1[i], r1[i + 1], 8), acc[4]);
+        acc[5] = adr_sad4_acc(c, motion_funnel(r1[i], r1[i + 1], 16), acc[5]);
+        acc[6] = adr_sad4_acc(c, r2[i], acc[6]);
+        acc[7] = adr_sad4_acc(c, motion_funnel(r2[i], r2[i + 1], 8), acc[7]);
+        acc[8] = adr_sad4_acc(c, motion_funnel(r2[i], r2[i + 1], 16), acc[8]);
+      }
+      for (int i = 0; i < 5; ++i) {
+        r0[i] = r1[i];
+        r1[i] = r2[i];
+      }
+    }
+    const int tex = adr_clampi(gradient >> 4, 16, 128);
+    factor = motion_factor(p.blend_amount, tex);
+    for (int cy = 0; cy < 3; ++cy) {
+      for (int cx = 0; cx < 3; ++cx) {
+        if (!motion_candidate_valid(g, cx, cy, 3, 3)) continue;
+        const int sad = (int)adr_sad4_fold(acc[cy * 3 + cx]);
+        best = adr_mini(best, motion_candidate_key(sad, penalty, g, cx, cy, 3, factor));
+      }
+    }
+  } else {
+    int gradient = 0;
+    for (int yy = 0; yy < g.bh; yy += 2) {
+      GLOBAL const uchar* row = current + (g.y + yy) * w + g.x;
+      for (int xx = 0; xx < g.bw; xx += 2) {
+        const int c = row[xx];
+        if (yy) gradient += adr_absi(c - (int)row[xx - 2 * w]);
+        if (xx) gradient += adr_absi(c - (int)row[xx - 2]);
+      }
+    }
+    factor = motion_factor(p.blend_amount, adr_clampi(gradient >> 4, 16, 128));
+    for (int cy = 0; cy < 3; ++cy)
+      best = adr_mini(best, motion_byte_strip_slow(current, reference, penalty, w, g, 0, cy, 3, 3, factor, 3));
+  }
+  const int c = best & ((1 << MOTION_KEY_SHIFT) - 1), cx = c % 3, cy = c / 3;
+  int sad = (best >> MOTION_KEY_SHIFT) - ((penalty[(g.oy + cy) * 3 + g.ox + cx] * factor) >> 8);
+  vectors[index * 2] = (short)(g.sx + cx - g.x);
+  vectors[index * 2 + 1] = (short)(g.sy + cy - g.y);
+  const int area = g.bh * g.bw;
+  if (area != 256) sad = sad * 64 / area;
+  error[index] = (uchar)adr_clampi(sad / 32, 0, 255);
+}
 MOTION_BYTE_SEARCH(16, 5)
 MOTION_BYTE_SEARCH(16, 9)
 MOTION_BYTE_SEARCH(8, 3)

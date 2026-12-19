@@ -152,6 +152,11 @@ Search byte_search(Device& device, const Tensor& current, const Tensor& referenc
   Search out;
   out.vectors = empty(device, DType::i16, {p.gh, p.gw, 2});
   out.error = empty(device, DType::u8, {p.gh, p.gw});
+  if (block == 16 && strip == 3 && !want_texture && !gate && p.pw == 3 && p.ph == 3) {
+    device.launch("motion_byte_search_16_3_fused", grid1(size_t(p.gh) * p.gw), Dim3{64, 1, 1},
+                  {current.b(), reference.b(), prior.b(), penalty.b(), out.vectors.b(), out.error.b()}, p);
+    return out;
+  }
   // Only the 16-pixel search uses texture (penalty factor); the others compute it on request.
   const bool texture_needed = block == 16 || want_texture;
   out.texture = texture_needed ? byte_texture(device, current, block) : empty(device, DType::u8, {p.gh, p.gw});

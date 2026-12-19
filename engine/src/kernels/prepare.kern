@@ -142,6 +142,130 @@ KERNEL void double_v(GLOBAL const uchar* src, GLOBAL uchar* dst, PARAMS(DoublePa
   dst[(2 * y + 1) * p.w + x] = (uchar)adr_clampi((p.side * (a + d) + p.center * (b + c) + 8) >> 4, 0, 255);
 }
 
+/* Fused 2D packed 2x reduction: (H,W,4) -> (OH,OW,4) via LOCAL shared memory.
+ * 16x8 workgroup covers 16x8 output pixels (38x22 source tile, 22x16 horizontal
+ * intermediate). Exact match to reduce_packed_h + reduce_packed_v. */
+KERNEL void reduce_packed_2x(GLOBAL const uint* src, GLOBAL uint* dst, PARAMS(ReduceParams) KARGS) {
+  LOCAL uint s_in[22 * 38];
+  LOCAL uchar s_h[22 * 16 * 3];
+  const int lx = LID_X, ly = LID_Y, lid = ly * 16 + lx;
+  const int ox0 = GROUP_X * 16, oy0 = GROUP_Y * 8;
+  const int sx_base = 2 * ox0 - 3, sy_base = 2 * oy0 - 3;
+  for (int k = lid; k < 22 * 38; k += 128) {
+    const int r = k / 38, col = k - r * 38;
+    const int sy = adr_clampi(sy_base + r, 0, p.h - 1);
+    const int sx = adr_clampi(sx_base + col, 0, p.w - 1);
+    s_in[k] = src[sy * p.w + sx];
+  }
+  BARRIER;
+  for (int k = lid; k < 22 * 16; k += 128) {
+    const int r = k / 16, ox = k - r * 16;
+    const int row = r * 38;
+    int t0 = 0, t1 = 0, t2 = 0;
+    if (p.mode == 0) {
+      const uint a = s_in[row + 2 * ox + 3];
+      const uint b = s_in[row + 2 * ox + 4];
+      t0 = ((int)(a & 255u) + (int)(b & 255u)) * 64;
+      t1 = ((int)((a >> 8) & 255u) + (int)((b >> 8) & 255u)) * 64;
+      t2 = ((int)((a >> 16) & 255u) + (int)((b >> 16) & 255u)) * 64;
+    } else if (p.mode == 1) {
+      const int w1[6] = {2, 17, 45, 45, 17, 2};
+      for (int j = 0; j < 6; ++j) {
+        const uint px = s_in[row + 2 * ox + j + 1];
+        const int wgt = w1[j];
+        t0 += (int)(px & 255u) * wgt;
+        t1 += (int)((px >> 8) & 255u) * wgt;
+        t2 += (int)((px >> 16) & 255u) * wgt;
+      }
+    } else {
+      const int w2[8] = {6, 12, 20, 26, 26, 20, 12, 6};
+      for (int j = 0; j < 8; ++j) {
+        const uint px = s_in[row + 2 * ox + j];
+        const int wgt = w2[j];
+        t0 += (int)(px & 255u) * wgt;
+        t1 += (int)((px >> 8) & 255u) * wgt;
+        t2 += (int)((px >> 16) & 255u) * wgt;
+      }
+    }
+    const int o = k * 3;
+    s_h[o + 0] = (uchar)((t0 + 64) >> 7);
+    s_h[o + 1] = (uchar)((t1 + 64) >> 7);
+    s_h[o + 2] = (uchar)((t2 + 64) >> 7);
+  }
+  BARRIER;
+  const int ox = ox0 + lx, oy = oy0 + ly;
+  if (ox >= p.ow || oy >= p.oh) return;
+  int v0 = 0, v1 = 0, v2 = 0;
+  if (p.mode == 0) {
+    const int o0 = ((2 * ly + 3) * 16 + lx) * 3;
+    const int o1 = ((2 * ly + 4) * 16 + lx) * 3;
+    v0 = ((int)s_h[o0 + 0] + (int)s_h[o1 + 0]) * 64;
+    v1 = ((int)s_h[o0 + 1] + (int)s_h[o1 + 1]) * 64;
+    v2 = ((int)s_h[o0 + 2] + (int)s_h[o1 + 2]) * 64;
+  } else if (p.mode == 1) {
+    const int w1[6] = {2, 17, 45, 45, 17, 2};
+    for (int j = 0; j < 6; ++j) {
+      const int o = ((2 * ly + j + 1) * 16 + lx) * 3;
+      const int wgt = w1[j];
+      v0 += (int)s_h[o + 0] * wgt;
+      v1 += (int)s_h[o + 1] * wgt;
+      v2 += (int)s_h[o + 2] * wgt;
+    }
+  } else {
+    const int w2[8] = {6, 12, 20, 26, 26, 20, 12, 6};
+    for (int j = 0; j < 8; ++j) {
+      const int o = ((2 * ly + j) * 16 + lx) * 3;
+      const int wgt = w2[j];
+      v0 += (int)s_h[o + 0] * wgt;
+      v1 += (int)s_h[o + 1] * wgt;
+      v2 += (int)s_h[o + 2] * wgt;
+    }
+  }
+  const uint c0 = (uint)((v0 + 64) >> 7);
+  const uint c1 = (uint)((v1 + 64) >> 7);
+  const uint c2 = (uint)((v2 + 64) >> 7);
+  dst[oy * p.ow + ox] = c0 | (c1 << 8) | (c2 << 16) | (c0 << 24);
+}
+
+/* Fused 2D luma 2x upsample: packed (H,W,4) -> half_luma (2H,2W) via LOCAL tile.
+ * 16x16 workgroup covers 16x16 source pixels -> 32x32 output pixels.
+ * Exact match to double_h + double_v without the 4 MB intermediate buffer. */
+KERNEL void double_2x(GLOBAL const uint* packed, GLOBAL uchar* dst, PARAMS(DoubleParams) KARGS) {
+  LOCAL uchar s_in[19 * 19];
+  LOCAL uchar s_mid[19 * 32];
+  const int lx = LID_X, ly = LID_Y, lid = ly * 16 + lx;
+  const int gx0 = GROUP_X * 16, gy0 = GROUP_Y * 16;
+  for (int k = lid; k < 19 * 19; k += 256) {
+    const int r = k / 19, col = k - r * 19;
+    const int sy = adr_clampi(gy0 + r - 1, 0, p.h - 1);
+    const int sx = adr_clampi(gx0 + col - 1, 0, p.w - 1);
+    s_in[k] = (uchar)(packed[sy * p.w + sx] & 255u);
+  }
+  BARRIER;
+  for (int k = lid; k < 19 * 16; k += 256) {
+    const int r = k / 16, col = k - r * 16;
+    const int base = r * 19 + col;
+    const int a = (int)s_in[base], b = (int)s_in[base + 1], c = (int)s_in[base + 2], d = (int)s_in[base + 3];
+    s_mid[r * 32 + 2 * col] = (uchar)b;
+    s_mid[r * 32 + 2 * col + 1] = (uchar)adr_clampi((p.side * (a + d) + p.center * (b + c) + 8) >> 4, 0, 255);
+  }
+  BARRIER;
+  const int x = gx0 + lx, y = gy0 + ly;
+  if (x >= p.w || y >= p.h) return;
+  const int dw = 2 * p.w;
+  const int r0 = 2 * y * dw + 2 * x;
+  const int r1 = (2 * y + 1) * dw + 2 * x;
+  for (int sub = 0; sub < 2; ++sub) {
+    const int col = 2 * lx + sub;
+    const int a = (int)s_mid[ly * 32 + col];
+    const int b = (int)s_mid[(ly + 1) * 32 + col];
+    const int c = (int)s_mid[(ly + 2) * 32 + col];
+    const int d = (int)s_mid[(ly + 3) * 32 + col];
+    dst[r0 + sub] = (uchar)b;
+    dst[r1 + sub] = (uchar)adr_clampi((p.side * (a + d) + p.center * (b + c) + 8) >> 4, 0, 255);
+  }
+}
+
 /* Device-side fill used by OpenCL and Metal (keeps compute encoder unbroken). */
 KERNEL void adr_fill_words(GLOBAL uint* dst, PARAMS(FillParams) KARGS) {
   const int i = GID_X;
