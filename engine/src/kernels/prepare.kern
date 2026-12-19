@@ -56,21 +56,30 @@ KERNEL void prepare_float(GLOBAL const float* rgb, GLOBAL float* features, GLOBA
   }
 }
 
-/* Vectorized 4-pixel-per-thread prepare_float (when w % 4 == 0): eliminates
- * unaligned 3-byte scalar stores by packing 4 RGB byte triplets into 3 aligned uint stores. */
+/* Coalesced 16x16 LOCAL-tiled prepare_float: 1 pixel/thread, unit-stride
+ * coalesced reads of interleaved RGB and coalesced writes of features, packed,
+ * and byte planes (32-bit packed uint stores when w % 4 == 0). */
 KERNEL void prepare_float_4(GLOBAL const float* rgb, GLOBAL float* features, GLOBAL uchar* planes,
                             GLOBAL uchar* packed, GLOBAL uchar* rgb_planes, GLOBAL const int* hdr_table,
                             GLOBAL const uchar* hdr_bytes, PARAMS(PrepareParams) KARGS) {
-  const int gx = GID_X, y = GID_Y;
-  const int x0 = gx * 4;
-  if (x0 >= p.w || y >= p.h) return;
-  const int sy = p.flip ? p.h - 1 - y : y;
-  GLOBAL const float* s = rgb + sy * p.in_stride + x0 * 3;
-  const int i0 = y * p.w + x0, n = p.h * p.w;
-  uchar q[12];
-  uchar rq[12];
-  for (int k = 0; k < 4; ++k) {
-    const float r = s[k * 3 + 0], g = s[k * 3 + 1], b = s[k * 3 + 2];
+  LOCAL float s_rgb[16 * 48];
+  LOCAL uchar s_q[16 * 48];
+  LOCAL uchar s_rq[16 * 48];
+  const int lx = LID_X, ly = LID_Y;
+  const int gx0 = GROUP_X * 16, gy0 = GROUP_Y * 16;
+  const int x = gx0 + lx, y = gy0 + ly;
+  const int cols = adr_mini(16, p.w - gx0);
+  const int nb = cols * 3;
+  if (y < p.h) {
+    const int sy = p.flip ? p.h - 1 - y : y;
+    GLOBAL const float* row = rgb + sy * p.in_stride + gx0 * 3;
+    const int base = ly * 48;
+    for (int j = lx; j < nb; j += 16) s_rgb[base + j] = row[j];
+  }
+  BARRIER;
+  if (x < p.w && y < p.h) {
+    const int bo = ly * 48 + lx * 3;
+    const float r = s_rgb[bo + 0], g = s_rgb[bo + 1], b = s_rgb[bo + 2];
     const float cr = adr_clampf(r, 0.0f, 1.0f), cg = adr_clampf(g, 0.0f, 1.0f), cb = adr_clampf(b, 0.0f, 1.0f);
     uchar q0, q1, q2;
     if (p.hdr) {
@@ -83,35 +92,39 @@ KERNEL void prepare_float_4(GLOBAL const float* rgb, GLOBAL float* features, GLO
       q1 = adr_quantize(adr_feature(cr, cg, cb, 1), 1);
       q2 = adr_quantize(adr_feature(cr, cg, cb, 2), 1);
     }
-    const int i = i0 + k;
+    const int i = y * p.w + x, n = p.h * p.w;
     features[i] = adr_feature(r, g, b, 0);
     features[n + i] = adr_feature(r, g, b, 1);
     features[2 * n + i] = adr_feature(r, g, b, 2);
     ((GLOBAL uint*)packed)[i] = (uint)q0 | ((uint)q1 << 8) | ((uint)q2 << 16) | ((uint)q0 << 24);
-    q[k * 3 + 0] = q0;
-    q[k * 3 + 1] = q1;
-    q[k * 3 + 2] = q2;
+    s_q[bo + 0] = q0;
+    s_q[bo + 1] = q1;
+    s_q[bo + 2] = q2;
     if (p.rgb_mode) {
       if (p.hdr) {
-        rq[k * 3 + 0] = hdr_bytes[adr_hdr_index(r)];
-        rq[k * 3 + 1] = hdr_bytes[adr_hdr_index(g)];
-        rq[k * 3 + 2] = hdr_bytes[adr_hdr_index(b)];
+        s_rq[bo + 0] = hdr_bytes[adr_hdr_index(r)];
+        s_rq[bo + 1] = hdr_bytes[adr_hdr_index(g)];
+        s_rq[bo + 2] = hdr_bytes[adr_hdr_index(b)];
       } else {
-        rq[k * 3 + 0] = adr_quantize(r, 0);
-        rq[k * 3 + 1] = adr_quantize(g, 0);
-        rq[k * 3 + 2] = adr_quantize(b, 0);
+        s_rq[bo + 0] = adr_quantize(r, 0);
+        s_rq[bo + 1] = adr_quantize(g, 0);
+        s_rq[bo + 2] = adr_quantize(b, 0);
       }
     }
   }
-  GLOBAL uint* pw = (GLOBAL uint*)(planes + i0 * 3);
-  pw[0] = (uint)q[0] | ((uint)q[1] << 8) | ((uint)q[2] << 16) | ((uint)q[3] << 24);
-  pw[1] = (uint)q[4] | ((uint)q[5] << 8) | ((uint)q[6] << 16) | ((uint)q[7] << 24);
-  pw[2] = (uint)q[8] | ((uint)q[9] << 8) | ((uint)q[10] << 16) | ((uint)q[11] << 24);
-  if (p.rgb_mode) {
-    GLOBAL uint* rpw = (GLOBAL uint*)(rgb_planes + i0 * 3);
-    rpw[0] = (uint)rq[0] | ((uint)rq[1] << 8) | ((uint)rq[2] << 16) | ((uint)rq[3] << 24);
-    rpw[1] = (uint)rq[4] | ((uint)rq[5] << 8) | ((uint)rq[6] << 16) | ((uint)rq[7] << 24);
-    rpw[2] = (uint)rq[8] | ((uint)rq[9] << 8) | ((uint)rq[10] << 16) | ((uint)rq[11] << 24);
+  BARRIER;
+  if (y < p.h) {
+    const int byte_off = (y * p.w + gx0) * 3;
+    const int nw = nb >> 2;
+    if (lx < nw) {
+      const int bo = ly * 48 + lx * 4;
+      ((GLOBAL uint*)(planes + byte_off))[lx] =
+          (uint)s_q[bo] | ((uint)s_q[bo + 1] << 8) | ((uint)s_q[bo + 2] << 16) | ((uint)s_q[bo + 3] << 24);
+      if (p.rgb_mode) {
+        ((GLOBAL uint*)(rgb_planes + byte_off))[lx] =
+            (uint)s_rq[bo] | ((uint)s_rq[bo + 1] << 8) | ((uint)s_rq[bo + 2] << 16) | ((uint)s_rq[bo + 3] << 24);
+      }
+    }
   }
 }
 

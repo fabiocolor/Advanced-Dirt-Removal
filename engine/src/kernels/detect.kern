@@ -267,10 +267,15 @@ KERNEL void detect_weighted(GLOBAL const uchar* src, GLOBAL const uchar* lut, GL
       }
     }
   }
-  const int dv = divisor[z], rnd = rounding[z];
-  const int quotient = sum / dv, remainder = sum - quotient * dv;
-  const int adjustment = sum >= 0 ? (remainder >= dv - rnd) : (quotient < 0 && remainder > -rnd);
-  int result = adr_clampi(quotient + adjustment + p.center, 0, 255);
+  int result;
+  if (sum == 0) {
+    result = adr_clampi(p.center, 0, 255);
+  } else {
+    const int dv = divisor[z], rnd = rounding[z];
+    const int quotient = sum / dv, remainder = sum - quotient * dv;
+    const int adjustment = sum >= 0 ? (remainder >= dv - rnd) : (quotient < 0 && remainder > -rnd);
+    result = adr_clampi(quotient + adjustment + p.center, 0, 255);
+  }
   const int i = z * n + y * p.w + x;
   if (p.mode == 0) {
     out[i] = (uchar)result;
@@ -316,13 +321,11 @@ KERNEL void detect_gauss_v(GLOBAL const uchar* src, GLOBAL const int* weights, G
                            PARAMS(DetectGaussParams) KARGS) {
   LOCAL int sw[256];
   LOCAL uchar tile[108 * 16];
-  LOCAL ATOMIC_INT col_nz[16];
+  LOCAL uchar s_cnz[16 * 16];
   const int z = GID_Z;
   if (z >= p.nchan) return;
   const int lx = LID_X, ly = LID_Y, lid = ly * 16 + lx;
   if (lid < p.window) sw[lid] = weights[lid];
-  if (lid < 16) ATOMIC_ADD(&col_nz[lid], -ATOMIC_ADD(&col_nz[lid], 0));
-  BARRIER;
   const int n = p.h * p.w, radius = p.window >> 1;
   const int gx0 = GROUP_X * 16, gy0 = GROUP_Y * 64;
   const int x = gx0 + lx;
@@ -337,12 +340,14 @@ KERNEL void detect_gauss_v(GLOBAL const uchar* src, GLOBAL const int* weights, G
       tile[row * 16 + lx] = v;
       nz |= (uint)v;
     }
-    if (nz) ATOMIC_ADD(&col_nz[lx], 1);
+    s_cnz[ly * 16 + lx] = (uchar)(nz != 0u);
   }
   BARRIER;
   if (x >= p.w) return;
   if (tiled) {
-    if (ATOMIC_ADD(&col_nz[lx], 0) == 0) {
+    uint any = 0u;
+    for (int r = 0; r < 16; ++r) any |= (uint)s_cnz[r * 16 + lx];
+    if (any == 0u) {
       for (int q = 0; q < 4; ++q) {
         const int y = gy0 + ly * 4 + q;
         if (y >= p.h) break;
@@ -818,58 +823,55 @@ KERNEL void detect_combine_sparse(GLOBAL const uchar* current, GLOBAL const ucha
   }
   const int c = p.c0 + z;
   const int t = (int)current[i * p.cstride + c];
+  int s0 = t, s1 = t, s2 = 0, s3 = 0;
   int cnt = p.count;
-  int s[4];
   if (cnt == 0) {
-    s[0] = t;
-    s[1] = t;
     cnt = 2;
   } else if (cnt == 1) {
-    s[0] = detect_compensate_at(r0, v0, p.h, p.w, p.b0, p.cstride, c, xx, yy);
-    s[1] = s[0];
+    s0 = detect_compensate_at(r0, v0, p.h, p.w, p.b0, p.cstride, c, xx, yy);
+    s1 = s0;
     cnt = 2;
   } else {
-    s[0] = detect_compensate_at(r0, v0, p.h, p.w, p.b0, p.cstride, c, xx, yy);
-    s[1] = detect_compensate_at(r1, v1, p.h, p.w, p.b1, p.cstride, c, xx, yy);
-    s[2] = cnt > 2 ? detect_compensate_at(r2, v2, p.h, p.w, p.b2, p.cstride, c, xx, yy) : 0;
-    s[3] = cnt > 3 ? detect_compensate_at(r3, v3, p.h, p.w, p.b3, p.cstride, c, xx, yy) : 0;
+    s0 = detect_compensate_at(r0, v0, p.h, p.w, p.b0, p.cstride, c, xx, yy);
+    s1 = detect_compensate_at(r1, v1, p.h, p.w, p.b1, p.cstride, c, xx, yy);
+    if (cnt > 2) s2 = detect_compensate_at(r2, v2, p.h, p.w, p.b2, p.cstride, c, xx, yy);
+    if (cnt > 3) s3 = detect_compensate_at(r3, v3, p.h, p.w, p.b3, p.cstride, c, xx, yy);
   }
-  int pairs[10];
-  int npairs;
-  if (cnt == 2) {
-    npairs = 1;
-    pairs[0] = 0; pairs[1] = 1;
-  } else if (cnt == 3) {
-    npairs = 3;
-    pairs[0] = 0; pairs[1] = 1; pairs[2] = 1; pairs[3] = 2; pairs[4] = 0; pairs[5] = 1;
-  } else {
-    npairs = 5;
-    pairs[0] = 0; pairs[1] = 1; pairs[2] = 2; pairs[3] = 3; pairs[4] = 0;
-    pairs[5] = 2; pairs[6] = 1; pairs[7] = 3; pairs[8] = 1; pairs[9] = 2;
+  int d0 = adr_absi(t - s0), d1 = adr_absi(t - s1);
+  if (d1 < d0) { int ts = s0; s0 = s1; s1 = ts; int td = d0; d0 = d1; d1 = td; }
+  int d2 = 0, d3 = 0;
+  if (cnt == 3) {
+    d2 = adr_absi(t - s2);
+    if (d2 < d1) { int ts = s1; s1 = s2; s2 = ts; int td = d1; d1 = d2; d2 = td; }
+    if (d1 < d0) { int ts = s0; s0 = s1; s1 = ts; int td = d0; d0 = d1; d1 = td; }
+  } else if (cnt == 4) {
+    d2 = adr_absi(t - s2);
+    d3 = adr_absi(t - s3);
+    if (d3 < d2) { int ts = s2; s2 = s3; s3 = ts; int td = d2; d2 = d3; d3 = td; }
+    if (d2 < d0) { int ts = s0; s0 = s2; s2 = ts; int td = d0; d0 = d2; d2 = td; }
+    if (d3 < d1) { int ts = s1; s1 = s3; s3 = ts; int td = d1; d1 = d3; d3 = td; }
+    if (d2 < d1) { int ts = s1; s1 = s2; s2 = ts; int td = d1; d1 = d2; d2 = td; }
   }
-  for (int q = 0; q < npairs; ++q) {
-    const int l = pairs[2 * q], r = pairs[2 * q + 1];
-    const int a = s[l], b = s[r];
-    if (adr_absi(t - b) < adr_absi(t - a)) {
-      s[l] = b;
-      s[r] = a;
-    }
+  const int radius = adr_maxi(d0 + 1, d1 + 3);
+  const int w0 = adr_maxi(radius - d0, 0);
+  const int w1 = adr_maxi(radius - d1, 0);
+  int total = w0 + w1, numerator = w0 * s0 + w1 * s1;
+  if (cnt >= 3) {
+    const int w2 = adr_maxi(radius - d2, 0);
+    total += w2;
+    numerator += w2 * s2;
   }
-  int d[4];
-  for (int q = 0; q < cnt; ++q) d[q] = adr_absi(t - s[q]);
-  const int radius = adr_maxi(d[0] + 1, d[1] + 3);
-  int total = 0, numerator = 0;
-  for (int q = 0; q < cnt; ++q) {
-    const int wq = adr_maxi(radius - d[q], 0);
-    total += wq;
-    numerator += wq * s[q];
+  if (cnt == 4) {
+    const int w3 = adr_maxi(radius - d3, 0);
+    total += w3;
+    numerator += w3 * s3;
   }
   numerator += total / 2;
   const int base = numerator / total;
   residual_out[k] = (uchar)adr_clampi(t - base + 128, 0, 255);
-  float spread = (float)adr_absi(s[0] - s[1]);
-  if (cnt >= 3) spread = spread + (float)adr_absi(s[0] - s[2]) * p.third;
-  if (cnt == 4) spread = spread + (float)adr_absi(s[0] - s[3]) * p.fourth;
+  float spread = (float)adr_absi(s0 - s1);
+  if (cnt >= 3) spread = spread + (float)adr_absi(s0 - s2) * p.third;
+  if (cnt == 4) spread = spread + (float)adr_absi(s0 - s3) * p.fourth;
   spread_out[k] = (uchar)(((int)spread) & 255);
 }
 
@@ -885,59 +887,56 @@ KERNEL void detect_combine_compensated(GLOBAL const uchar* current, GLOBAL const
   const int n = p.h * p.w, i = yy * p.w + xx, k = z * n + i;
   const int c = p.c0 + z;
   const int t = (int)current[i * p.cstride + c];
+  int s0 = t, s1 = t, s2 = 0, s3 = 0;
   int cnt = p.count;
-  int s[4];
   if (cnt == 0) {
-    s[0] = t;
-    s[1] = t;
     cnt = 2;
   } else if (cnt == 1) {
-    s[0] = detect_compensate_at(r0, v0, p.h, p.w, p.b0, p.cstride, c, xx, yy);
-    s[1] = s[0];
+    s0 = detect_compensate_at(r0, v0, p.h, p.w, p.b0, p.cstride, c, xx, yy);
+    s1 = s0;
     cnt = 2;
   } else {
-    s[0] = detect_compensate_at(r0, v0, p.h, p.w, p.b0, p.cstride, c, xx, yy);
-    s[1] = detect_compensate_at(r1, v1, p.h, p.w, p.b1, p.cstride, c, xx, yy);
-    s[2] = cnt > 2 ? detect_compensate_at(r2, v2, p.h, p.w, p.b2, p.cstride, c, xx, yy) : 0;
-    s[3] = cnt > 3 ? detect_compensate_at(r3, v3, p.h, p.w, p.b3, p.cstride, c, xx, yy) : 0;
+    s0 = detect_compensate_at(r0, v0, p.h, p.w, p.b0, p.cstride, c, xx, yy);
+    s1 = detect_compensate_at(r1, v1, p.h, p.w, p.b1, p.cstride, c, xx, yy);
+    if (cnt > 2) s2 = detect_compensate_at(r2, v2, p.h, p.w, p.b2, p.cstride, c, xx, yy);
+    if (cnt > 3) s3 = detect_compensate_at(r3, v3, p.h, p.w, p.b3, p.cstride, c, xx, yy);
   }
-  int pairs[10];
-  int npairs;
-  if (cnt == 2) {
-    npairs = 1;
-    pairs[0] = 0; pairs[1] = 1;
-  } else if (cnt == 3) {
-    npairs = 3;
-    pairs[0] = 0; pairs[1] = 1; pairs[2] = 1; pairs[3] = 2; pairs[4] = 0; pairs[5] = 1;
-  } else {
-    npairs = 5;
-    pairs[0] = 0; pairs[1] = 1; pairs[2] = 2; pairs[3] = 3; pairs[4] = 0;
-    pairs[5] = 2; pairs[6] = 1; pairs[7] = 3; pairs[8] = 1; pairs[9] = 2;
+  int d0 = adr_absi(t - s0), d1 = adr_absi(t - s1);
+  if (d1 < d0) { int ts = s0; s0 = s1; s1 = ts; int td = d0; d0 = d1; d1 = td; }
+  int d2 = 0, d3 = 0;
+  if (cnt == 3) {
+    d2 = adr_absi(t - s2);
+    if (d2 < d1) { int ts = s1; s1 = s2; s2 = ts; int td = d1; d1 = d2; d2 = td; }
+    if (d1 < d0) { int ts = s0; s0 = s1; s1 = ts; int td = d0; d0 = d1; d1 = td; }
+  } else if (cnt == 4) {
+    d2 = adr_absi(t - s2);
+    d3 = adr_absi(t - s3);
+    if (d3 < d2) { int ts = s2; s2 = s3; s3 = ts; int td = d2; d2 = d3; d3 = td; }
+    if (d2 < d0) { int ts = s0; s0 = s2; s2 = ts; int td = d0; d0 = d2; d2 = td; }
+    if (d3 < d1) { int ts = s1; s1 = s3; s3 = ts; int td = d1; d1 = d3; d3 = td; }
+    if (d2 < d1) { int ts = s1; s1 = s2; s2 = ts; int td = d1; d1 = d2; d2 = td; }
   }
-  for (int q = 0; q < npairs; ++q) {
-    const int l = pairs[2 * q], r = pairs[2 * q + 1];
-    const int a = s[l], b = s[r];
-    if (adr_absi(t - b) < adr_absi(t - a)) {
-      s[l] = b;
-      s[r] = a;
-    }
+  const int radius = adr_maxi(d0 + 1, d1 + 3);
+  const int w0 = adr_maxi(radius - d0, 0);
+  const int w1 = adr_maxi(radius - d1, 0);
+  int total = w0 + w1, numerator = w0 * s0 + w1 * s1;
+  if (cnt >= 3) {
+    const int w2 = adr_maxi(radius - d2, 0);
+    total += w2;
+    numerator += w2 * s2;
   }
-  int d[4];
-  for (int q = 0; q < cnt; ++q) d[q] = adr_absi(t - s[q]);
-  const int radius = adr_maxi(d[0] + 1, d[1] + 3);
-  int total = 0, numerator = 0;
-  for (int q = 0; q < cnt; ++q) {
-    const int wq = adr_maxi(radius - d[q], 0);
-    total += wq;
-    numerator += wq * s[q];
+  if (cnt == 4) {
+    const int w3 = adr_maxi(radius - d3, 0);
+    total += w3;
+    numerator += w3 * s3;
   }
   numerator += total / 2;
   const int base = numerator / total;
   base_out[k] = (uchar)base;
   residual_out[k] = (uchar)adr_clampi(t - base + 128, 0, 255);
-  float spread = (float)adr_absi(s[0] - s[1]);
-  if (cnt >= 3) spread = spread + (float)adr_absi(s[0] - s[2]) * p.third;
-  if (cnt == 4) spread = spread + (float)adr_absi(s[0] - s[3]) * p.fourth;
+  float spread = (float)adr_absi(s0 - s1);
+  if (cnt >= 3) spread = spread + (float)adr_absi(s0 - s2) * p.third;
+  if (cnt == 4) spread = spread + (float)adr_absi(s0 - s3) * p.fourth;
   spread_out[k] = (uchar)(((int)spread) & 255);
 }
 

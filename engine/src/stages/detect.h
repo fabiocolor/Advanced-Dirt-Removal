@@ -59,6 +59,10 @@ Tensor condition_repair_spread(Device& device, const Tensor& spread, const Tenso
 // build_repair_mask -> repair mask (H,W) uint8; noise is the detection noise {}.
 Tensor build_repair_mask(Device& device, const Tensor& centered_residual, const Tensor& noise, int valid_references,
                          const Controls& controls);
+// Concurrent spread conditioning + repair mask (bit-exact to calling both separately).
+void condition_spread_and_repair_mask(Device& device, const Tensor& spread, const Tensor* noise_mean,
+                                      const Tensor& centered_residual, const Tensor& noise, int valid_references,
+                                      const Controls& controls, Tensor& conditioned_spread, Tensor& repair_mask);
 // excluded_regions(mask, maximum_area): 255 for
 // 8-connected components outside [1, maximum_area].
 Tensor excluded_regions(Device& device, const Tensor& mask, int maximum_area);

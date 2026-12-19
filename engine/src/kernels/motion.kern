@@ -491,7 +491,7 @@ KERNEL void motion_regularize(GLOBAL const uint* current, GLOBAL const uint* ref
     selected[index * 2 + 1] = (short)sy;
     const int moved = adr_absi(sx - vx) + adr_absi(sy - vy) > p.penalty_span;
     retest = moved || (sad * 128) / (area * normal) > p.error_threshold;
-    gate[index] = (uchar)(retest ? 255 : 0);
+    gate[index] = (uchar)(retest ? (p.tpb == 1 ? adr_mini(255, sad >> 4) : 255) : 0);
     if (!retest) {
       vectors[index * 2] = (short)sx;
       vectors[index * 2 + 1] = (short)sy;

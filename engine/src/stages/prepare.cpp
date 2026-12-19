@@ -56,7 +56,7 @@ Prepared prepare_float(Device& device, const Buffer& rgb, int h, int w, int in_s
   Tensor table = hdr ? hdr_curve_device(device, false) : out.planes;
   Tensor table_bytes = hdr && rgb_mode ? hdr_curve_device(device, true) : out.planes;
   if ((w & 3) == 0) {
-    device.launch("prepare_float_4", grid2(w / 4, h), kGroup2,
+    device.launch("prepare_float_4", grid2(w, h), kGroup2,
                   {&rgb, features ? feat.b() : out.planes.b(), out.planes.b(), packed0.b(),
                    rgb_mode ? out.rgb_planes.b() : out.planes.b(), table.b(), table_bytes.b()},
                   p);

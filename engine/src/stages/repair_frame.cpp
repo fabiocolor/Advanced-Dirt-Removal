@@ -123,8 +123,8 @@ FloatRepair repair_float_frame(Device& device, const Tensor& current_features,
                      spread.b(), out.repair_mask.b()},
                     szp);
     } else {
-      spread = condition_repair_spread(device, spr, &detection.noise.trimmed_mean, count);
-      out.repair_mask = build_repair_mask(device, res, detection.noise.noise, count, controls);
+      condition_spread_and_repair_mask(device, spr, &detection.noise.trimmed_mean, res, detection.noise.noise, count,
+                                       controls, spread, out.repair_mask);
     }
   } else if (controls.mode == 1) {
     Tensor spreads[3], masks[3];

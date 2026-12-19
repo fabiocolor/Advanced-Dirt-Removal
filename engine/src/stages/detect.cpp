@@ -393,6 +393,51 @@ Tensor build_repair_mask(Device& device, const Tensor& centered_residual, const 
   return components(device, mask, controls.largest_spot_area(), &target);
 }
 
+void condition_spread_and_repair_mask(Device& device, const Tensor& spread, const Tensor* noise_mean,
+                                      const Tensor& centered_residual, const Tensor& noise, int valid_references,
+                                      const Controls& controls, Tensor& conditioned_spread, Tensor& repair_mask) {
+  if (controls.limit_spot_size || !noise_mean) {
+    conditioned_spread = condition_repair_spread(device, spread, noise_mean, valid_references);
+    repair_mask = build_repair_mask(device, centered_residual, noise, valid_references, controls);
+    return;
+  }
+  require(spread.dtype == DType::u8 && spread.shape.size() == 2 && spread.numel(), "condition: (H,W) byte plane");
+  require(centered_residual.dtype == DType::u8 && centered_residual.shape == spread.shape,
+          "repair mask: (H,W) byte residual");
+  require(noise_mean->dtype == DType::f32 && noise_mean->numel() == 1, "condition: float32 noise scalar");
+  require(noise.dtype == DType::f32 && noise.numel() == 1, "repair mask: float32 noise scalar");
+  require(valid_references >= 0 && valid_references <= 4, "repair mask: zero to four references");
+  const int h = spread.dim(0), w = spread.dim(1), n = h * w;
+  const float repair_weight = controls.repair_weight();
+  // Pre-fetch cached Gaussian weights outside concurrent scope.
+  (void)gauss_weights(device, 13);
+  (void)gauss_weights(device, 31);
+  Tensor mapped = empty(device, DType::u8, {h, w});
+  Tensor lut, divisor, rounding;
+  device.begin_concurrent();
+  {
+    const float div = valid_references <= 2 ? 1.75f : valid_references == 3 ? 1.25f : 1.f;
+    DetectConditionParams p{n, div};
+    device.launch("detect_condition_map", grid1(n), kGroup1, {spread.b(), noise_mean->b(), mapped.b()}, p);
+  }
+  repair_weights(device, noise, valid_references, repair_weight, controls, lut, divisor, rounding);
+  device.barrier();
+  Tensor tmp = gauss_v(device, mapped, h, w, 1, 13);
+  Tensor first = empty(device, DType::u8, {h, w});
+  weighted(device, centered_residual, lut, divisor, rounding, nullptr, first, nullptr, h, w, 1, 3, 0, 0, 255);
+  device.barrier();
+  Tensor averaged = empty(device, DType::u8, {h, w});
+  gauss_h(device, tmp, &spread, averaged, nullptr, h, w, 1, 13, 1, 0.f, Remap{});
+  repair_mask = empty(device, DType::u8, {h, w});
+  weighted(device, first, lut, divisor, rounding, &centered_residual, repair_mask, nullptr, h, w, 1, 3, 2,
+           controls.remove_dark ? 0 : 128, controls.remove_light ? 255 : 128);
+  device.end_concurrent();
+  Tensor maximum = empty(device, DType::u8, {h, w});
+  DetectPlaneParams pp{h, w};
+  device.launch("detect_max3", grid2(w, h), kGroup2, {averaged.b(), maximum.b()}, pp);
+  conditioned_spread = gaussian_bytes(device, maximum, 31);
+}
+
 Tensor excluded_regions(Device& device, const Tensor& mask, int maximum_area) {
   return components(device, mask, maximum_area, nullptr);
 }
