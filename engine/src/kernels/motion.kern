@@ -181,6 +181,82 @@ DEVICE_FN void motion_row_candidate(GLOBAL const short* prior, GLOBAL short* row
   rows[r * 2 + 1] = v[arg * 2 + 1];
 }
 
+/* Parallel row candidates of regularize_motion_candidates: one 64-thread
+ * work-group per row r, coalesced reads across gw, exact lowest-index tie break. */
+KERNEL void motion_row_candidates(GLOBAL const short* prior, GLOBAL short* rows, PARAMS(MotionGridParams) KARGS) {
+  LOCAL int s_sx[64];
+  LOCAL int s_sy[64];
+  LOCAL int s_bd[64];
+  LOCAL int s_bi[64];
+  LOCAL short s_vx[256];
+  LOCAL short s_vy[256];
+  const int r = GROUP_X, lid = LID_X, gw = p.gw;
+  if (r >= p.gh) return;
+  GLOBAL const short* v = prior + r * gw * 2;
+  int sx = 0, sy = 0;
+  if (gw <= 256) {
+    for (int i = lid; i < gw; i += 64) {
+      const short vx = v[i * 2], vy = v[i * 2 + 1];
+      s_vx[i] = vx;
+      s_vy[i] = vy;
+      sx += (int)vx;
+      sy += (int)vy;
+    }
+  } else {
+    for (int i = lid; i < gw; i += 64) {
+      sx += (int)v[i * 2];
+      sy += (int)v[i * 2 + 1];
+    }
+  }
+  s_sx[lid] = sx;
+  s_sy[lid] = sy;
+  BARRIER;
+  for (int s = 32; s > 0; s >>= 1) {
+    if (lid < s) {
+      s_sx[lid] += s_sx[lid + s];
+      s_sy[lid] += s_sy[lid + s];
+    }
+    BARRIER;
+  }
+  const int mx = s_sx[0] / gw, my = s_sy[0] / gw;
+  int bd = 0x7fffffff, bi = gw;
+  if (gw <= 256) {
+    for (int i = lid; i < gw; i += 64) {
+      const int d = adr_absi((int)s_vx[i] - mx) + adr_absi((int)s_vy[i] - my);
+      if (d < bd) {
+        bd = d;
+        bi = i;
+      }
+    }
+  } else {
+    for (int i = lid; i < gw; i += 64) {
+      const int d = adr_absi((int)v[i * 2] - mx) + adr_absi((int)v[i * 2 + 1] - my);
+      if (d < bd) {
+        bd = d;
+        bi = i;
+      }
+    }
+  }
+  s_bd[lid] = bd;
+  s_bi[lid] = bi;
+  BARRIER;
+  for (int s = 32; s > 0; s >>= 1) {
+    if (lid < s) {
+      const int d2 = s_bd[lid + s], i2 = s_bi[lid + s];
+      if (d2 < s_bd[lid] || (d2 == s_bd[lid] && i2 < s_bi[lid])) {
+        s_bd[lid] = d2;
+        s_bi[lid] = i2;
+      }
+    }
+    BARRIER;
+  }
+  if (lid == 0) {
+    const int arg = s_bi[0];
+    rows[r * 2] = gw <= 256 ? s_vx[arg] : v[arg * 2];
+    rows[r * 2 + 1] = gw <= 256 ? s_vy[arg] : v[arg * 2 + 1];
+  }
+}
+
 /* global_motion_mode: one work-group of 256 threads. Each thread scans a
  * contiguous run of vectors and flushes equal-bin runs, so smooth fields cause
  * few local atomics. Local histograms are zeroed portably by subtracting their
@@ -190,10 +266,11 @@ KERNEL void motion_global_mode(GLOBAL const short* source, GLOBAL short* out, GL
   LOCAL ATOMIC_INT m_hist[2 * 1025];
   LOCAL int m_best[2 * 256];
   const int lid = LID_X;
-  /* Row candidates of regularize_motion_candidates (p.gh > 0): one thread per
-   * row; also resets the retest list counter of the following regularization. */
+  /* p.gh > 0 resets retest_count[0]; p.gw > 0 also computes rows inline. */
   if (lid == 0 && p.gh) retest_count[0] = 0;
-  for (int r = lid; r < p.gh; r += 256) motion_row_candidate(source, rows, r, p.gw);
+  if (p.gw > 0) {
+    for (int r = lid; r < p.gh; r += 256) motion_row_candidate(source, rows, r, p.gw);
+  }
   for (int i = lid; i < 2 * 1025; i += 256) ATOMIC_ADD(&m_hist[i], -ATOMIC_ADD(&m_hist[i], 0));
   BARRIER;
   const int chunk = (p.n + 255) / 256, begin = lid * chunk, end = adr_mini(p.n, begin + chunk);
@@ -268,12 +345,16 @@ KERNEL void motion_regularize(GLOBAL const uint* current, GLOBAL const uint* ref
                               GLOBAL uchar* gate, GLOBAL short* vectors, GLOBAL int* retest_list,
                               GLOBAL ATOMIC_INT* retest_count,
                               PARAMS(MotionRegularizeParams) KARGS) {
-  LOCAL int m_sum[7 * 256];
+  LOCAL ushort m_sum[7 * 256];
   LOCAL int m_cand[32 * 14];
   LOCAL int m_dist[32 * 7];
-  LOCAL int m_info[32];
-  LOCAL int m_dup[32 * 7];
+  LOCAL uchar m_info[32];
+  LOCAL short m_dup[32 * 7];
+  LOCAL int s_ret[32];
+  LOCAL ATOMIC_INT s_rn[1];
+  LOCAL int s_rbase[1];
   const int lid = LID_X, b = lid >> 3, t = lid & 7;
+  if (lid == 0) ATOMIC_ADD(&s_rn[0], -ATOMIC_ADD(&s_rn[0], 0));
   const int index = GROUP_X * 32 + b;
   const int live = index < p.gh * p.gw;
   const int gx = live ? index % p.gw : 0, gy = live ? index / p.gw : 0;
@@ -327,7 +408,7 @@ KERNEL void motion_regularize(GLOBAL const uint* current, GLOBAL const uint* ref
       if ((k == 6 ? env >= p.error_threshold : extra) &&
           adr_absi(cand[k * 2] - mx) + adr_absi(cand[k * 2 + 1] - my) >= p.separation * units)
         mask |= 1 << k;
-    m_info[b] = mask;
+    m_info[b] = (uchar)mask;
     if (mask != 1) {
       int rxs[7], rys[7];
       for (int k = 0; k < 7; ++k) {
@@ -348,12 +429,12 @@ KERNEL void motion_regularize(GLOBAL const uint* current, GLOBAL const uint* ref
             break;
           }
         }
-        m_dup[b * 7 + k] = dup;
+        m_dup[b * 7 + k] = (short)dup;
       }
     }
   }
   BARRIER;
-  const int mask = live ? m_info[b] : 1;
+  const int mask = live ? (int)m_info[b] : 1;
   if (live && mask != 1) {
     const int row_live = t < bh;
     uint crow[8];
@@ -373,7 +454,7 @@ KERNEL void motion_regularize(GLOBAL const uint* current, GLOBAL const uint* ref
           s = (int)adr_sad4_fold(acc);
         }
       }
-      m_sum[k * 256 + lid] = s;
+      m_sum[k * 256 + lid] = (ushort)s;
     }
   }
   BARRIER;
@@ -395,7 +476,7 @@ KERNEL void motion_regularize(GLOBAL const uint* current, GLOBAL const uint* ref
       for (int k = 0; k < 7; ++k) {
         if (!((mask >> k) & 1)) continue;
         ++enabled_count;
-        const int dup = m_dup[b * 7 + k];
+        const int dup = (int)m_dup[b * 7 + k];
         int sad;
         if (dup >= 0) {
           sad = sads[dup];
@@ -404,7 +485,7 @@ KERNEL void motion_regularize(GLOBAL const uint* current, GLOBAL const uint* ref
           const int inside = rx >= 0 && ry >= 0 && rx <= p.w - bw && ry <= p.h - bh;
           if (inside) {
             int tot = 0;
-            for (int r = 0; r < 8; ++r) tot += m_sum[k * 256 + lid + r];
+            for (int r = 0; r < 8; ++r) tot += (int)m_sum[k * 256 + lid + r];
             sad = tot >> 1;
           } else {
             sad = 0x3fc0;
@@ -429,12 +510,17 @@ KERNEL void motion_regularize(GLOBAL const uint* current, GLOBAL const uint* ref
     const int retest = moved || (sad * 128) / (area * normal) > p.error_threshold;
     gate[index] = (uchar)(retest ? 255 : 0);
     if (retest) {
-      retest_list[ATOMIC_ADD(&retest_count[0], 1)] = index;
+      s_ret[ATOMIC_ADD(&s_rn[0], 1)] = index;
     } else {
       vectors[index * 2] = (short)sx;
       vectors[index * 2 + 1] = (short)sy;
     }
   }
+  BARRIER;
+  const int rn = ATOMIC_ADD(&s_rn[0], 0);
+  if (lid == 0 && rn > 0) s_rbase[0] = ATOMIC_ADD(&retest_count[0], rn);
+  BARRIER;
+  if (lid < rn) retest_list[s_rbase[0] + lid] = s_ret[lid];
 }
 
 /* filter_motion_error(window=5, mean_gain=1.5, blend_scale=0.5). */

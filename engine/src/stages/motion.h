@@ -20,6 +20,16 @@ struct PairMotion {
 PairMotion estimate_pair(Device& device, const Prepared& current, const Prepared& reference, const Tensor& seed,
                          const Tensor* motion_noise);
 
+// Batched variant of estimate_pair for independent reference frames of the same
+// current frame; runs each pyramid stage concurrently across the batch on
+// backends that support concurrent compute dispatch (bit-identical to calling
+// estimate_pair sequentially). noise_source[i] >= 0 feeds outs[noise_source[i]].motion_noise
+// into pair i's noise_thresholds stage (used for offsets -2/+2 referencing -1/+1).
+std::vector<PairMotion> estimate_pairs_batch(Device& device, const Prepared& current,
+                                             const std::vector<const Prepared*>& references,
+                                             const std::vector<Tensor>& seeds,
+                                             const std::vector<int>& noise_source);
+
 // reduce_motion_vectors(source, quantum=1).
 Tensor reduce_motion_vectors(Device& device, const Tensor& source);
 

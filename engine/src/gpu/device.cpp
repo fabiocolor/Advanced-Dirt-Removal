@@ -102,19 +102,55 @@ Buffer Device::alloc(size_t bytes) {
 
 void Device::release_to_pool(BufferHandle handle) {
   std::lock_guard<std::mutex> lock(pool_mutex_);
-  pool_.emplace(handle.bytes, handle);
+  if (in_concurrent_) {
+    deferred_pool_.push_back(handle);
+  } else {
+    pool_.emplace(handle.bytes, handle);
+  }
+}
+
+void Device::flush_deferred_pool() {
+  std::lock_guard<std::mutex> lock(pool_mutex_);
+  for (const auto& h : deferred_pool_) pool_.emplace(h.bytes, h);
+  deferred_pool_.clear();
+}
+
+void Device::begin_concurrent() {
+  on_begin_concurrent();
+  std::lock_guard<std::mutex> lock(pool_mutex_);
+  in_concurrent_ = true;
+}
+
+void Device::barrier() {
+  on_barrier();
+  flush_deferred_pool();
+}
+
+void Device::end_concurrent() {
+  {
+    std::lock_guard<std::mutex> lock(pool_mutex_);
+    in_concurrent_ = false;
+  }
+  on_end_concurrent();
+  flush_deferred_pool();
 }
 
 void Device::trim() {
   std::multimap<size_t, BufferHandle> pool;
+  std::vector<BufferHandle> deferred;
   {
     std::lock_guard<std::mutex> lock(pool_mutex_);
     pool.swap(pool_);
+    deferred.swap(deferred_pool_);
   }
   synchronize();
   for (auto& entry : pool) {
     native_bytes_ -= entry.second.bytes;
     release_native(entry.second);
+  }
+  for (auto& handle : deferred) {
+    native_bytes_ -= handle.bytes;
+    release_native(handle);
   }
 }
 
