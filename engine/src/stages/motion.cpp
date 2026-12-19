@@ -103,31 +103,60 @@ Tensor byte_texture(Device& device, const Tensor& current, int block) {
 }
 
 // coarse_motion_search. gate: blocks whose gate is zero keep the prior. list:
-// only blocks list[0..count) are searched and written into *into.
+// only blocks list[0..count) are searched and written into *into (and *err_into if given).
 Search packed_search(Device& device, const Tensor& current, const Tensor& reference, const Tensor& prior,
                      const Tensor& penalty, const Tensor& texture, const Tensor* gate, int scale, int blend_amount,
                      const Tensor* list = nullptr, const Tensor* count = nullptr, Tensor* into = nullptr,
-                     const Tensor* up_error = nullptr) {
+                     const Tensor* up_error = nullptr, Tensor* err_into = nullptr) {
   MotionSearchParams p = search_params(current, penalty, 8);
   require(p.h >= 8 && p.w >= 8, "motion: packed search requires complete 8x8 blocks");
   require(prior.dim(0) == p.gh && prior.dim(1) == p.gw, "motion: prior does not match the 8x8 block grid");
   require(p.ph / 2 <= p.h - 8 && p.pw / 2 <= p.w - 8, "motion: search window too large for the analysis image");
   require(p.ph * p.pw <= 1024, "motion: search window too large");
   p.scale = scale, p.blend_amount = blend_amount, p.gated = list ? 2 : gate ? 1 : 0;
-  p.threshold = (!list && !gate && up_error) ? 1 : -1;
+  p.threshold = (!gate && up_error) ? 1 : -1;
   // Strip width 4 (motion_packed_search_4).
   const int strip = 4;
   strip_layout(p, strip);
   Search out;
   out.vectors = into ? *into : empty(device, DType::i16, {p.gh, p.gw, 2});
-  out.error = empty(device, DType::u8, {p.gh, p.gw});
+  out.error = err_into ? *err_into : empty(device, DType::u8, {p.gh, p.gw});
   out.texture = texture;
-  const Buffer* gate_buf = gate ? gate->b() : (up_error && !list) ? up_error->b() : prior.b();
+  const Buffer* gate_buf = gate ? gate->b() : up_error ? up_error->b() : prior.b();
   device.launch("motion_packed_search_" + std::to_string(strip), grid1(size_t(grid_size(p.gh * p.gw, p.bpg)) * p.tpb * p.bpg),
           Dim3{p.tpb * p.bpg, 1, 1},
           {current.b(), reference.b(), prior.b(), penalty.b(), gate_buf, texture.b(),
            list ? list->b() : prior.b(), count ? count->b() : prior.b(), out.vectors.b(), out.error.b()},
           p);
+  return out;
+}
+
+// Self-checking 3x3 packed search at fine levels (L1/L0): clean interior blocks
+// with smooth 3x3 priors and verified strict local minima finish in 3x3; hard blocks
+// (motion boundaries, dirt/stains, borders, high residual, or descending +-2 neighbors)
+// escalate automatically to exact motion_packed_search_4.
+Search packed_search_adaptive_3x3(Device& device, const Tensor& current, const Tensor& reference, const Tensor& prior,
+                                  const Tensor& penalty, const Tensor& texture, const Tensor& up_error, int scale,
+                                  int blend_amount, Tensor& hard_list, const Tensor& hard_count) {
+  MotionSearchParams p = search_params(current, penalty, 8);
+  require(p.h >= 8 && p.w >= 8, "motion: packed search requires complete 8x8 blocks");
+  require(prior.dim(0) == p.gh && prior.dim(1) == p.gw, "motion: prior does not match the 8x8 block grid");
+  require(p.ph / 2 <= p.h - 8 && p.pw / 2 <= p.w - 8, "motion: search window too large for the analysis image");
+  p.scale = scale, p.blend_amount = blend_amount;
+  p.gated = 24;      // max up_error to attempt 3x3
+  p.threshold = 16;  // max texture-normalized error to accept
+  p.nsx = 1;         // verify +-2 outer neighbors when winner != (0,0)
+  p.bpg = 4;         // 3x3 prior smoothness tolerance (4 * units)
+  p.tpb = 384;       // max raw best_sad to accept
+  Search out;
+  out.vectors = empty(device, DType::i16, {p.gh, p.gw, 2});
+  out.error = empty(device, DType::u8, {p.gh, p.gw});
+  out.texture = texture;
+  hard_list = empty(device, DType::i32, {std::max(p.gh * p.gw, 1)});
+  device.launch("motion_packed_search_3x3_escalate", grid1(size_t(p.gh) * p.gw), Dim3{64, 1, 1},
+                {current.b(), reference.b(), prior.b(), penalty.b(), up_error.b(), texture.b(), out.vectors.b(),
+                 out.error.b(), hard_list.b(), hard_count.b()},
+                p);
   return out;
 }
 
@@ -347,8 +376,18 @@ PairMotion estimate_pair(Device& device, const Prepared& current, const Prepared
     profile_step(device, tag + "upsample");
     Tensor table = penalty_table(device, config.windows[index].first, config.windows[index].second,
                                  config.penalties[index]);
-    Search search = packed_search(device, a, b, flow, table, texture, nullptr, scale, 4, nullptr, nullptr, nullptr,
-                                  index ? &up_err : nullptr);
+    const bool use_adaptive = index > 0 && level <= 1 && table.dim(0) >= 5 && table.dim(1) >= 5;
+    Search search;
+    if (use_adaptive) {
+      Tensor hard_list;
+      Tensor hard_count = zeros(device, DType::i32, {1});
+      search = packed_search_adaptive_3x3(device, a, b, flow, table, texture, up_err, scale, 4, hard_list, hard_count);
+      packed_search(device, a, b, flow, table, texture, nullptr, scale, 4, &hard_list, &hard_count, &search.vectors,
+                    &up_err, &search.error);
+    } else {
+      search = packed_search(device, a, b, flow, table, texture, nullptr, scale, 4, nullptr, nullptr, nullptr,
+                             index ? &up_err : nullptr);
+    }
     profile_step(device, tag + "search");
     Tensor rows, count;
     Tensor global_vector = global_mode(device, search.vectors, 2 * scale, 2 * scale, &rows, &count);
@@ -456,14 +495,18 @@ std::vector<PairMotion> estimate_pairs_batch(Device& device, const Prepared& cur
     for (size_t i = 0; i < n; ++i)
       require(a.shape == references[i]->packed[level].shape, "motion: analysis dimensions must agree");
     const int scale = 1 << level;
+    const bool use_adaptive = index > 0 && level <= 1 && packed_tables[index].dim(0) >= 5 &&
+                              packed_tables[index].dim(1) >= 5;
     Tensor shared_tex;
     std::vector<Tensor> up_errs(n);
+    std::vector<Tensor> hard_counts(n);
     if (index) {
       for (size_t i = 0; i < n; ++i) {
         Search up = upsample(device, a, references[i]->packed[level], flows[i], 8, 4, 2 * scale, 16, 40,
                              i == 0 ? &shared_tex : nullptr, i == 0);
         flows[i] = std::move(up.vectors);
         up_errs[i] = std::move(up.error);
+        if (use_adaptive) hard_counts[i] = zeros(device, DType::i32, {1});
       }
     } else {
       shared_tex = packed_texture(device, a);
@@ -471,11 +514,27 @@ std::vector<PairMotion> estimate_pairs_batch(Device& device, const Prepared& cur
     device.barrier();
 
     std::vector<Search> searches(n);
-    for (size_t i = 0; i < n; ++i) {
-      searches[i] = packed_search(device, a, references[i]->packed[level], flows[i], packed_tables[index], shared_tex,
-                                  nullptr, scale, 4, nullptr, nullptr, nullptr, index ? &up_errs[i] : nullptr);
+    if (use_adaptive) {
+      std::vector<Tensor> hard_lists(n);
+      for (size_t i = 0; i < n; ++i) {
+        searches[i] = packed_search_adaptive_3x3(device, a, references[i]->packed[level], flows[i],
+                                                 packed_tables[index], shared_tex, up_errs[i], scale, 4,
+                                                 hard_lists[i], hard_counts[i]);
+      }
+      device.barrier();
+      for (size_t i = 0; i < n; ++i) {
+        packed_search(device, a, references[i]->packed[level], flows[i], packed_tables[index], shared_tex, nullptr,
+                      scale, 4, &hard_lists[i], &hard_counts[i], &searches[i].vectors, &up_errs[i],
+                      &searches[i].error);
+      }
+      device.barrier();
+    } else {
+      for (size_t i = 0; i < n; ++i) {
+        searches[i] = packed_search(device, a, references[i]->packed[level], flows[i], packed_tables[index], shared_tex,
+                                    nullptr, scale, 4, nullptr, nullptr, nullptr, index ? &up_errs[i] : nullptr);
+      }
+      device.barrier();
     }
-    device.barrier();
 
     std::vector<Tensor> rows(n), counts(n), globals(n);
     for (size_t i = 0; i < n; ++i)
