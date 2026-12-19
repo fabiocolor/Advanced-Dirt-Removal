@@ -129,7 +129,8 @@ KERNEL void motion_packed_search_##K(GLOBAL const uint* current, GLOBAL const ui
   const int tex = live ? (int)texture[index] : 16;                                                                         \
   const int factor = motion_factor(p.blend_amount, tex);                                                                   \
   int bound = 0x3fffffff;                                                                                                  \
-  if (active && p.gated == 0 && p.threshold == 1 && g.bw == 8 && g.bh == 8 && g.ex <= g.limx && g.ey <= g.limy) {          \
+  if (active && (p.gated == 0 || p.gated == 2) && p.threshold == 1 && g.bw == 8 && g.bh == 8 && g.ex <= g.limx &&          \
+      g.ey <= g.limy) {                                                                                                    \
     const int uerr = (int)gate[index];                                                                                     \
     const int cxc = x + dx - g.sx, cyc = y + dy - g.sy;                                                                    \
     if (uerr < 255 && g.ox + cxc == (p.pw >> 1) && g.oy + cyc == (p.ph >> 1) &&                                            \
@@ -163,6 +164,170 @@ KERNEL void motion_packed_search_##K(GLOBAL const uint* current, GLOBAL const ui
 }
 
 MOTION_PACKED_SEARCH(4)
+
+/* Self-checking 3x3 packed search with outer-neighbor local-minimum verification
+ * and automatic escalation to full motion_packed_search_4 on hard blocks.
+ * p.gated = max up_error to attempt 3x3; p.threshold = max normalized error to accept;
+ * p.nsx = 1 to verify +-2 outer neighbors when winner != (0,0).
+ * Deterministic across all backends: every escalated block index is unique and
+ * overwritten in place by motion_packed_search_4(gated=2). */
+KERNEL void motion_packed_search_3x3_escalate(GLOBAL const uint* current, GLOBAL const uint* reference,
+                                              GLOBAL const short* prior, GLOBAL const int* penalty,
+                                              GLOBAL const uchar* up_error, GLOBAL const uchar* texture,
+                                              GLOBAL short* vectors, GLOBAL uchar* error, GLOBAL int* hard_list,
+                                              GLOBAL ATOMIC_INT* hard_count, PARAMS(MotionSearchParams) KARGS) {
+  LOCAL int s_hard[64];
+  LOCAL ATOMIC_INT s_hn[1];
+  LOCAL int s_hbase[1];
+  const int lid = LID_X;
+  if (lid == 0) ATOMIC_ADD(&s_hn[0], -ATOMIC_ADD(&s_hn[0], 0));
+  BARRIER;
+  const int index = GID_X;
+  const int live = index < p.gh * p.gw;
+  int escalate = 0;
+  if (live) {
+    const int units = p.scale * 2;
+    const int gx = index % p.gw, gy = index / p.gw;
+    const int x = gx * 8, y = gy * 8;
+    const int bw = adr_mini(8, p.w - x), bh = adr_mini(8, p.h - y);
+    const int px0 = (int)prior[index * 2], py0 = (int)prior[index * 2 + 1];
+    const int dx = px0 / units, dy = py0 / units;
+    const MotionBlockWindow g = motion_window(x, y, bw, bh, p.w, p.h, dx, dy, p.pw, p.ph);
+    const int cxc = x + dx - g.sx, cyc = y + dy - g.sy;
+    const int pcx = p.pw >> 1, pcy = p.ph >> 1;
+    const int rx_center = x + dx, ry_center = y + dy;
+    int prior_ok = 1;
+    if (p.bpg > 0) {
+      if (gx <= 0 || gx + 1 >= p.gw || gy <= 0 || gy + 1 >= p.gh) {
+        prior_ok = 0;
+      } else {
+        const int tol = p.bpg == 1 ? 0 : (p.bpg == 2 ? units : (p.bpg == 3 ? 2 * units : 4 * units));
+        for (int ny = -1; ny <= 1 && prior_ok; ++ny) {
+          for (int nx = -1; nx <= 1; ++nx) {
+            if (nx == 0 && ny == 0) continue;
+            const int ni = (gy + ny) * p.gw + (gx + nx);
+            if (adr_absi((int)prior[ni * 2] - px0) + adr_absi((int)prior[ni * 2 + 1] - py0) > tol) {
+              prior_ok = 0;
+              break;
+            }
+          }
+        }
+      }
+    }
+    const int can_fast = (prior_ok && bw == 8 && bh == 8 && g.ex <= g.limx && g.ey <= g.limy &&
+                          g.ox + cxc == pcx && g.oy + cyc == pcy &&
+                          cxc >= 2 && cxc + 2 < p.pw && cyc >= 2 && cyc + 2 < p.ph &&
+                          rx_center >= 2 && rx_center + 2 <= g.limx &&
+                          ry_center >= 2 && ry_center + 2 <= g.limy &&
+                          (int)up_error[index] <= p.gated);
+    if (!can_fast) {
+      escalate = 1;
+    } else {
+      const int tex = (int)texture[index];
+      const int factor = motion_factor(p.blend_amount, tex);
+      const int rx0 = rx_center - 1, ry0 = ry_center - 1;
+      uint acc[9];
+      for (int k = 0; k < 9; ++k) acc[k] = 0u;
+      for (int ry = 0; ry < 10; ++ry) {
+        GLOBAL const uint* rr = reference + (ry0 + ry) * p.w + rx0;
+        uint r[10];
+        for (int j = 0; j < 10; ++j) r[j] = rr[j];
+        if (ry < 8) {
+          GLOBAL const uint* crow = current + (y + ry) * p.w + x;
+          for (int xx = 0; xx < 8; ++xx) {
+            const uint c = crow[xx];
+            acc[0] = adr_sad4_acc(c, r[xx], acc[0]);
+            acc[1] = adr_sad4_acc(c, r[xx + 1], acc[1]);
+            acc[2] = adr_sad4_acc(c, r[xx + 2], acc[2]);
+          }
+        }
+        if (ry >= 1 && ry <= 8) {
+          GLOBAL const uint* crow = current + (y + ry - 1) * p.w + x;
+          for (int xx = 0; xx < 8; ++xx) {
+            const uint c = crow[xx];
+            acc[3] = adr_sad4_acc(c, r[xx], acc[3]);
+            acc[4] = adr_sad4_acc(c, r[xx + 1], acc[4]);
+            acc[5] = adr_sad4_acc(c, r[xx + 2], acc[5]);
+          }
+        }
+        if (ry >= 2) {
+          GLOBAL const uint* crow = current + (y + ry - 2) * p.w + x;
+          for (int xx = 0; xx < 8; ++xx) {
+            const uint c = crow[xx];
+            acc[6] = adr_sad4_acc(c, r[xx], acc[6]);
+            acc[7] = adr_sad4_acc(c, r[xx + 1], acc[7]);
+            acc[8] = adr_sad4_acc(c, r[xx + 2], acc[8]);
+          }
+        }
+      }
+      int best = MOTION_NO_KEY;
+      int best_sad = 0, best_ox = 0, best_oy = 0;
+      for (int oy = -1; oy <= 1; ++oy) {
+        for (int ox = -1; ox <= 1; ++ox) {
+          const int sad = (int)(adr_sad4_fold(acc[(oy + 1) * 3 + (ox + 1)]) >> 1);
+          const int pen = (penalty[(pcy + oy) * p.pw + (pcx + ox)] * factor) >> 8;
+          const int cx = cxc + ox, cy = cyc + oy;
+          const int key = ((sad + pen) << MOTION_KEY_SHIFT) | (cy * p.pw + cx);
+          if (key < best) {
+            best = key;
+            best_sad = sad;
+            best_ox = ox;
+            best_oy = oy;
+          }
+        }
+      }
+      const int err_val = adr_clampi(best_sad * 2 / (tex / adr_mini(4, p.scale)), 0, 255);
+      if (err_val > p.threshold || (p.tpb > 0 && best_sad > p.tpb)) {
+        escalate = 1;
+      } else if (p.nsx != 0 && (best_ox != 0 || best_oy != 0)) {
+        int outer_ox[3], outer_oy[3], n_outer = 0;
+        if (best_ox != 0) {
+          outer_ox[n_outer] = 2 * best_ox;
+          outer_oy[n_outer] = best_oy;
+          ++n_outer;
+        }
+        if (best_oy != 0) {
+          outer_ox[n_outer] = best_ox;
+          outer_oy[n_outer] = 2 * best_oy;
+          ++n_outer;
+        }
+        if (best_ox != 0 && best_oy != 0) {
+          outer_ox[n_outer] = 2 * best_ox;
+          outer_oy[n_outer] = 2 * best_oy;
+          ++n_outer;
+        }
+        const int best_cost = best >> MOTION_KEY_SHIFT;
+        for (int m = 0; m < n_outer && !escalate; ++m) {
+          const int ox = outer_ox[m], oy = outer_oy[m];
+          const int pen = (penalty[(pcy + oy) * p.pw + (pcx + ox)] * factor) >> 8;
+          if (pen > best_cost) continue;
+          uint s_acc = 0u;
+          for (int yy = 0; yy < 8; ++yy) {
+            GLOBAL const uint* crow = current + (y + yy) * p.w + x;
+            GLOBAL const uint* rrow = reference + (ry_center + oy + yy) * p.w + (rx_center + ox);
+            for (int xx = 0; xx < 8; ++xx) s_acc = adr_sad4_acc(crow[xx], rrow[xx], s_acc);
+          }
+          const int sad = (int)(adr_sad4_fold(s_acc) >> 1);
+          const int key = ((sad + pen) << MOTION_KEY_SHIFT) | ((cyc + oy) * p.pw + (cxc + ox));
+          if (key < best) escalate = 1;
+        }
+      }
+      if (!escalate) {
+        vectors[index * 2] = (short)((dx + best_ox) * units);
+        vectors[index * 2 + 1] = (short)((dy + best_oy) * units);
+        error[index] = (uchar)err_val;
+      }
+    }
+  }
+  if (escalate) s_hard[ATOMIC_ADD(&s_hn[0], 1)] = index;
+  BARRIER;
+  const int hn = ATOMIC_ADD(&s_hn[0], 0);
+  if (hn > 0) {
+    if (lid == 0) s_hbase[0] = ATOMIC_ADD(&hard_count[0], hn);
+    BARRIER;
+    if (lid < hn) hard_list[s_hbase[0] + lid] = s_hard[lid];
+  }
+}
 
 /* Clamped packed block texture ((gradient*30)>>10 in [16,128]); one thread per block. */
 KERNEL void motion_packed_texture(GLOBAL const uint* current, GLOBAL uchar* texture, PARAMS(MotionSearchParams) KARGS) {
