@@ -105,6 +105,14 @@ class Device {
   virtual void flush() = 0;
   virtual void synchronize() = 0;
 
+  // Optional concurrent dispatch scope for independent kernels (Metal concurrent encoder).
+  // Inside begin_concurrent()..end_concurrent(), launches may overlap until barrier().
+  // Buffers released while in a concurrent scope are held until the next barrier/end
+  // so no concurrent kernel can reuse a buffer still in flight.
+  void begin_concurrent();
+  void barrier();
+  void end_concurrent();
+
   // Native queue/stream handles for host interoperability (may be null).
   virtual void* native_queue() const { return nullptr; }
 
@@ -112,6 +120,9 @@ class Device {
   virtual BufferHandle allocate_native(size_t bytes) = 0;
   virtual void release_native(BufferHandle handle) = 0;
   virtual void* load_kernel(const std::string& name) = 0;
+  virtual void on_begin_concurrent() {}
+  virtual void on_barrier() {}
+  virtual void on_end_concurrent() {}
   void release_to_pool(BufferHandle handle);
   // Backends call this first in their destructor: drops cached tables and
   // releases every pooled buffer while the native device is still alive.
@@ -121,6 +132,9 @@ class Device {
  private:
   std::mutex pool_mutex_;
   std::multimap<size_t, BufferHandle> pool_;
+  std::vector<BufferHandle> deferred_pool_;
+  bool in_concurrent_ = false;
+  void flush_deferred_pool();
   std::atomic<size_t> native_bytes_{0}, peak_bytes_{0};
   std::map<std::string, std::unique_ptr<KernelHandle>> kernels_;
   std::mutex cache_mutex_;

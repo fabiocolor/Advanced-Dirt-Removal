@@ -22,10 +22,11 @@ const Tensor& rcpss_bits(Device& device) {
   });
 }
 
-Tensor classify(Device& device, const Tensor& source, int block, const Tensor* finer) {
+Tensor classify(Device& device, const Tensor& source, int block, const Tensor* finer, bool same_source = false) {
   const int sh = source.dim(0), sw = source.dim(1), gh = ceil_div(sh, block), gw = ceil_div(sw, block);
   Tensor out = empty(device, DType::u8, {gh, gw});
-  RefineClassifyParams p{sh, sw, gh, gw, block, finer ? finer->dim(0) : 0, finer ? finer->dim(1) : 0, finer ? 1 : 0};
+  RefineClassifyParams p{sh, sw, gh, gw, block, finer ? finer->dim(0) : 0, finer ? finer->dim(1) : 0,
+                         finer ? (same_source ? 2 : 1) : 0};
   if (finer) require(ceil_div(p.fh, 2) == gh && ceil_div(p.fw, 2) == gw, "prepare_motion_masks: finer grid mismatch");
   device.launch("refine_mask_classify", grid2(gw, gh), kGroup2, {source.b(), finer ? finer->b() : source.b(), out.b()},
                 p);
@@ -100,7 +101,7 @@ MotionMasks prepare_motion_masks(Device& device, const Tensor& mask, const Tenso
     Tensor na = empty(device, DType::u8, {oh, ow}), nb = empty(device, DType::u8, {oh, ow});
     Tensor bin = empty(device, DType::u8, {oh, ow});
     RefineReduceParams p{h, w, oh, ow, (8 << level) & 255};
-    device.launch("refine_mask_reduce", grid2(ow, oh), kGroup2, {a.b(), b.b(), na.b(), nb.b(), bin.b()}, p);
+    device.launch("refine_mask_reduce", grid2(ow, oh), Dim3{16, 8, 1}, {a.b(), b.b(), na.b(), nb.b(), bin.b()}, p);
     reduced_binary.push_back(bin);
     reduced_confidence.push_back(nb);
     a = na;
@@ -113,17 +114,24 @@ MotionMasks prepare_motion_masks(Device& device, const Tensor& mask, const Tenso
   }
   std::vector<Tensor> gated(9);
   gated[8] = classify(device, mask, 2, nullptr);
-  for (int level = 7; level >= 0; --level) gated[level] = classify(device, m.binary[level], mask_block(level), &gated[level + 1]);
+  for (int level = 7; level >= 0; --level)
+    gated[level] = classify(device, m.binary[level], mask_block(level), &gated[level + 1], level >= 6);
   m.classes.resize(9);
   m.block_confidence.resize(9);
   m.active_list.resize(9);
   m.active_counter.resize(9);
+  // All 9 level finalizations + compactions are independent: clear counters concurrently, then launch all 9 concurrently.
+  device.begin_concurrent();
   for (int level = 0; level < 9; ++level) {
     const int gh = gated[level].dim(0), gw = gated[level].dim(1);
     m.classes[level] = empty(device, DType::u8, {gh, gw});
     m.block_confidence[level] = empty(device, DType::u8, {gh, gw});
     m.active_list[level] = empty(device, DType::i32, {std::max(gh * gw, 1)});
     m.active_counter[level] = zeros(device, DType::i32, {});
+  }
+  device.barrier();
+  for (int level = 0; level < 9; ++level) {
+    const int gh = gated[level].dim(0), gw = gated[level].dim(1);
     const Tensor& parent = level ? gated[level - 1] : gated[level];
     RefineFinalizeParams p{m.confidence[level].dim(0), m.confidence[level].dim(1), gh, gw, mask_block(level),
                            parent.dim(0), parent.dim(1), level ? 1 : 0};
@@ -132,6 +140,7 @@ MotionMasks prepare_motion_masks(Device& device, const Tensor& mask, const Tenso
                    m.block_confidence[level].b(), m.active_counter[level].b(), m.active_list[level].b()},
                   p);
   }
+  device.end_concurrent();
   return m;
 }
 
@@ -156,42 +165,81 @@ std::map<int, Tensor> refine_frame_motion(Device& device, const MotionMasks& mas
   std::vector<ActiveBlocks> active(9);
   std::map<int, Tensor> refined;
   const Prepared& self = prepared(0);
-  for (int distance = 1; distance <= 2; ++distance) {
-    const int offsets[2] = {-distance, distance};
-    const std::array<bool, 2> valid{enabled(offsets[0]), enabled(offsets[1])};
-    if (!valid[0] && !valid[1]) continue;
-    std::array<Tensor, 2> previous;
-    bool has_previous = false;
-    for (int level = first_level, index = 0; level <= finest_level; ++level, ++index) {
-      const Tensor& classes = masks.classes[level];
-      std::array<Tensor, 2> initial, references;
-      const int image_level = std::max(0, 6 - level);
+  // Run distance 1 (-1,+1) and distance 2 (-2,+2) concurrently level-by-level.
+  std::array<std::array<bool, 2>, 2> valid_d;
+  std::array<bool, 2> active_d;
+  for (int d = 0; d < 2; ++d) {
+    const int dist = d + 1;
+    valid_d[d] = {enabled(-dist), enabled(dist)};
+    active_d[d] = valid_d[d][0] || valid_d[d][1];
+  }
+  std::array<std::array<Tensor, 2>, 2> previous;
+  bool has_previous = false;
+  device.begin_concurrent();
+  for (int level = first_level, index = 0; level <= finest_level; ++level, ++index) {
+    const Tensor& classes = masks.classes[level];
+    const int image_level = std::max(0, 6 - level);
+    if (!active[level].list.buf) {
+      if (level < int(masks.active_list.size()) && masks.active_list[level].buf) {
+        active[level] = {masks.active_list[level], masks.active_counter[level]};
+      } else {
+        device.end_concurrent();
+        active[level] = compact(device, classes);
+        device.begin_concurrent();
+      }
+    }
+    const int threshold = level <= 6 ? std::max(175, 162 + 15 * level) : level == 7 ? 250 : 255;
+    const int mode = level <= 6 ? 1 : 2;
+    const int block = mask_block(level), units = 2 * std::max(1, level <= 6 ? 1 << (6 - level) : 1);
+    const Tensor& current = self.packed.at(image_level);
+    const int h = current.dim(0), w = current.dim(1), gh = classes.dim(0), gw = classes.dim(1);
+    const int groups = std::max(1, std::min(gh * gw, kRefineMaxGroups));
+    const int threads = block == 8 ? 128 : 64;
+    std::array<std::array<Tensor, 2>, 2> initials, refs, outs;
+    for (int d = 0; d < 2; ++d) {
+      if (!active_d[d]) continue;
+      const int offsets[2] = {-(d + 1), d + 1};
       for (int k = 0; k < 2; ++k) {
-        if (valid[k]) {
+        if (valid_d[d][k]) {
           const auto& levels = motion_levels.at(offsets[k]);
           require(index < int(levels.size()), "refine_frame_motion: missing motion level");
-          initial[k] = levels[index];
-          references[k] = prepared(offsets[k]).packed.at(image_level);
+          initials[d][k] = levels[index];
+          refs[d][k] = prepared(offsets[k]).packed.at(image_level);
+          outs[d][k] = empty(device, DType::i16, initials[d][k].shape);
+          device.copy(outs[d][k].buf, initials[d][k].buf, initials[d][k].bytes());
         } else {
-          initial[k] = zeros(device, DType::i16, {classes.dim(0), classes.dim(1), 2});
-          references[k] = self.packed.at(image_level);
+          initials[d][k] = zeros(device, DType::i16, {gh, gw, 2});
+          refs[d][k] = current;
+          outs[d][k] = zeros(device, DType::i16, {gh, gw, 2});
         }
       }
-      if (!active[level].list.buf) {
-        if (level < int(masks.active_list.size()) && masks.active_list[level].buf) {
-          active[level] = {masks.active_list[level], masks.active_counter[level]};
-        } else {
-          active[level] = compact(device, classes);
-        }
-      }
-      const int threshold = level <= 6 ? std::max(175, 162 + 15 * level) : level == 7 ? 250 : 255;
-      previous = refine_level(device, initial, has_previous ? &previous : nullptr, classes,
-                              masks.block_confidence[level], masks.confidence[level], self.packed.at(image_level),
-                              references, level, threshold, level <= 6 ? 1 : 2, valid, active[level]);
-      has_previous = true;
     }
+    device.barrier();
+    for (int d = 0; d < 2; ++d) {
+      if (!active_d[d]) continue;
+      const int ch = has_previous ? previous[d][0].dim(0) : 1;
+      const int cw = has_previous ? previous[d][0].dim(1) : 1;
+      RefineParams p{h, w, gh, gw, ch, cw, block, units, level, threshold, mode, has_previous ? 1 : 0,
+                     valid_d[d][0] ? 1 : 0, valid_d[d][1] ? 1 : 0, groups};
+      const Tensor& c0 = has_previous ? previous[d][0] : initials[d][0];
+      const Tensor& c1 = has_previous ? previous[d][1] : initials[d][1];
+      device.launch("refine_blocks", Dim3{groups * threads, 1, 1}, Dim3{threads, 1, 1},
+                    {current.b(), refs[d][0].b(), refs[d][1].b(), masks.confidence[level].b(), classes.b(),
+                     masks.block_confidence[level].b(), initials[d][0].b(), initials[d][1].b(), c0.b(), c1.b(),
+                     active[level].list.b(), active[level].counter.b(), outs[d][0].b(), outs[d][1].b(),
+                     rcpss_bits(device).b()},
+                    p);
+    }
+    device.barrier();
+    previous = std::move(outs);
+    has_previous = true;
+  }
+  device.end_concurrent();
+  for (int d = 0; d < 2; ++d) {
+    if (!active_d[d]) continue;
+    const int offsets[2] = {-(d + 1), d + 1};
     for (int k = 0; k < 2; ++k)
-      if (valid[k]) refined[offsets[k]] = previous[k];
+      if (valid_d[d][k]) refined[offsets[k]] = previous[d][k];
   }
   return refined;
 }

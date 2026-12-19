@@ -11,24 +11,46 @@ DEVICE_FN int refine_reduce_weight(int k) {
 }
 
 /* One twofold mode-1 reduction of the binary and confidence planes, plus the
- * byte-narrowed threshold of the reduced binary plane (0/255). */
+ * byte-narrowed threshold of the reduced binary plane (0/255).
+ * 16x8 work-group tiles 36x20 input -> 20x16 horizontal -> 16x8 output in LOCAL memory. */
 KERNEL void refine_mask_reduce(GLOBAL const uchar* a, GLOBAL const uchar* b, GLOBAL uchar* a_out,
                                GLOBAL uchar* b_out, GLOBAL uchar* binary, PARAMS(RefineReduceParams) KARGS) {
-  const int x = GID_X, y = GID_Y;
-  if (x >= p.ow || y >= p.oh) return;
-  int ta = 0, tb = 0;
-  for (int k = 1; k < 7; ++k) {
-    const int row = adr_clampi(2 * y + k - 3, 0, p.h - 1) * p.w;
-    int ha = 0, hb = 0;
-    for (int q = 1; q < 7; ++q) {
-      const int i = row + adr_clampi(2 * x + q - 3, 0, p.w - 1), wq = refine_reduce_weight(q);
-      ha += (int)a[i] * wq;
-      hb += (int)b[i] * wq;
-    }
-    const int wk = refine_reduce_weight(k);
-    ta += ((ha + 64) >> 7) * wk;
-    tb += ((hb + 64) >> 7) * wk;
+  LOCAL uchar s_a[20 * 36];
+  LOCAL uchar s_b[20 * 36];
+  LOCAL uchar s_ha[20 * 16];
+  LOCAL uchar s_hb[20 * 16];
+  const int lx = LID_X, ly = LID_Y, lid = ly * 16 + lx;
+  const int ox0 = GROUP_X * 16, oy0 = GROUP_Y * 8;
+  const int sx0 = 2 * ox0 - 2, sy0 = 2 * oy0 - 2;
+  for (int k = lid; k < 20 * 36; k += 128) {
+    const int r = k / 36, c = k - r * 36;
+    const int sy = adr_clampi(sy0 + r, 0, p.h - 1);
+    const int sx = adr_clampi(sx0 + c, 0, p.w - 1);
+    const int i = sy * p.w + sx;
+    s_a[k] = a[i];
+    s_b[k] = b[i];
   }
+  BARRIER;
+  for (int k = lid; k < 20 * 16; k += 128) {
+    const int r = k >> 4, col = k & 15;
+    const int base = r * 36 + col * 2;
+    const int ha = ((int)s_a[base] + (int)s_a[base + 5]) * 2 + ((int)s_a[base + 1] + (int)s_a[base + 4]) * 17 +
+                   ((int)s_a[base + 2] + (int)s_a[base + 3]) * 45;
+    const int hb = ((int)s_b[base] + (int)s_b[base + 5]) * 2 + ((int)s_b[base + 1] + (int)s_b[base + 4]) * 17 +
+                   ((int)s_b[base + 2] + (int)s_b[base + 3]) * 45;
+    s_ha[k] = (uchar)((ha + 64) >> 7);
+    s_hb[k] = (uchar)((hb + 64) >> 7);
+  }
+  BARRIER;
+  const int x = ox0 + lx, y = oy0 + ly;
+  if (x >= p.ow || y >= p.oh) return;
+  const int r0 = ly * 2;
+  const int ta = ((int)s_ha[(r0 + 0) * 16 + lx] + (int)s_ha[(r0 + 5) * 16 + lx]) * 2 +
+                 ((int)s_ha[(r0 + 1) * 16 + lx] + (int)s_ha[(r0 + 4) * 16 + lx]) * 17 +
+                 ((int)s_ha[(r0 + 2) * 16 + lx] + (int)s_ha[(r0 + 3) * 16 + lx]) * 45;
+  const int tb = ((int)s_hb[(r0 + 0) * 16 + lx] + (int)s_hb[(r0 + 5) * 16 + lx]) * 2 +
+                 ((int)s_hb[(r0 + 1) * 16 + lx] + (int)s_hb[(r0 + 4) * 16 + lx]) * 17 +
+                 ((int)s_hb[(r0 + 2) * 16 + lx] + (int)s_hb[(r0 + 3) * 16 + lx]) * 45;
   const int va = (ta + 64) >> 7, o = y * p.ow + x;
   a_out[o] = (uchar)va;
   b_out[o] = (uchar)((tb + 64) >> 7);
@@ -36,11 +58,27 @@ KERNEL void refine_mask_reduce(GLOBAL const uchar* a, GLOBAL const uchar* b, GLO
 }
 
 /* classify_mask_blocks: 0 empty, 1 partial, 2 full, gated by a nonzero 2x2
- * group of the finer (still unmarked) class grid. */
+ * group of the finer (still unmarked) class grid.
+ * has_finer == 2: source is identical to the finer level's source, so 0/1/2
+ * and the gate follow directly from the 2x2 children in finer (exact). */
 KERNEL void refine_mask_classify(GLOBAL const uchar* source, GLOBAL const uchar* finer, GLOBAL uchar* classes,
                                  PARAMS(RefineClassifyParams) KARGS) {
   const int bx = GID_X, by = GID_Y;
   if (bx >= p.gw || by >= p.gh) return;
+  if (p.has_finer == 2) {
+    int any_nz = 0, all_full = 1;
+    for (int dy = 0; dy < 2; ++dy)
+      for (int dx = 0; dx < 2; ++dx) {
+        const int fx = 2 * bx + dx, fy = 2 * by + dy;
+        if (fx < p.fw && fy < p.fh) {
+          const int v = (int)finer[fy * p.fw + fx];
+          if (v != 0) any_nz = 1;
+          if (v != 2) all_full = 0;
+        }
+      }
+    classes[by * p.gw + bx] = (uchar)(!any_nz ? 0 : (all_full ? 2 : 1));
+    return;
+  }
   const int x0 = bx * p.block, y0 = by * p.block;
   const int ew = adr_mini(p.block, p.sw - x0), eh = adr_mini(p.block, p.sh - y0);
   int count = 0;

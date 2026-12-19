@@ -52,26 +52,48 @@ DEVICE_FN int motion_candidate_key(int sad, GLOBAL const int* penalty, MotionBlo
  * texture: per-block clamped texture from motion_packed_texture. */
 #define MOTION_PACKED_SEARCH(K)                                                                                            \
 DEVICE_FN int motion_packed_strip_##K(GLOBAL const uint* cur, GLOBAL const uint* ref, GLOBAL const int* penalty, int w,    \
-                                      int h, MotionBlockWindow g, int cx0, int cy, int pw, int ph, int factor) {           \
+                                      int h, MotionBlockWindow g, int cx0, int cy, int pw, int ph, int factor,             \
+                                      int bound) {                                                                         \
   int best = MOTION_NO_KEY;                                                                                                \
   const int ry = g.sy + cy;                                                                                                \
   if (g.bw == 8 && g.bh == 8 && g.ex <= g.limx && g.ey <= g.limy) {                                                        \
+    int pen[K];                                                                                                            \
+    int live_mask = 0;                                                                                                     \
+    for (int k = 0; k < K; ++k) {                                                                                          \
+      const int cx = cx0 + k;                                                                                              \
+      if (motion_candidate_valid(g, cx, cy, pw, ph)) {                                                                     \
+        const int pk = (penalty[(g.oy + cy) * pw + g.ox + cx] * factor) >> 8;                                              \
+        pen[k] = pk;                                                                                                       \
+        if (pk <= bound) live_mask |= (1 << k);                                                                            \
+      } else {                                                                                                             \
+        pen[k] = 0x3fffffff;                                                                                               \
+      }                                                                                                                    \
+    }                                                                                                                      \
+    if (live_mask == 0) return MOTION_NO_KEY;                                                                              \
     uint acc[K];                                                                                                           \
     for (int k = 0; k < K; ++k) acc[k] = 0u;                                                                               \
     for (int yy = 0; yy < 8; ++yy) {                                                                                       \
       GLOBAL const uint* crow = cur + (g.y + yy) * w + g.x;                                                                \
-      GLOBAL const uint* rrow = ref + adr_mini(ry + yy, h - 1) * w;                                                         \
+      GLOBAL const uint* rrow = ref + adr_mini(ry + yy, h - 1) * w;                                                        \
       uint r[K + 7];                                                                                                       \
-      for (int j = 0; j < K + 7; ++j) r[j] = rrow[adr_mini(g.sx + cx0 + j, w - 1)];                                         \
+      for (int j = 0; j < K + 7; ++j) r[j] = rrow[adr_mini(g.sx + cx0 + j, w - 1)];                                        \
       for (int xx = 0; xx < 8; ++xx) {                                                                                     \
         const uint c = crow[xx];                                                                                           \
         for (int k = 0; k < K; ++k) acc[k] = adr_sad4_acc(c, r[k + xx], acc[k]);                                           \
       }                                                                                                                    \
+      if (yy == 3 && bound < 0x3fffffff) {                                                                                 \
+        int any_alive = 0;                                                                                                 \
+        for (int k = 0; k < K; ++k) {                                                                                      \
+          if ((live_mask & (1 << k)) && ((int)(adr_sad4_fold(acc[k]) >> 1) + pen[k]) <= bound) any_alive = 1;              \
+        }                                                                                                                  \
+        if (!any_alive) return MOTION_NO_KEY;                                                                              \
+      }                                                                                                                    \
     }                                                                                                                      \
     for (int k = 0; k < K; ++k) {                                                                                          \
+      if (!(live_mask & (1 << k))) continue;                                                                               \
       const int cx = cx0 + k;                                                                                              \
-      if (!motion_candidate_valid(g, cx, cy, pw, ph)) continue;                                                            \
-      best = adr_mini(best, motion_candidate_key((int)(adr_sad4_fold(acc[k]) >> 1), penalty, g, cx, cy, pw, factor));      \
+      const int cost = (int)(adr_sad4_fold(acc[k]) >> 1) + pen[k];                                                         \
+      best = adr_mini(best, (cost << MOTION_KEY_SHIFT) | (cy * pw + cx));                                                  \
     }                                                                                                                      \
   } else {                                                                                                                 \
     for (int k = 0; k < K; ++k) {                                                                                          \
@@ -106,10 +128,19 @@ KERNEL void motion_packed_search_##K(GLOBAL const uint* current, GLOBAL const ui
   const MotionBlockWindow g = motion_window(x, y, adr_mini(8, p.w - x), adr_mini(8, p.h - y), p.w, p.h, dx, dy, p.pw, p.ph); \
   const int tex = live ? (int)texture[index] : 16;                                                                         \
   const int factor = motion_factor(p.blend_amount, tex);                                                                   \
+  int bound = 0x3fffffff;                                                                                                  \
+  if (active && p.gated == 0 && p.threshold == 1 && g.bw == 8 && g.bh == 8 && g.ex <= g.limx && g.ey <= g.limy) {          \
+    const int uerr = (int)gate[index];                                                                                     \
+    const int cxc = x + dx - g.sx, cyc = y + dy - g.sy;                                                                    \
+    if (uerr < 255 && g.ox + cxc == (p.pw >> 1) && g.oy + cyc == (p.ph >> 1) &&                                            \
+        motion_candidate_valid(g, cxc, cyc, p.pw, p.ph)) {                                                                 \
+      bound = (uerr + 1) * 16;                                                                                             \
+    }                                                                                                                      \
+  }                                                                                                                        \
   int best = MOTION_NO_KEY;                                                                                                \
   if (active) {                                                                                                            \
     const int cy = t / p.nsx, cx0 = (t % p.nsx) * K;                                                                       \
-    best = motion_packed_strip_##K(current, reference, penalty, p.w, p.h, g, cx0, cy, p.pw, p.ph, factor);                 \
+    best = motion_packed_strip_##K(current, reference, penalty, p.w, p.h, g, cx0, cy, p.pw, p.ph, factor, bound);          \
   }                                                                                                                        \
   m_key[lid] = best;                                                                                                       \
   BARRIER;                                                                                                                 \
@@ -756,7 +787,7 @@ KERNEL void motion_upsample_byte_8(GLOBAL const uint* current, GLOBAL const uint
 KERNEL void motion_upsample_packed(GLOBAL const uint* current, GLOBAL const uint* reference, GLOBAL const short* coarse,
                                    GLOBAL short* vectors, GLOBAL uchar* error, GLOBAL uchar* texture,
                                    PARAMS(MotionUpsampleParams) KARGS) {
-  LOCAL int m_row[6 * 256];
+  LOCAL ushort m_row[6 * 256];
   const int lid = LID_X, b = lid >> 3, t = lid & 7;
   const int index = GROUP_X * 32 + b;
   const int live = index < p.gh * p.gw;
@@ -772,21 +803,26 @@ KERNEL void motion_upsample_packed(GLOBAL const uint* current, GLOBAL const uint
   const int cx2 = live ? (int)coarse[p2 * 2] : 0, cy2 = live ? (int)coarse[p2 * 2 + 1] : 0;
   const int cx3 = live ? (int)coarse[p3 * 2] : 0, cy3 = live ? (int)coarse[p3 * 2 + 1] : 0;
   const int row_live = live && t < bh;
+  const int want_tex = p.tpb != 0;
   uint c[8];
   uint tex_sum = 0u;
   if (row_live) {
     GLOBAL const uint* crow = current + (y + t) * p.w + x;
     if (bw == 8) {
       for (int xx = 0; xx < 8; ++xx) c[xx] = crow[xx];
-      for (int xx = 0; xx < 8; ++xx) {
-        if (xx) tex_sum = adr_sad4_acc(c[xx], c[xx - 1], tex_sum);
-        if (t) tex_sum = adr_sad4_acc(c[xx], crow[xx - p.w], tex_sum);
+      if (want_tex) {
+        for (int xx = 0; xx < 8; ++xx) {
+          if (xx) tex_sum = adr_sad4_acc(c[xx], c[xx - 1], tex_sum);
+          if (t) tex_sum = adr_sad4_acc(c[xx], crow[xx - p.w], tex_sum);
+        }
       }
     } else {
       for (int xx = 0; xx < bw; ++xx) c[xx] = crow[xx];
-      for (int xx = 0; xx < bw; ++xx) {
-        if (xx) tex_sum = adr_sad4_acc(c[xx], c[xx - 1], tex_sum);
-        if (t) tex_sum = adr_sad4_acc(c[xx], crow[xx - p.w], tex_sum);
+      if (want_tex) {
+        for (int xx = 0; xx < bw; ++xx) {
+          if (xx) tex_sum = adr_sad4_acc(c[xx], c[xx - 1], tex_sum);
+          if (t) tex_sum = adr_sad4_acc(c[xx], crow[xx - p.w], tex_sum);
+        }
       }
     }
   }
@@ -803,14 +839,14 @@ KERNEL void motion_upsample_packed(GLOBAL const uint* current, GLOBAL const uint
     }
     sad0_row = (int)adr_sad4_fold(acc);
   }
-  m_row[lid] = sad0_row;
-  m_row[5 * 256 + lid] = (int)adr_sad4_fold(tex_sum);
+  m_row[lid] = (ushort)sad0_row;
+  if (want_tex) m_row[5 * 256 + lid] = (ushort)adr_sad4_fold(tex_sum);
   BARRIER;
   int sad0 = 0;
-  int tex_total = 0;
-  for (int r = 0; r < 8; ++r) sad0 += m_row[b * 8 + r];
-  if (t == 0 && live) {
-    for (int r = 0; r < 8; ++r) tex_total += m_row[5 * 256 + b * 8 + r];
+  for (int r = 0; r < 8; ++r) sad0 += (int)m_row[b * 8 + r];
+  if (want_tex && t == 0 && live) {
+    int tex_total = 0;
+    for (int r = 0; r < 8; ++r) tex_total += (int)m_row[5 * 256 + b * 8 + r];
     texture[index] = (uchar)adr_clampi((tex_total * 30) >> 10, 16, 128);
   }
   const int all_equal = (cx1 == cx0 && cy1 == cy0 && cx2 == cx0 && cy2 == cy0 && cx3 == cx0 && cy3 == cy0);
@@ -850,7 +886,7 @@ KERNEL void motion_upsample_packed(GLOBAL const uint* current, GLOBAL const uint
         else { for (int xx = 0; xx < bw; ++xx) acc = adr_sad4_acc(c[xx], row[xx], acc); }
         s = (int)adr_sad4_fold(acc);
       }
-      m_row[1 * 256 + lid] = s;
+      m_row[1 * 256 + lid] = (ushort)s;
     }
     if (!d2) {
       int s = 0;
@@ -861,7 +897,7 @@ KERNEL void motion_upsample_packed(GLOBAL const uint* current, GLOBAL const uint
         else { for (int xx = 0; xx < bw; ++xx) acc = adr_sad4_acc(c[xx], row[xx], acc); }
         s = (int)adr_sad4_fold(acc);
       }
-      m_row[2 * 256 + lid] = s;
+      m_row[2 * 256 + lid] = (ushort)s;
     }
     if (!d3) {
       int s = 0;
@@ -872,7 +908,7 @@ KERNEL void motion_upsample_packed(GLOBAL const uint* current, GLOBAL const uint
         else { for (int xx = 0; xx < bw; ++xx) acc = adr_sad4_acc(c[xx], row[xx], acc); }
         s = (int)adr_sad4_fold(acc);
       }
-      m_row[3 * 256 + lid] = s;
+      m_row[3 * 256 + lid] = (ushort)s;
     }
     if (!d4) {
       int s = 0;
@@ -883,17 +919,17 @@ KERNEL void motion_upsample_packed(GLOBAL const uint* current, GLOBAL const uint
         else { for (int xx = 0; xx < bw; ++xx) acc = adr_sad4_acc(c[xx], row[xx], acc); }
         s = (int)adr_sad4_fold(acc);
       }
-      m_row[4 * 256 + lid] = s;
+      m_row[4 * 256 + lid] = (ushort)s;
     }
   }
   BARRIER;
   if (t == 0 && live) {
     int best = sad0, vx = cx0, vy = cy0;
     if (need_more) {
-      if (!d1) { int tk = 0; for (int r = 0; r < 8; ++r) tk += m_row[1 * 256 + lid + r]; if (tk < best) { best = tk; vx = cx1; vy = cy1; } }
-      if (!d2) { int tk = 0; for (int r = 0; r < 8; ++r) tk += m_row[2 * 256 + lid + r]; if (tk < best) { best = tk; vx = cx2; vy = cy2; } }
-      if (!d3) { int tk = 0; for (int r = 0; r < 8; ++r) tk += m_row[3 * 256 + lid + r]; if (tk < best) { best = tk; vx = cx3; vy = cy3; } }
-      if (!d4) { int tk = 0; for (int r = 0; r < 8; ++r) tk += m_row[4 * 256 + lid + r]; if (tk < best) { best = tk; vx = cx4; vy = cy4; } }
+      if (!d1) { int tk = 0; for (int r = 0; r < 8; ++r) tk += (int)m_row[1 * 256 + lid + r]; if (tk < best) { best = tk; vx = cx1; vy = cy1; } }
+      if (!d2) { int tk = 0; for (int r = 0; r < 8; ++r) tk += (int)m_row[2 * 256 + lid + r]; if (tk < best) { best = tk; vx = cx2; vy = cy2; } }
+      if (!d3) { int tk = 0; for (int r = 0; r < 8; ++r) tk += (int)m_row[3 * 256 + lid + r]; if (tk < best) { best = tk; vx = cx3; vy = cy3; } }
+      if (!d4) { int tk = 0; for (int r = 0; r < 8; ++r) tk += (int)m_row[4 * 256 + lid + r]; if (tk < best) { best = tk; vx = cx4; vy = cy4; } }
     }
     vectors[index * 2] = (short)vx;
     vectors[index * 2 + 1] = (short)vy;

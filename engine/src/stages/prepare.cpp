@@ -61,7 +61,11 @@ Prepared prepare_float(Device& device, const Buffer& rgb, int h, int w, int in_s
                 p);
   if (features) *features = feat;
   out.packed.push_back(packed0);
+  out.half_luma = empty(device, DType::u8, {2 * h, 2 * w});
+  DoubleParams d{h, w, -2, 10};
   int ch = h, cw = w;
+  device.begin_concurrent();
+  device.launch("double_2x", grid2(w, h), kGroup2, {packed0.b(), out.half_luma.b()}, d);
   for (int level = 1; level < levels; ++level) {
     const int oh = (ch + 1) / 2, ow = (cw + 1) / 2;
     ReduceParams r{ch, cw, oh, ow, level == 1 ? 2 : 1};
@@ -70,10 +74,9 @@ Prepared prepare_float(Device& device, const Buffer& rgb, int h, int w, int in_s
     out.packed.push_back(next);
     ch = oh;
     cw = ow;
+    if (level + 1 < levels) device.barrier();
   }
-  out.half_luma = empty(device, DType::u8, {2 * h, 2 * w});
-  DoubleParams d{h, w, -2, 10};
-  device.launch("double_2x", grid2(w, h), kGroup2, {packed0.b(), out.half_luma.b()}, d);
+  device.end_concurrent();
   return out;
 }
 
