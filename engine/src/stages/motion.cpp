@@ -123,7 +123,10 @@ Search packed_search(Device& device, const Tensor& current, const Tensor& refere
   out.error = err_into ? *err_into : empty(device, DType::u8, {p.gh, p.gw});
   out.texture = texture;
   const Buffer* gate_buf = gate ? gate->b() : up_error ? up_error->b() : prior.b();
-  device.launch("motion_packed_search_" + std::to_string(strip), grid1(size_t(grid_size(p.gh * p.gw, p.bpg)) * p.tpb * p.bpg),
+  const int full_groups = grid_size(p.gh * p.gw, p.bpg);
+  const int groups = list ? std::min(full_groups, 512) : full_groups;
+  if (list) p.block = groups;
+  device.launch("motion_packed_search_" + std::to_string(strip), grid1(size_t(groups) * p.tpb * p.bpg),
           Dim3{p.tpb * p.bpg, 1, 1},
           {current.b(), reference.b(), prior.b(), penalty.b(), gate_buf, texture.b(),
            list ? list->b() : prior.b(), count ? count->b() : prior.b(), out.vectors.b(), out.error.b()},
@@ -435,15 +438,21 @@ PairMotion estimate_pair(Device& device, const Prepared& current, const Prepared
                        active_list.b(), active_count.b()},
                       fp);
         if (block == 4) {
-          device.launch("motion_byte_search_4_5_list", grid1(size_t(p.gh) * p.gw), Dim3{64, 1, 1},
+          const int full_groups = grid_size(p.gh * p.gw, 64);
+          const int groups = std::min(full_groups, 512);
+          p.block = groups * 64;
+          device.launch("motion_byte_search_4_5_list", grid1(size_t(groups) * 64), Dim3{64, 1, 1},
                         {a.b(), b.b(), up.vectors.b(), table.b(), active_list.b(), active_count.b(),
                          search.vectors.b(), search.error.b()},
                         p);
         } else {
           const int strip = table.dim(0) == 9 ? 9 : 5;
           strip_layout(p, strip);
+          const int full_groups = grid_size(p.gh * p.gw, p.bpg);
+          const int groups = std::min(full_groups, 512);
+          p.block = groups;
           device.launch(strip == 9 ? "motion_byte_search_8_9_list" : "motion_byte_search_8_5_list",
-                        grid1(size_t(grid_size(p.gh * p.gw, p.bpg)) * p.tpb * p.bpg), Dim3{p.tpb * p.bpg, 1, 1},
+                        grid1(size_t(groups) * p.tpb * p.bpg), Dim3{p.tpb * p.bpg, 1, 1},
                         {a.b(), b.b(), up.vectors.b(), table.b(), active_list.b(), active_count.b(),
                          search.vectors.b(), search.error.b()},
                         p);
@@ -642,8 +651,11 @@ std::vector<PairMotion> estimate_pairs_batch(Device& device, const Prepared& cur
         }
         device.barrier();
         if (block == 4) {
+          const int full_groups = grid_size(p.gh * p.gw, 64);
+          const int groups = std::min(full_groups, 512);
+          p.block = groups * 64;
           for (size_t i = 0; i < n; ++i) {
-            device.launch("motion_byte_search_4_5_list", grid1(size_t(p.gh) * p.gw), Dim3{64, 1, 1},
+            device.launch("motion_byte_search_4_5_list", grid1(size_t(groups) * 64), Dim3{64, 1, 1},
                           {a.b(), references[i]->half_luma.b(), ups[i].vectors.b(), table.b(), active_lists[i].b(),
                            active_counts[i].b(), searches[i].vectors.b(), searches[i].error.b()},
                           p);
@@ -651,10 +663,13 @@ std::vector<PairMotion> estimate_pairs_batch(Device& device, const Prepared& cur
         } else {
           const int strip = table.dim(0) == 9 ? 9 : 5;
           strip_layout(p, strip);
+          const int full_groups = grid_size(p.gh * p.gw, p.bpg);
+          const int groups = std::min(full_groups, 512);
+          p.block = groups;
           const char* kname = strip == 9 ? "motion_byte_search_8_9_list" : "motion_byte_search_8_5_list";
           for (size_t i = 0; i < n; ++i) {
             device.launch(kname,
-                          grid1(size_t(grid_size(p.gh * p.gw, p.bpg)) * p.tpb * p.bpg), Dim3{p.tpb * p.bpg, 1, 1},
+                          grid1(size_t(groups) * p.tpb * p.bpg), Dim3{p.tpb * p.bpg, 1, 1},
                           {a.b(), references[i]->half_luma.b(), ups[i].vectors.b(), table.b(), active_lists[i].b(),
                            active_counts[i].b(), searches[i].vectors.b(), searches[i].error.b()},
                           p);

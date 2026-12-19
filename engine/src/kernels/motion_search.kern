@@ -114,52 +114,58 @@ KERNEL void motion_packed_search_##K(GLOBAL const uint* current, GLOBAL const ui
                                  GLOBAL const int* list, GLOBAL const int* list_count, GLOBAL short* vectors,              \
                                  GLOBAL uchar* error, PARAMS(MotionSearchParams) KARGS) {                                  \
   LOCAL int m_key[256];                                                                                                    \
-  if (p.gated == 2 && GROUP_X * p.bpg >= list_count[0]) return;                                                            \
+  const int cnt = p.gated == 2 ? list_count[0] : p.gh * p.gw;                                                              \
+  if (GROUP_X * p.bpg >= cnt) return;                                                                                      \
   const int lid = LID_X, b = lid / p.tpb, t = lid % p.tpb;                                                                 \
-  const int slot = GROUP_X * p.bpg + b;                                                                                    \
-  /* gated 2: only the blocks in list[0..list_count) (written in place). */                                                \
-  const int live = b < p.bpg && (p.gated == 2 ? slot < list_count[0] : slot < p.gh * p.gw);                                \
-  const int index = p.gated == 2 ? (live ? list[slot] : 0) : slot;                                                         \
-  const int active = live && (p.gated != 1 || gate[index] != 0);                                                           \
   const int units = p.scale * 2;                                                                                           \
-  const int gx = live ? index % p.gw : 0, gy = live ? index / p.gw : 0;                                                    \
-  const int x = gx * 8, y = gy * 8;                                                                                        \
-  const int dx = live ? (int)prior[index * 2] / units : 0, dy = live ? (int)prior[index * 2 + 1] / units : 0;              \
-  const MotionBlockWindow g = motion_window(x, y, adr_mini(8, p.w - x), adr_mini(8, p.h - y), p.w, p.h, dx, dy, p.pw, p.ph); \
-  const int tex = live ? (int)texture[index] : 16;                                                                         \
-  const int factor = motion_factor(p.blend_amount, tex);                                                                   \
-  int bound = 0x3fffffff;                                                                                                  \
-  if (active && (p.gated == 0 || p.gated == 2) && p.threshold == 1 && g.bw == 8 && g.bh == 8 && g.ex <= g.limx &&          \
-      g.ey <= g.limy) {                                                                                                    \
-    const int uerr = (int)gate[index];                                                                                     \
-    const int cxc = x + dx - g.sx, cyc = y + dy - g.sy;                                                                    \
-    if (uerr < 255 && g.ox + cxc == (p.pw >> 1) && g.oy + cyc == (p.ph >> 1) &&                                            \
-        motion_candidate_valid(g, cxc, cyc, p.pw, p.ph)) {                                                                 \
-      bound = (uerr + 1) * 16;                                                                                             \
+  const int gstep = p.gated == 2 ? p.block : cnt;                                                                          \
+  for (int gidx = GROUP_X; gidx * p.bpg < cnt; gidx += gstep) {                                                            \
+    const int slot = gidx * p.bpg + b;                                                                                     \
+    /* gated 2: only the blocks in list[0..list_count) (written in place). */                                              \
+    const int live = b < p.bpg && slot < cnt;                                                                              \
+    const int index = p.gated == 2 ? (live ? list[slot] : 0) : slot;                                                       \
+    const int active = live && (p.gated != 1 || gate[index] != 0);                                                         \
+    const int gx = live ? index % p.gw : 0, gy = live ? index / p.gw : 0;                                                  \
+    const int x = gx * 8, y = gy * 8;                                                                                      \
+    const int dx = live ? (int)prior[index * 2] / units : 0, dy = live ? (int)prior[index * 2 + 1] / units : 0;            \
+    const MotionBlockWindow g = motion_window(x, y, adr_mini(8, p.w - x), adr_mini(8, p.h - y), p.w, p.h, dx, dy, p.pw, p.ph); \
+    const int tex = live ? (int)texture[index] : 16;                                                                       \
+    const int factor = motion_factor(p.blend_amount, tex);                                                                 \
+    int bound = 0x3fffffff;                                                                                                \
+    if (active && (p.gated == 0 || p.gated == 2) && p.threshold == 1 && g.bw == 8 && g.bh == 8 && g.ex <= g.limx &&        \
+        g.ey <= g.limy) {                                                                                                  \
+      const int uerr = (int)gate[index];                                                                                   \
+      const int cxc = x + dx - g.sx, cyc = y + dy - g.sy;                                                                  \
+      if (uerr < 255 && g.ox + cxc == (p.pw >> 1) && g.oy + cyc == (p.ph >> 1) &&                                          \
+          motion_candidate_valid(g, cxc, cyc, p.pw, p.ph)) {                                                               \
+        bound = (uerr + 1) * 16;                                                                                           \
+      }                                                                                                                    \
     }                                                                                                                      \
-  }                                                                                                                        \
-  int best = MOTION_NO_KEY;                                                                                                \
-  if (active) {                                                                                                            \
-    const int cy = t / p.nsx, cx0 = (t % p.nsx) * K;                                                                       \
-    best = motion_packed_strip_##K(current, reference, penalty, p.w, p.h, g, cx0, cy, p.pw, p.ph, factor, bound);          \
-  }                                                                                                                        \
-  m_key[lid] = best;                                                                                                       \
-  BARRIER;                                                                                                                 \
-  if (t == 0 && live) {                                                                                                    \
-    if (!active) {                                                                                                         \
-      vectors[index * 2] = prior[index * 2];                                                                               \
-      vectors[index * 2 + 1] = prior[index * 2 + 1];                                                                       \
-      error[index] = 0;                                                                                                    \
-    } else {                                                                                                               \
-      int key = MOTION_NO_KEY;                                                                                             \
-      for (int k = 0; k < p.tpb; ++k) key = adr_mini(key, m_key[lid + k]);                                                 \
-      const int c = key & ((1 << MOTION_KEY_SHIFT) - 1), cx = c % p.pw, cy = c / p.pw;                                     \
-      const int sad = (key >> MOTION_KEY_SHIFT) - ((penalty[(g.oy + cy) * p.pw + g.ox + cx] * factor) >> 8);               \
-      vectors[index * 2] = (short)((g.sx + cx - x) * units);                                                               \
-      vectors[index * 2 + 1] = (short)((g.sy + cy - y) * units);                                                           \
-      const int normalized = sad * 64 / (g.bh * g.bw);                                                                     \
-      error[index] = (uchar)adr_clampi(normalized * 2 / (tex / adr_mini(4, p.scale)), 0, 255);                             \
+    int best = MOTION_NO_KEY;                                                                                              \
+    if (active) {                                                                                                          \
+      const int cy = t / p.nsx, cx0 = (t % p.nsx) * K;                                                                     \
+      best = motion_packed_strip_##K(current, reference, penalty, p.w, p.h, g, cx0, cy, p.pw, p.ph, factor, bound);        \
     }                                                                                                                      \
+    m_key[lid] = best;                                                                                                     \
+    BARRIER;                                                                                                               \
+    if (t == 0 && live) {                                                                                                  \
+      if (!active) {                                                                                                       \
+        vectors[index * 2] = prior[index * 2];                                                                             \
+        vectors[index * 2 + 1] = prior[index * 2 + 1];                                                                     \
+        error[index] = 0;                                                                                                  \
+      } else {                                                                                                             \
+        int key = MOTION_NO_KEY;                                                                                           \
+        for (int k = 0; k < p.tpb; ++k) key = adr_mini(key, m_key[lid + k]);                                               \
+        const int c = key & ((1 << MOTION_KEY_SHIFT) - 1), cx = c % p.pw, cy = c / p.pw;                                   \
+        const int sad = (key >> MOTION_KEY_SHIFT) - ((penalty[(g.oy + cy) * p.pw + g.ox + cx] * factor) >> 8);             \
+        vectors[index * 2] = (short)((g.sx + cx - x) * units);                                                             \
+        vectors[index * 2 + 1] = (short)((g.sy + cy - y) * units);                                                         \
+        const int normalized = sad * 64 / (g.bh * g.bw);                                                                   \
+        error[index] = (uchar)adr_clampi(normalized * 2 / (tex / adr_mini(4, p.scale)), 0, 255);                           \
+      }                                                                                                                    \
+    }                                                                                                                      \
+    if (p.gated != 2 || (gidx + gstep) * p.bpg >= cnt) break;                                                              \
+    BARRIER;                                                                                                               \
   }                                                                                                                        \
 }
 
@@ -631,7 +637,7 @@ MOTION_BYTE_SEARCH(4, 3)
 MOTION_BYTE_SEARCH(4, 5)
 MOTION_BYTE_SEARCH(4, 9)
 
-/* Compacted-list 9x9 and 5x5 byte searches for B=8: only active blocks execute. */
+/* Compacted-list 9x9 and 5x5 byte searches for B=8: grid-stride over active blocks (p.block = grid groups). */
 #define MOTION_BYTE_SEARCH_8_LIST(K)                                                                                     \
 KERNEL void motion_byte_search_8_##K##_list(GLOBAL const uchar* current, GLOBAL const uchar* reference,                  \
                                             GLOBAL const short* prior, GLOBAL const int* penalty,                        \
@@ -640,30 +646,32 @@ KERNEL void motion_byte_search_8_##K##_list(GLOBAL const uchar* current, GLOBAL 
                                             PARAMS(MotionSearchParams) KARGS) {                                          \
   LOCAL int m_key[256];                                                                                                  \
   const int count = list_count[0];                                                                                       \
-  if (GROUP_X * p.bpg >= count) return;                                                                                  \
   const int lid = LID_X, b = lid / p.tpb, t = lid % p.tpb;                                                               \
-  const int slot = GROUP_X * p.bpg + b;                                                                                  \
-  const int live = b < p.bpg && slot < count;                                                                            \
-  const int index = live ? list[slot] : 0;                                                                               \
-  MotionBlockWindow g;                                                                                                   \
-  int best = MOTION_NO_KEY;                                                                                              \
-  if (live) {                                                                                                            \
-    g = motion_byte_block(prior, p, index, 1, 8);                                                                        \
-    best = motion_byte_strip_8_##K(current, reference, penalty, p.w, p.h, g, (t % p.nsx) * K, t / p.nsx, p.pw, p.ph,     \
-                                   1024);                                                                                \
-  }                                                                                                                      \
-  m_key[lid] = best;                                                                                                     \
-  BARRIER;                                                                                                               \
-  if (t == 0 && live) {                                                                                                  \
-    int key = MOTION_NO_KEY;                                                                                             \
-    for (int k = 0; k < p.tpb; ++k) key = adr_mini(key, m_key[lid + k]);                                                 \
-    const int c = key & ((1 << MOTION_KEY_SHIFT) - 1), cx = c % p.pw, cy = c / p.pw;                                     \
-    int sad = (key >> MOTION_KEY_SHIFT) - ((penalty[(g.oy + cy) * p.pw + g.ox + cx] * 1024) >> 8);                       \
-    vectors[index * 2] = (short)(g.sx + cx - g.x);                                                                       \
-    vectors[index * 2 + 1] = (short)(g.sy + cy - g.y);                                                                   \
-    const int area = g.bh * g.bw;                                                                                        \
-    if (area != 64) sad = sad * 64 / area;                                                                               \
-    error[index] = (uchar)adr_clampi(sad / 8, 0, 255);                                                                   \
+  for (int gidx = GROUP_X; gidx * p.bpg < count; gidx += p.block) {                                                      \
+    const int slot = gidx * p.bpg + b;                                                                                   \
+    const int live = b < p.bpg && slot < count;                                                                          \
+    const int index = live ? list[slot] : 0;                                                                             \
+    MotionBlockWindow g;                                                                                                 \
+    int best = MOTION_NO_KEY;                                                                                            \
+    if (live) {                                                                                                          \
+      g = motion_byte_block(prior, p, index, 1, 8);                                                                      \
+      best = motion_byte_strip_8_##K(current, reference, penalty, p.w, p.h, g, (t % p.nsx) * K, t / p.nsx, p.pw, p.ph,   \
+                                     1024);                                                                              \
+    }                                                                                                                    \
+    m_key[lid] = best;                                                                                                   \
+    BARRIER;                                                                                                             \
+    if (t == 0 && live) {                                                                                                \
+      int key = MOTION_NO_KEY;                                                                                           \
+      for (int k = 0; k < p.tpb; ++k) key = adr_mini(key, m_key[lid + k]);                                               \
+      const int c = key & ((1 << MOTION_KEY_SHIFT) - 1), cx = c % p.pw, cy = c / p.pw;                                   \
+      int sad = (key >> MOTION_KEY_SHIFT) - ((penalty[(g.oy + cy) * p.pw + g.ox + cx] * 1024) >> 8);                     \
+      vectors[index * 2] = (short)(g.sx + cx - g.x);                                                                     \
+      vectors[index * 2 + 1] = (short)(g.sy + cy - g.y);                                                                 \
+      const int area = g.bh * g.bw;                                                                                      \
+      if (area != 64) sad = sad * 64 / area;                                                                             \
+      error[index] = (uchar)adr_clampi(sad / 8, 0, 255);                                                                 \
+    }                                                                                                                    \
+    BARRIER;                                                                                                             \
   }                                                                                                                      \
 }
 
@@ -677,85 +685,86 @@ KERNEL void motion_byte_search_4_5_list(GLOBAL const uchar* current, GLOBAL cons
                                         GLOBAL const int* list, GLOBAL const int* list_count,
                                         GLOBAL short* vectors, GLOBAL uchar* error,
                                         PARAMS(MotionSearchParams) KARGS) {
-  const int slot = GID_X;
-  if (slot >= list_count[0]) return;
-  const int index = list[slot];
-  const MotionBlockWindow g = motion_byte_block(prior, p, index, 1, 4);
-  int best = MOTION_NO_KEY;
-  if (g.bw == 4 && g.bh == 4 && g.ex <= g.limx && g.ey <= g.limy) {
-    const int wpr = p.w >> 2, base = g.sx, o = (base & 3) * 8, w0 = base >> 2;
-    GLOBAL const uint* cw = (GLOBAL const uint*)current;
-    GLOBAL const uint* rw = (GLOBAL const uint*)reference;
-    const uint c0 = cw[(g.y + 0) * wpr + (g.x >> 2)];
-    const uint c1 = cw[(g.y + 1) * wpr + (g.x >> 2)];
-    const uint c2 = cw[(g.y + 2) * wpr + (g.x >> 2)];
-    const uint c3 = cw[(g.y + 3) * wpr + (g.x >> 2)];
-    uint r0a, r0b, r1a, r1b, r2a, r2b;
-    {
-      GLOBAL const uint* rrow = rw + adr_mini(g.sy + 0, p.h - 1) * wpr;
-      const uint wd0 = rrow[adr_mini(w0, wpr - 1)], wd1 = rrow[adr_mini(w0 + 1, wpr - 1)], wd2 = rrow[adr_mini(w0 + 2, wpr - 1)];
-      r0a = o ? (wd0 >> o) | (wd1 << (32 - o)) : wd0;
-      r0b = o ? (wd1 >> o) | (wd2 << (32 - o)) : wd1;
-    }
-    {
-      GLOBAL const uint* rrow = rw + adr_mini(g.sy + 1, p.h - 1) * wpr;
-      const uint wd0 = rrow[adr_mini(w0, wpr - 1)], wd1 = rrow[adr_mini(w0 + 1, wpr - 1)], wd2 = rrow[adr_mini(w0 + 2, wpr - 1)];
-      r1a = o ? (wd0 >> o) | (wd1 << (32 - o)) : wd0;
-      r1b = o ? (wd1 >> o) | (wd2 << (32 - o)) : wd1;
-    }
-    {
-      GLOBAL const uint* rrow = rw + adr_mini(g.sy + 2, p.h - 1) * wpr;
-      const uint wd0 = rrow[adr_mini(w0, wpr - 1)], wd1 = rrow[adr_mini(w0 + 1, wpr - 1)], wd2 = rrow[adr_mini(w0 + 2, wpr - 1)];
-      r2a = o ? (wd0 >> o) | (wd1 << (32 - o)) : wd0;
-      r2b = o ? (wd1 >> o) | (wd2 << (32 - o)) : wd1;
-    }
-    for (int cy = 0; cy < 5; ++cy) {
-      GLOBAL const uint* rrow = rw + adr_mini(g.sy + cy + 3, p.h - 1) * wpr;
-      const uint wd0 = rrow[adr_mini(w0, wpr - 1)], wd1 = rrow[adr_mini(w0 + 1, wpr - 1)], wd2 = rrow[adr_mini(w0 + 2, wpr - 1)];
-      const uint r3a = o ? (wd0 >> o) | (wd1 << (32 - o)) : wd0;
-      const uint r3b = o ? (wd1 >> o) | (wd2 << (32 - o)) : wd1;
-      if (g.sy + cy <= g.ey && g.oy + cy < 5) {
-        uint a0 = adr_sad4_acc(c0, r0a, 0u);
-        a0 = adr_sad4_acc(c1, r1a, a0);
-        a0 = adr_sad4_acc(c2, r2a, a0);
-        a0 = adr_sad4_acc(c3, r3a, a0);
-        uint a1 = adr_sad4_acc(c0, (r0a >> 8) | (r0b << 24), 0u);
-        a1 = adr_sad4_acc(c1, (r1a >> 8) | (r1b << 24), a1);
-        a1 = adr_sad4_acc(c2, (r2a >> 8) | (r2b << 24), a1);
-        a1 = adr_sad4_acc(c3, (r3a >> 8) | (r3b << 24), a1);
-        uint a2 = adr_sad4_acc(c0, (r0a >> 16) | (r0b << 16), 0u);
-        a2 = adr_sad4_acc(c1, (r1a >> 16) | (r1b << 16), a2);
-        a2 = adr_sad4_acc(c2, (r2a >> 16) | (r2b << 16), a2);
-        a2 = adr_sad4_acc(c3, (r3a >> 16) | (r3b << 16), a2);
-        uint a3 = adr_sad4_acc(c0, (r0a >> 24) | (r0b << 8), 0u);
-        a3 = adr_sad4_acc(c1, (r1a >> 24) | (r1b << 8), a3);
-        a3 = adr_sad4_acc(c2, (r2a >> 24) | (r2b << 8), a3);
-        a3 = adr_sad4_acc(c3, (r3a >> 24) | (r3b << 8), a3);
-        uint a4 = adr_sad4_acc(c0, r0b, 0u);
-        a4 = adr_sad4_acc(c1, r1b, a4);
-        a4 = adr_sad4_acc(c2, r2b, a4);
-        a4 = adr_sad4_acc(c3, r3b, a4);
-        if (motion_candidate_valid(g, 0, cy, 5, 5)) best = adr_mini(best, motion_candidate_key((int)adr_sad4_fold(a0), penalty, g, 0, cy, 5, 1024));
-        if (motion_candidate_valid(g, 1, cy, 5, 5)) best = adr_mini(best, motion_candidate_key((int)adr_sad4_fold(a1), penalty, g, 1, cy, 5, 1024));
-        if (motion_candidate_valid(g, 2, cy, 5, 5)) best = adr_mini(best, motion_candidate_key((int)adr_sad4_fold(a2), penalty, g, 2, cy, 5, 1024));
-        if (motion_candidate_valid(g, 3, cy, 5, 5)) best = adr_mini(best, motion_candidate_key((int)adr_sad4_fold(a3), penalty, g, 3, cy, 5, 1024));
-        if (motion_candidate_valid(g, 4, cy, 5, 5)) best = adr_mini(best, motion_candidate_key((int)adr_sad4_fold(a4), penalty, g, 4, cy, 5, 1024));
+  const int count = list_count[0];
+  for (int slot = GID_X; slot < count; slot += p.block) {
+    const int index = list[slot];
+    const MotionBlockWindow g = motion_byte_block(prior, p, index, 1, 4);
+    int best = MOTION_NO_KEY;
+    if (g.bw == 4 && g.bh == 4 && g.ex <= g.limx && g.ey <= g.limy) {
+      const int wpr = p.w >> 2, base = g.sx, o = (base & 3) * 8, w0 = base >> 2;
+      GLOBAL const uint* cw = (GLOBAL const uint*)current;
+      GLOBAL const uint* rw = (GLOBAL const uint*)reference;
+      const uint c0 = cw[(g.y + 0) * wpr + (g.x >> 2)];
+      const uint c1 = cw[(g.y + 1) * wpr + (g.x >> 2)];
+      const uint c2 = cw[(g.y + 2) * wpr + (g.x >> 2)];
+      const uint c3 = cw[(g.y + 3) * wpr + (g.x >> 2)];
+      uint r0a, r0b, r1a, r1b, r2a, r2b;
+      {
+        GLOBAL const uint* rrow = rw + adr_mini(g.sy + 0, p.h - 1) * wpr;
+        const uint wd0 = rrow[adr_mini(w0, wpr - 1)], wd1 = rrow[adr_mini(w0 + 1, wpr - 1)], wd2 = rrow[adr_mini(w0 + 2, wpr - 1)];
+        r0a = o ? (wd0 >> o) | (wd1 << (32 - o)) : wd0;
+        r0b = o ? (wd1 >> o) | (wd2 << (32 - o)) : wd1;
       }
-      r0a = r1a; r0b = r1b;
-      r1a = r2a; r1b = r2b;
-      r2a = r3a; r2b = r3b;
+      {
+        GLOBAL const uint* rrow = rw + adr_mini(g.sy + 1, p.h - 1) * wpr;
+        const uint wd0 = rrow[adr_mini(w0, wpr - 1)], wd1 = rrow[adr_mini(w0 + 1, wpr - 1)], wd2 = rrow[adr_mini(w0 + 2, wpr - 1)];
+        r1a = o ? (wd0 >> o) | (wd1 << (32 - o)) : wd0;
+        r1b = o ? (wd1 >> o) | (wd2 << (32 - o)) : wd1;
+      }
+      {
+        GLOBAL const uint* rrow = rw + adr_mini(g.sy + 2, p.h - 1) * wpr;
+        const uint wd0 = rrow[adr_mini(w0, wpr - 1)], wd1 = rrow[adr_mini(w0 + 1, wpr - 1)], wd2 = rrow[adr_mini(w0 + 2, wpr - 1)];
+        r2a = o ? (wd0 >> o) | (wd1 << (32 - o)) : wd0;
+        r2b = o ? (wd1 >> o) | (wd2 << (32 - o)) : wd1;
+      }
+      for (int cy = 0; cy < 5; ++cy) {
+        GLOBAL const uint* rrow = rw + adr_mini(g.sy + cy + 3, p.h - 1) * wpr;
+        const uint wd0 = rrow[adr_mini(w0, wpr - 1)], wd1 = rrow[adr_mini(w0 + 1, wpr - 1)], wd2 = rrow[adr_mini(w0 + 2, wpr - 1)];
+        const uint r3a = o ? (wd0 >> o) | (wd1 << (32 - o)) : wd0;
+        const uint r3b = o ? (wd1 >> o) | (wd2 << (32 - o)) : wd1;
+        if (g.sy + cy <= g.ey && g.oy + cy < 5) {
+          uint a0 = adr_sad4_acc(c0, r0a, 0u);
+          a0 = adr_sad4_acc(c1, r1a, a0);
+          a0 = adr_sad4_acc(c2, r2a, a0);
+          a0 = adr_sad4_acc(c3, r3a, a0);
+          uint a1 = adr_sad4_acc(c0, (r0a >> 8) | (r0b << 24), 0u);
+          a1 = adr_sad4_acc(c1, (r1a >> 8) | (r1b << 24), a1);
+          a1 = adr_sad4_acc(c2, (r2a >> 8) | (r2b << 24), a1);
+          a1 = adr_sad4_acc(c3, (r3a >> 8) | (r3b << 24), a1);
+          uint a2 = adr_sad4_acc(c0, (r0a >> 16) | (r0b << 16), 0u);
+          a2 = adr_sad4_acc(c1, (r1a >> 16) | (r1b << 16), a2);
+          a2 = adr_sad4_acc(c2, (r2a >> 16) | (r2b << 16), a2);
+          a2 = adr_sad4_acc(c3, (r3a >> 16) | (r3b << 16), a2);
+          uint a3 = adr_sad4_acc(c0, (r0a >> 24) | (r0b << 8), 0u);
+          a3 = adr_sad4_acc(c1, (r1a >> 24) | (r1b << 8), a3);
+          a3 = adr_sad4_acc(c2, (r2a >> 24) | (r2b << 8), a3);
+          a3 = adr_sad4_acc(c3, (r3a >> 24) | (r3b << 8), a3);
+          uint a4 = adr_sad4_acc(c0, r0b, 0u);
+          a4 = adr_sad4_acc(c1, r1b, a4);
+          a4 = adr_sad4_acc(c2, r2b, a4);
+          a4 = adr_sad4_acc(c3, r3b, a4);
+          if (motion_candidate_valid(g, 0, cy, 5, 5)) best = adr_mini(best, motion_candidate_key((int)adr_sad4_fold(a0), penalty, g, 0, cy, 5, 1024));
+          if (motion_candidate_valid(g, 1, cy, 5, 5)) best = adr_mini(best, motion_candidate_key((int)adr_sad4_fold(a1), penalty, g, 1, cy, 5, 1024));
+          if (motion_candidate_valid(g, 2, cy, 5, 5)) best = adr_mini(best, motion_candidate_key((int)adr_sad4_fold(a2), penalty, g, 2, cy, 5, 1024));
+          if (motion_candidate_valid(g, 3, cy, 5, 5)) best = adr_mini(best, motion_candidate_key((int)adr_sad4_fold(a3), penalty, g, 3, cy, 5, 1024));
+          if (motion_candidate_valid(g, 4, cy, 5, 5)) best = adr_mini(best, motion_candidate_key((int)adr_sad4_fold(a4), penalty, g, 4, cy, 5, 1024));
+        }
+        r0a = r1a; r0b = r1b;
+        r1a = r2a; r1b = r2b;
+        r2a = r3a; r2b = r3b;
+      }
+    } else {
+      for (int cy = 0; cy < 5; ++cy)
+        best = adr_mini(best, motion_byte_strip_slow(current, reference, penalty, p.w, g, 0, cy, 5, 5, 1024, 5));
     }
-  } else {
-    for (int cy = 0; cy < 5; ++cy)
-      best = adr_mini(best, motion_byte_strip_slow(current, reference, penalty, p.w, g, 0, cy, 5, 5, 1024, 5));
+    const int c = best & ((1 << MOTION_KEY_SHIFT) - 1), cx = c % 5, cy = c / 5;
+    int sad = (best >> MOTION_KEY_SHIFT) - ((penalty[(g.oy + cy) * 5 + g.ox + cx] * 1024) >> 8);
+    vectors[index * 2] = (short)(g.sx + cx - g.x);
+    vectors[index * 2 + 1] = (short)(g.sy + cy - g.y);
+    const int area = g.bh * g.bw;
+    if (area != 16) sad = sad * 16 / area;
+    error[index] = (uchar)adr_clampi(sad / 2, 0, 255);
   }
-  const int c = best & ((1 << MOTION_KEY_SHIFT) - 1), cx = c % 5, cy = c / 5;
-  int sad = (best >> MOTION_KEY_SHIFT) - ((penalty[(g.oy + cy) * 5 + g.ox + cx] * 1024) >> 8);
-  vectors[index * 2] = (short)(g.sx + cx - g.x);
-  vectors[index * 2 + 1] = (short)(g.sy + cy - g.y);
-  const int area = g.bh * g.bw;
-  if (area != 16) sad = sad * 16 / area;
-  error[index] = (uchar)adr_clampi(sad / 2, 0, 255);
 }
 
 
