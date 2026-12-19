@@ -316,10 +316,13 @@ KERNEL void detect_gauss_v(GLOBAL const uchar* src, GLOBAL const int* weights, G
                            PARAMS(DetectGaussParams) KARGS) {
   LOCAL int sw[256];
   LOCAL uchar tile[108 * 16];
+  LOCAL ATOMIC_INT col_nz[16];
   const int z = GID_Z;
   if (z >= p.nchan) return;
   const int lx = LID_X, ly = LID_Y, lid = ly * 16 + lx;
   if (lid < p.window) sw[lid] = weights[lid];
+  if (lid < 16) ATOMIC_ADD(&col_nz[lid], -ATOMIC_ADD(&col_nz[lid], 0));
+  BARRIER;
   const int n = p.h * p.w, radius = p.window >> 1;
   const int gx0 = GROUP_X * 16, gy0 = GROUP_Y * 64;
   const int x = gx0 + lx;
@@ -328,12 +331,25 @@ KERNEL void detect_gauss_v(GLOBAL const uchar* src, GLOBAL const int* weights, G
   if (tiled) {
     const int sx = adr_mini(x, p.w - 1);
     const int tile_h = 64 + 2 * radius;
-    for (int row = ly; row < tile_h; row += 16)
-      tile[row * 16 + lx] = plane[adr_clampi(gy0 + row - radius, 0, p.h - 1) * p.w + sx];
+    uint nz = 0u;
+    for (int row = ly; row < tile_h; row += 16) {
+      const uchar v = plane[adr_clampi(gy0 + row - radius, 0, p.h - 1) * p.w + sx];
+      tile[row * 16 + lx] = v;
+      nz |= (uint)v;
+    }
+    if (nz) ATOMIC_ADD(&col_nz[lx], 1);
   }
   BARRIER;
   if (x >= p.w) return;
   if (tiled) {
+    if (ATOMIC_ADD(&col_nz[lx], 0) == 0) {
+      for (int q = 0; q < 4; ++q) {
+        const int y = gy0 + ly * 4 + q;
+        if (y >= p.h) break;
+        out[z * n + y * p.w + x] = 0;
+      }
+      return;
+    }
     const int mid = p.window >> 1;
     const int last = p.window - 1;
     for (int q = 0; q < 4; ++q) {
@@ -364,7 +380,8 @@ DEVICE_FN int detect_gauss_row_local(GLOBAL const uchar* row, LPTR const int* sw
   return detect_gauss_scale(total, rcp8192);
 }
 
-/* Horizontal Gaussian pass with fused consumers; group 64x4 with LOCAL tiling.
+/* Horizontal Gaussian pass with fused consumers; group 32x8 with LOCAL tiling
+ * (4 coalesced horizontal pixels per thread -> 128x8 tile) and lock-free empty-row skip.
  * mode 0: plain (z = channel).
  * mode 1: amplify by the smoothed map and average with aux (spread conditioning).
  * mode 2: energy = aux + 6*G; out = min over channels of the confidence ramp,
@@ -373,82 +390,132 @@ DEVICE_FN int detect_gauss_row_local(GLOBAL const uchar* row, LPTR const int* sw
 KERNEL void detect_gauss_h(GLOBAL const uchar* src, GLOBAL const int* weights, GLOBAL const uchar* aux,
                            GLOBAL uchar* out, GLOBAL uchar* out2, PARAMS(DetectGaussParams) KARGS) {
   LOCAL int sw[256];
-  LOCAL uchar tile[4 * 112];
+  LOCAL uchar tile[8 * 176];
+  LOCAL uchar s_rnz[8 * 32];
   const int z = GID_Z;
   if (p.mode <= 1) {
     if (z >= p.nchan) return;
   } else {
     if (z != 0) return;
   }
-  const int lx = LID_X, ly = LID_Y, lid = ly * 64 + lx;
+  const int lx = LID_X, ly = LID_Y, lid = ly * 32 + lx;
   if (lid < p.window) sw[lid] = weights[lid];
   const int n = p.h * p.w, radius = p.window >> 1;
-  const int gx0 = GROUP_X * 64, gy0 = GROUP_Y * 4;
-  const int x = gx0 + lx, y = gy0 + ly;
+  const int gx0 = GROUP_X * 128, gy0 = GROUP_Y * 8;
+  const int y = gy0 + ly;
   const int sy = adr_mini(y, p.h - 1);
   const int tiled = p.window <= 49;
-  const int tile_w = 64 + 2 * radius;
+  const int tile_w = 128 + 2 * radius;
+  const int mid = p.window >> 1, last = p.window - 1;
   if (p.mode <= 1) {
     if (tiled) {
       GLOBAL const uchar* srow = src + z * n + sy * p.w;
-      for (int col = lx; col < tile_w; col += 64) tile[ly * 112 + col] = srow[adr_clampi(gx0 + col - radius, 0, p.w - 1)];
+      uint nz = 0u;
+      for (int col = lx; col < tile_w; col += 32) {
+        const uchar v = srow[adr_clampi(gx0 + col - radius, 0, p.w - 1)];
+        tile[ly * 176 + col] = v;
+        nz |= (uint)v;
+      }
+      s_rnz[lid] = (uchar)(nz != 0u);
     }
     BARRIER;
-    if (x >= p.w || y >= p.h) return;
-    int g;
+    if (y >= p.h) return;
+    int row_nz = 1;
     if (tiled) {
-      const int mid = p.window >> 1, last = p.window - 1;
-      const int row_base = ly * 112 + lx;
-      int total = (int)tile[row_base + mid] * sw[mid];
-      for (int k = 0; k < mid; ++k)
-        total += ((int)tile[row_base + k] + (int)tile[row_base + last - k]) * sw[k];
-      g = detect_gauss_scale(total, p.rcp8192);
-    } else {
-      g = detect_gauss_row_local(src + z * n + y * p.w, sw, x, p.w, p.window, p.rcp8192);
+      uint any = 0u;
+      const int rb = ly * 32;
+      for (int k = 0; k < 32; ++k) any |= (uint)s_rnz[rb + k];
+      row_nz = any != 0u;
     }
-    const int i = y * p.w + x;
-    if (p.mode == 0) {
-      out[z * n + i] = (uchar)g;
-    } else {
-      const int s = aux[z * n + i];
-      const int amplified = adr_mini((s * g + 2) >> 2, 255);
-      out[z * n + i] = (uchar)((s + amplified + 1) >> 1);
+    for (int q = 0; q < 4; ++q) {
+      const int off = q * 32 + lx;
+      const int x = gx0 + off;
+      if (x >= p.w) continue;
+      int g;
+      if (tiled) {
+        if (!row_nz) {
+          g = 0;
+        } else {
+          const int row_base = ly * 176 + off;
+          int total = (int)tile[row_base + mid] * sw[mid];
+          for (int k = 0; k < mid; ++k)
+            total += ((int)tile[row_base + k] + (int)tile[row_base + last - k]) * sw[k];
+          g = detect_gauss_scale(total, p.rcp8192);
+        }
+      } else {
+        g = detect_gauss_row_local(src + z * n + y * p.w, sw, x, p.w, p.window, p.rcp8192);
+      }
+      const int i = y * p.w + x;
+      if (p.mode == 0) {
+        out[z * n + i] = (uchar)g;
+      } else {
+        const int s = aux[z * n + i];
+        const int amplified = adr_mini((s * g + 2) >> 2, 255);
+        out[z * n + i] = (uchar)((s + amplified + 1) >> 1);
+      }
     }
     return;
   }
   const int vector_end = p.w / 8 * 8;
-  int result = p.mode == 2 ? 255 : 0;
-  const int i = y * p.w + x;
+  int res[4];
+  for (int q = 0; q < 4; ++q) res[q] = p.mode == 2 ? 255 : 0;
   if (!tiled) BARRIER;
   for (int c = 0; c < p.nchan; ++c) {
     if (tiled) {
       GLOBAL const uchar* srow = src + c * n + sy * p.w;
-      for (int col = lx; col < tile_w; col += 64) tile[ly * 112 + col] = srow[adr_clampi(gx0 + col - radius, 0, p.w - 1)];
+      uint nz = 0u;
+      for (int col = lx; col < tile_w; col += 32) {
+        const uchar v = srow[adr_clampi(gx0 + col - radius, 0, p.w - 1)];
+        tile[ly * 176 + col] = v;
+        nz |= (uint)v;
+      }
+      s_rnz[lid] = (uchar)(nz != 0u);
       BARRIER;
     }
-    if (x < p.w && y < p.h) {
-      int g;
+    if (y < p.h) {
+      int row_nz = 1;
       if (tiled) {
-        const int mid = p.window >> 1, last = p.window - 1;
-        const int row_base = ly * 112 + lx;
-        int total = (int)tile[row_base + mid] * sw[mid];
-        for (int k = 0; k < mid; ++k)
-          total += ((int)tile[row_base + k] + (int)tile[row_base + last - k]) * sw[k];
-        g = detect_gauss_scale(total, p.rcp8192);
-      } else {
-        g = detect_gauss_row_local(src + c * n + y * p.w, sw, x, p.w, p.window, p.rcp8192);
+        uint any = 0u;
+        const int rb = ly * 32;
+        for (int k = 0; k < 32; ++k) any |= (uint)s_rnz[rb + k];
+        row_nz = any != 0u;
       }
-      const int v = detect_add_scaled(aux[c * n + i], g, p.scale, x, vector_end);
-      if (p.mode == 2) {
-        result = adr_mini(result, detect_remap(v, p.in_low, p.span, p.out_low, p.coarse, p.fractional));
-        out2[c * n + i] = (uchar)(v >= 64 ? 255 : 0);
-      } else {
-        result = adr_maxi(result, v >= 64 ? 255 : 0);
+      for (int q = 0; q < 4; ++q) {
+        const int off = q * 32 + lx;
+        const int x = gx0 + off;
+        if (x >= p.w) continue;
+        int g;
+        if (tiled) {
+          if (!row_nz) {
+            g = 0;
+          } else {
+            const int row_base = ly * 176 + off;
+            int total = (int)tile[row_base + mid] * sw[mid];
+            for (int k = 0; k < mid; ++k)
+              total += ((int)tile[row_base + k] + (int)tile[row_base + last - k]) * sw[k];
+            g = detect_gauss_scale(total, p.rcp8192);
+          }
+        } else {
+          g = detect_gauss_row_local(src + c * n + y * p.w, sw, x, p.w, p.window, p.rcp8192);
+        }
+        const int i = y * p.w + x;
+        const int v = g ? detect_add_scaled(aux[c * n + i], g, p.scale, x, vector_end) : (int)aux[c * n + i];
+        if (p.mode == 2) {
+          res[q] = adr_mini(res[q], detect_remap(v, p.in_low, p.span, p.out_low, p.coarse, p.fractional));
+          out2[c * n + i] = (uchar)(v >= 64 ? 255 : 0);
+        } else {
+          res[q] = adr_maxi(res[q], v >= 64 ? 255 : 0);
+        }
       }
     }
     if (tiled) BARRIER;
   }
-  if (x < p.w && y < p.h) out[i] = (uchar)result;
+  if (y < p.h) {
+    for (int q = 0; q < 4; ++q) {
+      const int x = gx0 + q * 32 + lx;
+      if (x < p.w) out[y * p.w + x] = (uchar)res[q];
+    }
+  }
 }
 
 /* remap_analysis_bytes with host endpoints. */

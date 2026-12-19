@@ -72,7 +72,7 @@ void gauss_h(Device& device, const Tensor& tmp, const Tensor* aux, Tensor& out, 
   DetectGaussParams p{h, w, window, nchan, mode, r.in_low, r.span, r.out_low, r.coarse, r.fractional, scale,
                       rcpss_table().rcp8192};
   Tensor weights = gauss_weights(device, window);
-  device.launch("detect_gauss_h", Dim3{w, h, mode <= 1 ? nchan : 1}, Dim3{64, 4, 1},
+  device.launch("detect_gauss_h", Dim3{(w + 3) / 4, h, mode <= 1 ? nchan : 1}, Dim3{32, 8, 1},
                 {tmp.b(), weights.b(), aux ? aux->b() : tmp.b(), out.b(), out2 ? out2->b() : out.b()}, p);
 }
 

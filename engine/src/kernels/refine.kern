@@ -228,7 +228,7 @@ KERNEL void refine_blocks(GLOBAL const uint* current, GLOBAL const uint* referen
   LOCAL int s_dy[44];
   LOCAL int s_uk[44];
   LOCAL int s_uc[44];
-  LOCAL int s_nu[1];
+  LOCAL int s_nu[3];
   LOCAL uint s_cur[144];
   LOCAL uchar s_pix[144];
   const int t = LID_X, threads = LSIZE_X;
@@ -242,7 +242,7 @@ KERNEL void refine_blocks(GLOBAL const uint* current, GLOBAL const uint* referen
     const int lo0 = -px * units, lo1 = -py * units;
     const int hi0 = (w - ew - px) * units, hi1 = (h - eh - py) * units;
 
-    /* Phase 1: neighbours and rays, one task per 16-thread slice. */
+    /* Phase 1a: 3x3 neighbours decide main_branch before casting only the needed rays. */
     if (t < 9) {
       const int j = t, dx = j % 3 - 1, dy = j / 3 - 1;
       int nx = cx + dx, ny = cy + dy;
@@ -265,13 +265,6 @@ KERNEL void refine_blocks(GLOBAL const uint* current, GLOBAL const uint* referen
       s_inside[j] = in;
       s_weight[j] = (nx == cx && ny == cy ? 10 : 9) * ((int)confidence[ny * gw + nx] / 10);
       s_good[j] = good | (good2 << 1);
-    } else if (t >= 16 && t < 25) {
-      s_ray[t - 16] = refine_ray(confidence, cx, cy, gw, gh, t - 16, 235);
-    } else if (t >= 32 && t < 41) {
-      /* No coarse level: rays stop at the level threshold. */
-      if (!p.has_coarse) s_ray2[t - 32] = refine_ray(confidence, cx, cy, gw, gh, t - 32, p.threshold);
-    } else if (t >= 48 && t < 57) {
-      if (p.level >= 5 && both) s_clean[t - 48] = refine_ray(classes, cx, cy, gw, gh, t - 48, -1);
     }
     BARRIER;
 
@@ -283,6 +276,15 @@ KERNEL void refine_blocks(GLOBAL const uint* current, GLOBAL const uint* referen
     const int main_branch = good_count - (p.mode == 2 && any_good == 0 ? 1 : 0) > 0;
     const int fallback_count = (p.level < 5 || !both) ? 0 : (p.has_coarse ? 16 : 10);
     const int candidates = main_branch ? (p.has_coarse ? 22 : 11) : fallback_count;
+
+    /* Phase 1b: cast only the rays required by the taken branch. */
+    if (main_branch) {
+      if (t < 9) s_ray[t] = refine_ray(confidence, cx, cy, gw, gh, t, 235);
+    } else {
+      if (t < 9 && !p.has_coarse) s_ray2[t] = refine_ray(confidence, cx, cy, gw, gh, t, p.threshold);
+      else if (t >= 16 && t < 25 && p.level >= 5 && both) s_clean[t - 16] = refine_ray(classes, cx, cy, gw, gh, t - 16, -1);
+    }
+    BARRIER;
 
     /* Phase 2: candidates per (reference k, axis). */
     if (t < 4) {
@@ -388,7 +390,30 @@ KERNEL void refine_blocks(GLOBAL const uint* current, GLOBAL const uint* referen
       }
       s_dup[k * 22 + c] = dup;
     }
-    if (main_branch && block <= 4) {
+    BARRIER;
+    if (main_branch && t == 0) {
+      int nu = 0;
+      for (int k = 0; k < 2; ++k) {
+        int nk = 0;
+        if (k ? p.valid1 : p.valid0) {
+          for (int c = 0; c < candidates; ++c)
+            if (s_dup[k * 22 + c] < 0) ++nk;
+          if (nk > 1) {
+            for (int c = 0; c < candidates; ++c) {
+              if (s_dup[k * 22 + c] < 0) {
+                s_uk[nu] = k;
+                s_uc[nu] = c;
+                ++nu;
+              }
+            }
+          }
+        }
+        s_nu[1 + k] = nk;
+      }
+      s_nu[0] = nu;
+    }
+    BARRIER;
+    if (main_branch && block <= 4 && s_nu[0] > 0) {
       const int b2 = block * block;
       const int total_p = 9 * b2;
       for (int i = t; i < total_p; i += threads) {
@@ -402,25 +427,10 @@ KERNEL void refine_blocks(GLOBAL const uint* current, GLOBAL const uint* referen
           s_pix[i] = pixel[pi];
         }
       }
+      BARRIER;
     }
-    BARRIER;
-    if (main_branch && t == 0) {
-      int nu = 0;
-      for (int k = 0; k < 2; ++k) {
-        if (!(k ? p.valid1 : p.valid0)) continue;
-        for (int c = 0; c < candidates; ++c) {
-          if (s_dup[k * 22 + c] < 0) {
-            s_uk[nu] = k;
-            s_uc[nu] = c;
-            ++nu;
-          }
-        }
-      }
-      s_nu[0] = nu;
-    }
-    BARRIER;
 
-    /* Phase 3: candidate costs (compacted over unique valid candidates). */
+    /* Phase 3: candidate costs (compacted over unique valid candidates with >1 choice). */
     if (main_branch) {
       const int items = s_nu[0] * 9;
       const int b2 = block * block;
@@ -495,6 +505,18 @@ KERNEL void refine_blocks(GLOBAL const uint* current, GLOBAL const uint* referen
         if (k ? p.valid1 : p.valid0) {
           if (s_dup[k * 22 + c] >= 0) {
             s_cost[k * 22 + c] = REFINE_INT_MAX;
+          } else if (s_nu[1 + k] == 1) {
+            const int dx = s_dx[k * 22 + c], dy = s_dy[k * 22 + c];
+            int any_ok = 0;
+            for (int j = 0; j < 9; ++j) {
+              const int sx = s_nb[j * 2], sy = s_nb[j * 2 + 1], tx = sx + dx, ty = sy + dy;
+              const int nw = adr_mini(block, w - sx), nh = adr_mini(block, h - sy);
+              if (s_inside[j] && tx >= 0 && ty >= 0 && tx + nw <= w && ty + nh <= h) {
+                any_ok = 1;
+                break;
+              }
+            }
+            s_cost[k * 22 + c] = any_ok ? 0 : REFINE_INT_MAX;
           } else {
             int total = 0, n = 0;
             for (int j = 0; j < 9; ++j) {

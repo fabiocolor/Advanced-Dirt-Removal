@@ -55,10 +55,17 @@ Prepared prepare_float(Device& device, const Buffer& rgb, int h, int w, int in_s
   PrepareParams p{h, w, flip ? 1 : 0, in_stride_floats, rgb_mode ? 1 : 0, hdr ? 1 : 0};
   Tensor table = hdr ? hdr_curve_device(device, false) : out.planes;
   Tensor table_bytes = hdr && rgb_mode ? hdr_curve_device(device, true) : out.planes;
-  device.launch("prepare_float", grid2(w, h), kGroup2,
-                {&rgb, features ? feat.b() : out.planes.b(), out.planes.b(), packed0.b(),
-                 rgb_mode ? out.rgb_planes.b() : out.planes.b(), table.b(), table_bytes.b()},
-                p);
+  if ((w & 3) == 0) {
+    device.launch("prepare_float_4", grid2(w / 4, h), kGroup2,
+                  {&rgb, features ? feat.b() : out.planes.b(), out.planes.b(), packed0.b(),
+                   rgb_mode ? out.rgb_planes.b() : out.planes.b(), table.b(), table_bytes.b()},
+                  p);
+  } else {
+    device.launch("prepare_float", grid2(w, h), kGroup2,
+                  {&rgb, features ? feat.b() : out.planes.b(), out.planes.b(), packed0.b(),
+                   rgb_mode ? out.rgb_planes.b() : out.planes.b(), table.b(), table_bytes.b()},
+                  p);
+  }
   if (features) *features = feat;
   out.packed.push_back(packed0);
   out.half_luma = empty(device, DType::u8, {2 * h, 2 * w});
