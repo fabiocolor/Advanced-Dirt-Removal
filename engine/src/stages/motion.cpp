@@ -224,9 +224,14 @@ Tensor global_mode(Device& device, const Tensor& vectors, int qx, int qy, Tensor
     const int gh = vectors.dim(0), gw = vectors.dim(1);
     *rows = empty(device, DType::i16, {gh, 2});
     *count = empty(device, DType::i32, {1});
-    MotionGridParams rp{gh, gw};
-    device.launch("motion_row_candidates", grid1(size_t(gh) * 64), Dim3{64, 1, 1}, {vectors.b(), rows->b()}, rp);
-    p.gh = 1;  // reset retest_count[0] = 0; p.gw == 0 skips inline row loop
+    if (gh > 20) {
+      MotionGridParams rp{gh, gw};
+      device.launch("motion_row_candidates", grid1(size_t(gh) * 64), Dim3{64, 1, 1}, {vectors.b(), rows->b()}, rp);
+      p.gh = 1;  // reset retest_count[0] = 0; p.gw == 0 skips inline row loop
+    } else {
+      p.gh = gh;
+      p.gw = gw;
+    }
   }
   device.launch("motion_global_mode", grid1(kGroupThreads), kGroup1,
                 {vectors.b(), out.b(), rows ? rows->b() : out.b(), count ? count->b() : out.b()}, p);
@@ -242,7 +247,7 @@ struct Regularized {
 Regularized regularize(Device& device, const Tensor& current, const Tensor& reference, const Tensor& prior,
                        const Tensor& block_error, const Tensor& global_vector, const Tensor& rows,
                        const Tensor& count, const Tensor& penalty, const Tensor& texture, int scale, float repair_amount,
-                       int blend_amount) {
+                       int blend_amount, bool exact_error_bound = true) {
   const int h = current.dim(0), w = current.dim(1), gh = (h + 7) / 8, gw = (w + 7) / 8;
   require(prior.dim(0) == gh && prior.dim(1) == gw, "motion: regularization grid mismatch");
   Regularized out;
@@ -250,8 +255,9 @@ Regularized regularize(Device& device, const Tensor& current, const Tensor& refe
   out.retested = empty(device, DType::u8, {gh, gw});
   out.vectors = empty(device, DType::i16, {gh, gw, 2});
   Tensor list = empty(device, DType::i32, {gh * gw});
-  MotionRegularizeParams p{h, w, gh, gw, scale, 40, 20, 2, penalty.dim(0) + penalty.dim(1), repair_amount, 8, 32};
-  device.launch("motion_regularize", grid1(size_t(grid_size(gh * gw, 32)) * kGroupThreads), kGroup1,
+  MotionRegularizeParams p{h, w, gh, gw, scale, 40, 20, 2, penalty.dim(0) + penalty.dim(1), repair_amount,
+                           exact_error_bound ? 1 : 0, 32};
+  device.launch("motion_regularize", grid1(size_t(gh) * gw), Dim3{64, 1, 1},
           {current.b(), reference.b(), prior.b(), block_error.b(), global_vector.b(), rows.b(), texture.b(),
            out.selected.b(), out.retested.b(), out.vectors.b(), list.b(), count.b()},
           p);
@@ -487,7 +493,7 @@ std::vector<PairMotion> estimate_pairs_batch(Device& device, const Prepared& cur
                               2,
                               int(packed_tables[index].dim(0) + packed_tables[index].dim(1)),
                               config.regularization[index],
-                              8,
+                              1,
                               32};
     std::vector<Tensor> reg_sel(n), reg_ret(n), reg_vec(n), reg_list(n);
     for (size_t i = 0; i < n; ++i) {
@@ -495,7 +501,7 @@ std::vector<PairMotion> estimate_pairs_batch(Device& device, const Prepared& cur
       reg_ret[i] = empty(device, DType::u8, {gh, gw});
       reg_vec[i] = empty(device, DType::i16, {gh, gw, 2});
       reg_list[i] = empty(device, DType::i32, {gh * gw});
-      device.launch("motion_regularize", grid1(size_t(grid_size(gh * gw, 32)) * kGroupThreads), kGroup1,
+      device.launch("motion_regularize", grid1(size_t(gh) * gw), Dim3{64, 1, 1},
                     {a.b(), references[i]->packed[level].b(), searches[i].vectors.b(), searches[i].error.b(),
                      globals[i].b(), rows[i].b(), shared_tex.b(), reg_sel[i].b(), reg_ret[i].b(), reg_vec[i].b(),
                      reg_list[i].b(), counts[i].b()},
@@ -662,7 +668,7 @@ std::vector<Tensor> debug_regularize(Device& device, const std::vector<Tensor>& 
   Tensor rows, count;
   global_mode(device, in.at(2), 2, 2, &rows, &count);
   Regularized r = regularize(device, in.at(0), in.at(1), in.at(2), in.at(3), in.at(4), rows, count, in.at(5),
-                             packed_texture(device, in.at(0)), int(s.at(0)), float(s.at(1)), int(s.at(2)));
+                             packed_texture(device, in.at(0)), int(s.at(0)), float(s.at(1)), int(s.at(2)), false);
   return {r.vectors, r.retested, r.selected};
 }
 
