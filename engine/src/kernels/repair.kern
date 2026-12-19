@@ -418,7 +418,7 @@ KERNEL void repair_finish_codes_fused(GLOBAL const float* features, GLOBAL const
   LOCAL float s_v[3 * 20 * 16];
   LOCAL ushort s_rc[3 * 18 * 18];
   LOCAL ushort s_oc[3 * 18 * 18];
-  LOCAL int s_rsum[3 * 256];
+  LOCAL uint s_orig[18 * 54];
   const int lx = LID_X, ly = LID_Y, lid = ly * 16 + lx;
   const int gx0 = GROUP_X * 16, gy0 = GROUP_Y * 16;
   const int n = p.h * p.w;
@@ -474,14 +474,30 @@ KERNEL void repair_finish_codes_fused(GLOBAL const float* features, GLOBAL const
     s_rc[1 * 324 + co] = (ushort)repair_code(g, p.hdr, table);
     s_rc[2 * 324 + co] = (ushort)repair_code(b, p.hdr, table);
   }
-  for (int k = lid; k < 324; k += 256) {
-    const int ty = k / 18, tx = k - ty * 18;
-    const int osx = adr_clampi(gx0 + tx - 1, 0, p.w - 1);
-    const int osy = adr_clampi(gy0 + ty - 1, 0, p.h - 1);
-    const int top3 = ((p.h - 1 - osy) * p.w + osx) * 3;
-    s_oc[0 * 324 + k] = (ushort)repair_code(original[top3 + 0], p.hdr, table);
-    s_oc[1 * 324 + k] = (ushort)repair_code(original[top3 + 1], p.hdr, table);
-    s_oc[2 * 324 + k] = (ushort)repair_code(original[top3 + 2], p.hdr, table);
+  const int interior_x = (gx0 >= 1 && gx0 + 16 < p.w);
+  if (interior_x) {
+    GLOBAL const uint* orig_u = (GLOBAL const uint*)original;
+    for (int k = lid; k < 18 * 54; k += 256) {
+      const int ty = k / 54, f = k - ty * 54;
+      const int osy = adr_clampi(gy0 + ty - 1, 0, p.h - 1);
+      s_orig[k] = orig_u[((p.h - 1 - osy) * p.w + (gx0 - 1)) * 3 + f];
+    }
+    BARRIER;
+    for (int k = lid; k < 324; k += 256) {
+      s_oc[0 * 324 + k] = (ushort)repair_code(adr_as_float(s_orig[k * 3 + 0]), p.hdr, table);
+      s_oc[1 * 324 + k] = (ushort)repair_code(adr_as_float(s_orig[k * 3 + 1]), p.hdr, table);
+      s_oc[2 * 324 + k] = (ushort)repair_code(adr_as_float(s_orig[k * 3 + 2]), p.hdr, table);
+    }
+  } else {
+    for (int k = lid; k < 324; k += 256) {
+      const int ty = k / 18, tx = k - ty * 18;
+      const int osx = adr_clampi(gx0 + tx - 1, 0, p.w - 1);
+      const int osy = adr_clampi(gy0 + ty - 1, 0, p.h - 1);
+      const int top3 = ((p.h - 1 - osy) * p.w + osx) * 3;
+      s_oc[0 * 324 + k] = (ushort)repair_code(original[top3 + 0], p.hdr, table);
+      s_oc[1 * 324 + k] = (ushort)repair_code(original[top3 + 1], p.hdr, table);
+      s_oc[2 * 324 + k] = (ushort)repair_code(original[top3 + 2], p.hdr, table);
+    }
   }
   BARRIER;
   const int x = gx0 + lx, y = gy0 + ly;
@@ -527,35 +543,15 @@ KERNEL void repair_finish_codes_fused(GLOBAL const float* features, GLOBAL const
       else contrib2 = contrib;
     }
   }
-  s_rsum[0 * 256 + lid] = contrib0;
-  s_rsum[1 * 256 + lid] = contrib1;
-  s_rsum[2 * 256 + lid] = contrib2;
+  s_orig[0 * 256 + lid] = (uint)contrib0;
+  s_orig[1 * 256 + lid] = (uint)contrib1;
+  s_orig[2 * 256 + lid] = (uint)contrib2;
   BARRIER;
-  if (lx < 8) {
-    s_rsum[0 * 256 + lid] += s_rsum[0 * 256 + lid + 8];
-    s_rsum[1 * 256 + lid] += s_rsum[1 * 256 + lid + 8];
-    s_rsum[2 * 256 + lid] += s_rsum[2 * 256 + lid + 8];
-  }
-  BARRIER;
-  if (lx < 4) {
-    s_rsum[0 * 256 + lid] += s_rsum[0 * 256 + lid + 4];
-    s_rsum[1 * 256 + lid] += s_rsum[1 * 256 + lid + 4];
-    s_rsum[2 * 256 + lid] += s_rsum[2 * 256 + lid + 4];
-  }
-  BARRIER;
-  if (lx < 2) {
-    s_rsum[0 * 256 + lid] += s_rsum[0 * 256 + lid + 2];
-    s_rsum[1 * 256 + lid] += s_rsum[1 * 256 + lid + 2];
-    s_rsum[2 * 256 + lid] += s_rsum[2 * 256 + lid + 2];
-  }
-  BARRIER;
-  if (lx == 0 && y < p.h) {
-    const int s0 = s_rsum[0 * 256 + lid] + s_rsum[0 * 256 + lid + 1];
-    const int s1 = s_rsum[1 * 256 + lid] + s_rsum[1 * 256 + lid + 1];
-    const int s2 = s_rsum[2 * 256 + lid] + s_rsum[2 * 256 + lid + 1];
-    if (s0) ATOMIC_ADD(&row_sums[0 * p.h + y], s0);
-    if (s1) ATOMIC_ADD(&row_sums[1 * p.h + y], s1);
-    if (s2) ATOMIC_ADD(&row_sums[2 * p.h + y], s2);
+  if (lx < 3 && y < p.h) {
+    const int base = lx * 256 + ly * 16;
+    int s = 0;
+    for (int k = 0; k < 16; ++k) s += (int)s_orig[base + k];
+    if (s) ATOMIC_ADD(&row_sums[lx * p.h + y], s);
   }
 }
 

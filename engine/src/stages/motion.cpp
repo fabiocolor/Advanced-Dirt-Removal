@@ -293,7 +293,7 @@ Regularized regularize(Device& device, const Tensor& current, const Tensor& refe
   profile_step(device, "  regularize kernel");
   // Retest search of the listed blocks, written in place into out.vectors.
   packed_search(device, current, reference, out.selected, penalty, texture, nullptr, scale, blend_amount, &list, &count,
-                &out.vectors);
+                &out.vectors, exact_error_bound ? &out.retested : nullptr);
   return out;
 }
 
@@ -420,7 +420,8 @@ PairMotion estimate_pair(Device& device, const Prepared& current, const Prepared
       const std::string tag = "B" + std::to_string(block) + " ";
       Search up = upsample(device, a, b, flow, block, 1, 1, 8, 52);
       profile_step(device, tag + "upsample");
-      if ((a.dim(1) & 3) == 0 && ((block == 8 && table.dim(0) == 9 && table.dim(1) == 9) ||
+      if ((a.dim(1) & 3) == 0 && ((block == 8 && ((table.dim(0) == 9 && table.dim(1) == 9) ||
+                                                  (table.dim(0) == 5 && table.dim(1) == 5))) ||
                                   (block == 4 && table.dim(0) == 5 && table.dim(1) == 5))) {
         MotionSearchParams p = search_params(a, table, block);
         p.scale = 1, p.blend_amount = 4, p.gated = 2, p.threshold = index - 1;
@@ -439,8 +440,9 @@ PairMotion estimate_pair(Device& device, const Prepared& current, const Prepared
                          search.vectors.b(), search.error.b()},
                         p);
         } else {
-          strip_layout(p, 9);
-          device.launch("motion_byte_search_8_9_list",
+          const int strip = table.dim(0) == 9 ? 9 : 5;
+          strip_layout(p, strip);
+          device.launch(strip == 9 ? "motion_byte_search_8_9_list" : "motion_byte_search_8_5_list",
                         grid1(size_t(grid_size(p.gh * p.gw, p.bpg)) * p.tpb * p.bpg), Dim3{p.tpb * p.bpg, 1, 1},
                         {a.b(), b.b(), up.vectors.b(), table.b(), active_list.b(), active_count.b(),
                          search.vectors.b(), search.error.b()},
@@ -570,7 +572,7 @@ std::vector<PairMotion> estimate_pairs_batch(Device& device, const Prepared& cur
 
     for (size_t i = 0; i < n; ++i) {
       packed_search(device, a, references[i]->packed[level], reg_sel[i], packed_tables[index], shared_tex, nullptr,
-                    scale, 4, &reg_list[i], &counts[i], &reg_vec[i]);
+                    scale, 4, &reg_list[i], &counts[i], &reg_vec[i], &reg_ret[i]);
     }
     device.barrier();
 
@@ -614,7 +616,8 @@ std::vector<PairMotion> estimate_pairs_batch(Device& device, const Prepared& cur
       }
       device.barrier();
     } else {
-      const bool use_list = (a.dim(1) & 3) == 0 && ((block == 8 && table.dim(0) == 9 && table.dim(1) == 9) ||
+      const bool use_list = (a.dim(1) & 3) == 0 && ((block == 8 && ((table.dim(0) == 9 && table.dim(1) == 9) ||
+                                                                     (table.dim(0) == 5 && table.dim(1) == 5))) ||
                                                     (block == 4 && table.dim(0) == 5 && table.dim(1) == 5));
       std::vector<Search> ups(n);
       std::vector<Tensor> active_lists(n), active_counts(n);
@@ -646,9 +649,11 @@ std::vector<PairMotion> estimate_pairs_batch(Device& device, const Prepared& cur
                           p);
           }
         } else {
-          strip_layout(p, 9);
+          const int strip = table.dim(0) == 9 ? 9 : 5;
+          strip_layout(p, strip);
+          const char* kname = strip == 9 ? "motion_byte_search_8_9_list" : "motion_byte_search_8_5_list";
           for (size_t i = 0; i < n; ++i) {
-            device.launch("motion_byte_search_8_9_list",
+            device.launch(kname,
                           grid1(size_t(grid_size(p.gh * p.gw, p.bpg)) * p.tpb * p.bpg), Dim3{p.tpb * p.bpg, 1, 1},
                           {a.b(), references[i]->half_luma.b(), ups[i].vectors.b(), table.b(), active_lists[i].b(),
                            active_counts[i].b(), searches[i].vectors.b(), searches[i].error.b()},
