@@ -413,6 +413,33 @@ KERNEL void refine_blocks(GLOBAL const uint* current, GLOBAL const uint* referen
       s_nu[0] = nu;
     }
     BARRIER;
+    if (main_branch && s_nu[0] == 0) {
+      /* Fast path: every valid reference has at most 1 unique candidate (c = 0). */
+      if (t < 2 && (t ? p.valid1 : p.valid0)) {
+        const int k = t;
+        GLOBAL short* output = k ? output1 : output0;
+        const int dx = s_dx[k * 22], dy = s_dy[k * 22];
+        int any_ok = 0;
+        for (int j = 0; j < 9; ++j) {
+          const int sx = s_nb[j * 2], sy = s_nb[j * 2 + 1], tx = sx + dx, ty = sy + dy;
+          const int nw = adr_mini(block, w - sx), nh = adr_mini(block, h - sy);
+          if (s_inside[j] && tx >= 0 && ty >= 0 && tx + nw <= w && ty + nh <= h) {
+            any_ok = 1;
+            break;
+          }
+        }
+        if (any_ok) {
+          output[cell * 2] = (short)s_cand[(k * 22) * 2];
+          output[cell * 2 + 1] = (short)s_cand[(k * 22) * 2 + 1];
+        } else {
+          GLOBAL const short* initial = k ? initial1 : initial0;
+          output[cell * 2] = initial[cell * 2];
+          output[cell * 2 + 1] = initial[cell * 2 + 1];
+        }
+      }
+      BARRIER;
+      continue;
+    }
     if (main_branch && block <= 4 && s_nu[0] > 0) {
       const int b2 = block * block;
       const int total_p = 9 * b2;

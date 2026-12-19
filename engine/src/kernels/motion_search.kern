@@ -81,7 +81,7 @@ DEVICE_FN int motion_packed_strip_##K(GLOBAL const uint* cur, GLOBAL const uint*
         const uint c = crow[xx];                                                                                           \
         for (int k = 0; k < K; ++k) acc[k] = adr_sad4_acc(c, r[k + xx], acc[k]);                                           \
       }                                                                                                                    \
-      if ((yy == 1 || yy == 3 || yy == 5) && bound < 0x3fffffff) {                                                         \
+      if (yy < 7 && bound < 0x3fffffff) {                                                         \
         int any_alive = 0;                                                                                                 \
         for (int k = 0; k < K; ++k) {                                                                                      \
           if ((live_mask & (1 << k)) && ((int)(adr_sad4_fold(acc[k]) >> 1) + pen[k]) <= bound) any_alive = 1;              \
@@ -793,7 +793,8 @@ DEVICE_FN int motion_byte_sad4(GLOBAL const uint* ref, int wpr, uint c0, uint c1
 }
 
 /* Helper: word-aligned 8x8 byte block SAD against reference at (rx, ry). */
-DEVICE_FN int motion_byte_sad8(GLOBAL const uint* cur, GLOBAL const uint* ref, int wpr, int x, int y, int rx, int ry) {
+DEVICE_FN int motion_byte_sad8_bb(GLOBAL const uint* cur, GLOBAL const uint* ref, int wpr, int x, int y, int rx, int ry,
+                                  int best) {
   const int o = (rx & 3) * 8, w0 = rx >> 2, cw0 = x >> 2;
   uint sum = 0u;
   for (int yy = 0; yy < 8; ++yy) {
@@ -803,6 +804,9 @@ DEVICE_FN int motion_byte_sad8(GLOBAL const uint* cur, GLOBAL const uint* ref, i
     const uint wd2 = o ? rr[2] : 0u;
     sum = adr_sad4_acc(cr[0], o ? (wd0 >> o) | (wd1 << (32 - o)) : wd0, sum);
     sum = adr_sad4_acc(cr[1], o ? (wd1 >> o) | (wd2 << (32 - o)) : wd1, sum);
+    if (yy == 3 || yy == 5) {
+      if ((int)adr_sad4_fold(sum) >= best) return best;
+    }
   }
   return (int)adr_sad4_fold(sum);
 }
@@ -949,7 +953,7 @@ KERNEL void motion_upsample_byte_8(GLOBAL const uint* current, GLOBAL const uint
     return;
   }
   const int wpr = p.w >> 2;
-  int best = motion_byte_sad8(current, reference, wpr, x, y, rx0, ry0);
+  int best = motion_byte_sad8_bb(current, reference, wpr, x, y, rx0, ry0, 0x3fffffff);
   int vx = cx0, vy = cy0;
   if (cx1r != cx0 || cy1r != cy0 || cx2r != cx0 || cy2r != cy0 || cx3r != cx0 || cy3r != cy0) {
     int dist = 0;
@@ -965,19 +969,19 @@ KERNEL void motion_upsample_byte_8(GLOBAL const uint* current, GLOBAL const uint
       const int rx4 = adr_clampi(x + ((adr_absi(wx) + 8) / 16) * adr_sign(wx), 0, p.w - 8);
       const int ry4 = adr_clampi(y + ((adr_absi(wy) + 8) / 16) * adr_sign(wy), 0, p.h - 8);
       if (rx1 != rx0 || ry1 != ry0) {
-        const int s = motion_byte_sad8(current, reference, wpr, x, y, rx1, ry1);
+        const int s = motion_byte_sad8_bb(current, reference, wpr, x, y, rx1, ry1, best);
         if (s < best) { best = s; vx = rx1 - x; vy = ry1 - y; }
       }
       if ((rx2 != rx0 || ry2 != ry0) && (rx2 != rx1 || ry2 != ry1)) {
-        const int s = motion_byte_sad8(current, reference, wpr, x, y, rx2, ry2);
+        const int s = motion_byte_sad8_bb(current, reference, wpr, x, y, rx2, ry2, best);
         if (s < best) { best = s; vx = rx2 - x; vy = ry2 - y; }
       }
       if ((rx3 != rx0 || ry3 != ry0) && (rx3 != rx1 || ry3 != ry1) && (rx3 != rx2 || ry3 != ry2)) {
-        const int s = motion_byte_sad8(current, reference, wpr, x, y, rx3, ry3);
+        const int s = motion_byte_sad8_bb(current, reference, wpr, x, y, rx3, ry3, best);
         if (s < best) { best = s; vx = rx3 - x; vy = ry3 - y; }
       }
       if ((rx4 != rx0 || ry4 != ry0) && (rx4 != rx1 || ry4 != ry1) && (rx4 != rx2 || ry4 != ry2) && (rx4 != rx3 || ry4 != ry3)) {
-        const int s = motion_byte_sad8(current, reference, wpr, x, y, rx4, ry4);
+        const int s = motion_byte_sad8_bb(current, reference, wpr, x, y, rx4, ry4, best);
         if (s < best) { best = s; vx = rx4 - x; vy = ry4 - y; }
       }
     }
