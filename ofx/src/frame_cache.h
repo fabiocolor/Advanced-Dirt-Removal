@@ -55,23 +55,28 @@ inline size_t defaultBudget(){
  return size_t(b);
 }
 
+// 64-bit row hash matching fingerprint(), so callers can hash cache-hot rows inline.
+inline uint64_t hashRow(const float* row,size_t perRow,int r){
+ const unsigned char*p=reinterpret_cast<const unsigned char*>(row);const size_t n=perRow*sizeof(float);
+ uint64_t h=0x9e3779b97f4a7c15ull^uint64_t(r);size_t k=0;
+ for(;k+8<=n;k+=8){uint64_t x;std::memcpy(&x,p+k,8);h^=x;h*=0xff51afd7ed558ccdull;h^=h>>29;}
+ for(;k<n;++k){h^=p[k];h*=0x100000001b3ull;}
+ return h;
+}
+inline uint64_t combineRows(const std::vector<uint64_t>&part,size_t totalFloats){
+ uint64_t h=0xcbf29ce484222325ull^uint64_t(totalFloats);
+ for(uint64_t x:part){h^=x+0x9e3779b97f4a7c15ull+(h<<6)+(h>>2);}
+ return h;
+}
 // 64-bit fingerprint of float samples, independent of thread count.
 template<class Parallel> uint64_t fingerprint(const std::vector<float>&v,int rows,Parallel parallel){
  if(v.empty()||rows<=0)return 0;
  const size_t perRow=v.size()/size_t(rows);
  std::vector<uint64_t> part(static_cast<size_t>(rows),0);
  parallel(rows,[&](int a,int b){
-  for(int r=a;r<b;++r){
-   const unsigned char*p=reinterpret_cast<const unsigned char*>(v.data()+size_t(r)*perRow);const size_t n=perRow*sizeof(float);
-   uint64_t h=0x9e3779b97f4a7c15ull^uint64_t(r);size_t k=0;
-   for(;k+8<=n;k+=8){uint64_t x;std::memcpy(&x,p+k,8);h^=x;h*=0xff51afd7ed558ccdull;h^=h>>29;}
-   for(;k<n;++k){h^=p[k];h*=0x100000001b3ull;}
-   part[size_t(r)]=h;
-  }
+  for(int r=a;r<b;++r)part[size_t(r)]=hashRow(v.data()+size_t(r)*perRow,perRow,r);
  });
- uint64_t h=0xcbf29ce484222325ull^uint64_t(v.size());
- for(uint64_t x:part){h^=x+0x9e3779b97f4a7c15ull+(h<<6)+(h>>2);}
- return h;
+ return combineRows(part,v.size());
 }
 
 class Cache {

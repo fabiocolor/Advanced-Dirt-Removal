@@ -17,6 +17,8 @@ int ADR_GPU_CALL setContext(void* p){selectedContext=p;return 0;}
 int ADR_GPU_CALL waitStream(void*){++waits;return selectedContext==hostContext?0:201;}
 int ADR_GPU_CALL download(void* dst,uint64_t src,size_t n){if(selectedContext!=hostContext)return 201;std::memcpy(dst,reinterpret_cast<void*>(uintptr_t(src)),n);return 0;}
 int ADR_GPU_CALL upload(uint64_t dst,const void* src,size_t n){if(selectedContext!=hostContext)return 201;if(++uploads==failUpload)return 999;std::memcpy(reinterpret_cast<void*>(uintptr_t(dst)),src,n);return 0;}
+int ADR_GPU_CALL downloadAsync(void* dst,uint64_t src,size_t n,void*){return download(dst,src,n);}
+int ADR_GPU_CALL uploadAsync(uint64_t dst,const void* src,size_t n,void*){return upload(dst,src,n);}
 struct Memory {std::vector<unsigned char> bytes;void* context=hostContext;unsigned type=0x10f0;};
 struct Queue {void* context=hostContext;std::vector<std::function<void()>> pending;int writes=0,failAt=0;};
 int ADR_GPU_CALL memoryInfo(void* p,unsigned key,size_t,void* dst,size_t*){auto& m=*static_cast<Memory*>(p);if(key==0x1100)*static_cast<unsigned*>(dst)=m.type;else if(key==0x1102)*static_cast<size_t*>(dst)=m.bytes.size();else if(key==0x1106)*static_cast<void**>(dst)=m.context;else return -30;return 0;}
@@ -27,7 +29,7 @@ int ADR_GPU_CALL write(void* p,void* memory,unsigned blocking,size_t offset,size
 template<class F>void rejects(F fn,const char* message){bool failed=false;try{fn();}catch(const std::exception&){failed=true;}require(failed,message);}
 }
 int main(){try{
- auto& cu=adr_host::cuda();cu.valid=true;cu.getContext=getContext;cu.setContext=setContext;cu.waitStream=waitStream;cu.download=download;cu.upload=upload;
+ auto& cu=adr_host::cuda();cu.valid=true;cu.getContext=getContext;cu.setContext=setContext;cu.waitStream=waitStream;cu.download=download;cu.upload=upload;cu.downloadAsync=downloadAsync;cu.uploadAsync=uploadAsync;cu.hostAlloc=nullptr;cu.hostFree=nullptr;
  auto& cl=adr_host::opencl();cl.valid=true;cl.memoryInfo=memoryInfo;cl.queueInfo=queueInfo;cl.read=read;cl.write=write;cl.finish=finish;
  for(auto backend:{adr_host::GpuBackend::Cuda,adr_host::GpuBackend::OpenCL})for(size_t stride:{size_t(40),size_t(37),size_t(21)}){
   selectedContext=hostContext;Memory src,dst;Queue queue;
@@ -61,7 +63,7 @@ int main(){try{
     if(stride!=21){rejects([&]{target->uploadRows(start,stride,rowBytes,rows);},"OpenCL dispatch failure propagates");require(queue.pending.empty(),"queued staging reads finish before exception");}
    }else{
     uploads=0;failUpload=2;const int before=waits;
-    if(stride!=21){rejects([&]{target->uploadRows(start,stride,rowBytes,rows);},"CUDA dispatch failure propagates");require(waits>=before+2,"CUDA failure completes previous copies");}
+    if(stride!=21){rejects([&]{target->uploadRows(start,stride,rowBytes,rows);},"CUDA dispatch failure propagates");require(waits>=before+1,"CUDA failure completes previous copies");}
     failUpload=0;
    }
   }

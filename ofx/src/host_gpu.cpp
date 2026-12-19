@@ -46,10 +46,12 @@ struct CudaApi {
  int(ADR_GPU_CALL* waitStream)(void*)=nullptr;
  int(ADR_GPU_CALL* download)(void*,uint64_t,size_t)=nullptr;
  int(ADR_GPU_CALL* upload)(uint64_t,const void*,size_t)=nullptr;
+ int(ADR_GPU_CALL* downloadAsync)(void*,uint64_t,size_t,void*)=nullptr;
+ int(ADR_GPU_CALL* uploadAsync)(uint64_t,const void*,size_t,void*)=nullptr;
  int(ADR_GPU_CALL* hostAlloc)(void**,size_t,unsigned)=nullptr;
  int(ADR_GPU_CALL* hostFree)(void*)=nullptr;
  bool valid;
- CudaApi(){valid=library.bind(getContext,"cuCtxGetCurrent");valid=library.bind(setContext,"cuCtxSetCurrent")&&valid;valid=library.bind(waitStream,"cuStreamSynchronize")&&valid;valid=library.bind(download,"cuMemcpyDtoH_v2")&&valid;valid=library.bind(upload,"cuMemcpyHtoD_v2")&&valid;library.bind(hostAlloc,"cuMemHostAlloc");library.bind(hostFree,"cuMemFreeHost");}
+ CudaApi(){valid=library.bind(getContext,"cuCtxGetCurrent");valid=library.bind(setContext,"cuCtxSetCurrent")&&valid;valid=library.bind(waitStream,"cuStreamSynchronize")&&valid;valid=library.bind(download,"cuMemcpyDtoH_v2")&&valid;valid=library.bind(upload,"cuMemcpyHtoD_v2")&&valid;library.bind(downloadAsync,"cuMemcpyDtoHAsync_v2");library.bind(uploadAsync,"cuMemcpyHtoDAsync_v2");library.bind(hostAlloc,"cuMemHostAlloc");library.bind(hostFree,"cuMemFreeHost");}
 };
 CudaApi& cuda(){static CudaApi api;return api;}
 struct OpenCLApi {
@@ -131,7 +133,7 @@ struct StagingPool {
  std::mutex lock;
  std::vector<StagingBuffer> entries;
  size_t totalBytes=0;
- static constexpr size_t kMaxPoolBytes=256u*1024u*1024u;
+ static constexpr size_t kMaxPoolBytes=768u*1024u*1024u;
  ~StagingPool() {
   for(auto& e:entries)freeBuf(e);
  }
@@ -192,6 +194,7 @@ class StagedImage final:public GpuImage {
  size_t bytes_;
  StagingBuffer pixels_;
  TrackBytes tracked_;
+ bool openclInOrder_=false;
 public:
  StagedImage(void* image,size_t bytes,bool download):backend_(current->backend),queue_(current->queue),image_(image),bytes_(bytes) {
   HostContextScope context;
@@ -202,12 +205,23 @@ public:
    checked(api.memoryInfo(image_,0x1106,sizeof(memoryContext),&memoryContext,nullptr),"OpenCL memory context");
    checked(api.queueInfo(queue_,0x1090,sizeof(queueContext),&queueContext,nullptr),"OpenCL queue context");
    if(type!=0x10f0||bytes>size||memoryContext!=queueContext)throw std::runtime_error("OpenCL host transport: invalid buffer size/type/context");
+   uint64_t qprops=0;
+   if(api.queueInfo(queue_,0x1093,sizeof(qprops),&qprops,nullptr)==0&&(qprops&1ull)==0)openclInOrder_=true;
   }
   pixels_=stagingPool().acquire(bytes,backend_==GpuBackend::Cuda);tracked_.assign(bytes);
   try{
    if(download){
-    if(backend_==GpuBackend::Cuda){checked(cuda().waitStream(queue_),"wait host CUDA producer");checked(cuda().download(pixels_.ptr,uint64_t(reinterpret_cast<uintptr_t>(image_)),bytes_),"CUDA image download");}
-    else {auto& api=opencl();checked(api.finish(queue_),"wait host OpenCL producer");checked(api.read(queue_,image_,1,0,bytes_,pixels_.ptr,0,nullptr,nullptr),"OpenCL image download");}
+    if(backend_==GpuBackend::Cuda){
+     auto& api=cuda();
+     if(queue_&&api.downloadAsync){
+      checked(api.downloadAsync(pixels_.ptr,uint64_t(reinterpret_cast<uintptr_t>(image_)),bytes_,queue_),"CUDA image download");
+      checked(api.waitStream(queue_),"complete CUDA image download");
+     }else{
+      checked(api.waitStream(queue_),"wait host CUDA producer");
+      checked(api.download(pixels_.ptr,uint64_t(reinterpret_cast<uintptr_t>(image_)),bytes_),"CUDA image download");
+     }
+    }
+    else {auto& api=opencl();if(!openclInOrder_)checked(api.finish(queue_),"wait host OpenCL producer");checked(api.read(queue_,image_,1,0,bytes_,pixels_.ptr,0,nullptr,nullptr),"OpenCL image download");}
    }
   }catch(...){stagingPool().release(pixels_);pixels_={};throw;}
  }
@@ -219,16 +233,26 @@ public:
   if(!rows||!rowBytes)return;
   if(start>bytes_||rowBytes>bytes_-start||(rows>1&&(stride<rowBytes||stride>(bytes_-start-rowBytes)/(rows-1))))throw std::runtime_error("GPU host transport: output window exceeds staging buffer");
   HostContextScope context;
-  if(backend_==GpuBackend::Cuda){auto& api=cuda();checked(api.waitStream(queue_),"wait host CUDA output");
+  if(backend_==GpuBackend::Cuda){auto& api=cuda();
    const auto base=uint64_t(reinterpret_cast<uintptr_t>(image_));
    // Full, unpadded frames use one copy. Partial windows never overwrite the
-   // surrounding host pixels or padding. Complete copies before returning.
-   try{
-    if(stride==rowBytes)checked(api.upload(base+start,pixels_.ptr+start,rowBytes*rows),"CUDA image upload");
-    else for(size_t y=0;y<rows;++y){const size_t offset=start+y*stride;checked(api.upload(base+offset,pixels_.ptr+offset,rowBytes),"CUDA image row upload");}
-    checked(api.waitStream(nullptr),"complete CUDA image upload");
-   }catch(...){api.waitStream(nullptr);throw;}
-  }else{auto& api=opencl();checked(api.finish(queue_),"wait host OpenCL output");
+   // surrounding host pixels or padding. Stream-scoped async copies avoid
+   // stalling unrelated host streams while staying ordered on queue_.
+   if(queue_&&api.uploadAsync){
+    try{
+     if(stride==rowBytes)checked(api.uploadAsync(base+start,pixels_.ptr+start,rowBytes*rows,queue_),"CUDA image upload");
+     else for(size_t y=0;y<rows;++y){const size_t offset=start+y*stride;checked(api.uploadAsync(base+offset,pixels_.ptr+offset,rowBytes,queue_),"CUDA image row upload");}
+     checked(api.waitStream(queue_),"complete CUDA image upload");
+    }catch(...){api.waitStream(queue_);throw;}
+   }else{
+    checked(api.waitStream(queue_),"wait host CUDA output");
+    try{
+     if(stride==rowBytes)checked(api.upload(base+start,pixels_.ptr+start,rowBytes*rows),"CUDA image upload");
+     else for(size_t y=0;y<rows;++y){const size_t offset=start+y*stride;checked(api.upload(base+offset,pixels_.ptr+offset,rowBytes),"CUDA image row upload");}
+     checked(api.waitStream(nullptr),"complete CUDA image upload");
+    }catch(...){api.waitStream(nullptr);throw;}
+   }
+  }else{auto& api=opencl();if(!openclInOrder_)checked(api.finish(queue_),"wait host OpenCL output");
    try{
     if(stride==rowBytes)checked(api.write(queue_,image_,0,start,rowBytes*rows,pixels_.ptr+start,0,nullptr,nullptr),"OpenCL image upload");
     else for(size_t y=0;y<rows;++y){const size_t offset=start+y*stride;checked(api.write(queue_,image_,0,offset,rowBytes,pixels_.ptr+offset,0,nullptr,nullptr),"OpenCL image row upload");}
