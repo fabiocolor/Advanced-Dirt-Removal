@@ -68,4 +68,12 @@ typedef struct {
   int base_low, base_high;
 } DetectContrastParams;
 
+typedef struct {
+  int h, w, count, nchan;
+  int cstride, c0;
+  int cls_block, cls_gw;
+  int b0, b1, b2, b3;
+  float third, fourth;
+} DetectCombineSparseParams;
+
 #endif

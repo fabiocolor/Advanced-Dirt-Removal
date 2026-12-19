@@ -11,6 +11,7 @@ namespace adr {
 
 struct MotionMasks {
   std::vector<Tensor> binary, confidence, classes, block_confidence;  // 9 levels each
+  std::vector<Tensor> active_list, active_counter;                    // 9 levels each
 };
 MotionMasks prepare_motion_masks(Device& device, const Tensor& mask, const Tensor& confidence);
 

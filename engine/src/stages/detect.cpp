@@ -323,19 +323,31 @@ FrameDetection detect_frame(Device& device, const Prepared& current, const std::
   const Tensor& image = rgb ? current.rgb_planes : current.planes;
   require(image.buf && image.dtype == DType::u8 && image.shape.size() == 3 && image.dim(2) == 3,
           rgb ? "detect_frame: RGB mode requires rgb_planes" : "detect_frame: planes (H,W,3) required");
-  const int h = image.dim(0), w = image.dim(1), nchan = rgb ? 3 : 1, n = h * w;
+  const int h = image.dim(0), w = image.dim(1), nchan = rgb ? 3 : 1;
   const std::vector<int64_t> shape = rgb ? std::vector<int64_t>{3, h, w} : std::vector<int64_t>{h, w};
   FrameDetection out;
   out.offsets = offsets;
-  std::vector<Tensor> refs;
-  for (size_t k = 0; k < references.size(); ++k) {
+  const int count = int(references.size());
+  const auto weights = controls.spread_weights(count);
+  out.combined.base = empty(device, DType::u8, shape);
+  out.combined.centered_residual = empty(device, DType::u8, shape);
+  out.combined.temporal_spread = empty(device, DType::u8, shape);
+  const Buffer* rbufs[4] = {image.b(), image.b(), image.b(), image.b()};
+  const Buffer* vbufs[4] = {image.b(), image.b(), image.b(), image.b()};
+  int bsz[4] = {2, 2, 2, 2};
+  for (int k = 0; k < count; ++k) {
     const Tensor& ref = rgb ? references[k]->rgb_planes : references[k]->planes;
     require(ref.buf && ref.shape == image.shape, "detect_frame: reference planes must match current");
-    refs.push_back(compensate_planes(device, ref, 3, 0, nchan, vectors[k], h, w));
+    rbufs[k] = ref.b();
+    vbufs[k] = vectors[k].b();
+    bsz[k] = vector_block(h, w, vectors[k]);
   }
-  const int count = int(refs.size());
-  const auto weights = controls.spread_weights(count);
-  out.combined = combine_planes(device, image, 3, 0, nchan, n, refs, weights.first, weights.second, shape);
+  DetectCombineSparseParams sp{h, w, count, nchan, 3, 0, 0, 0,
+                               bsz[0], bsz[1], bsz[2], bsz[3], weights.first, weights.second};
+  device.launch("detect_combine_compensated", Dim3{w, h, nchan}, kGroup2,
+                {image.b(), rbufs[0], rbufs[1], rbufs[2], rbufs[3], vbufs[0], vbufs[1], vbufs[2], vbufs[3],
+                 out.combined.base.b(), out.combined.centered_residual.b(), out.combined.temporal_spread.b()},
+                sp);
   out.noise = noise_planes(device, out.combined.base, image, 3, 0, nchan, h, w, count, controls);
   out.detection = refine_planes(device, out.combined.centered_residual, out.noise, h, w, nchan, controls);
   return out;

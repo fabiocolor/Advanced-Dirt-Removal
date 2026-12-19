@@ -156,12 +156,12 @@ void Sequence::advance() {
       history_[offset] = zeros(device_, DType::i16, history_[offset].shape);
       continue;
     }
-    Tensor seed = reduce_motion_vectors(device_, history_[offset]);
     const Tensor* noise = nullptr;
     if (offset == -2 || offset == 2) {
       auto it = means.find(offset == -2 ? -1 : 1);
       if (it != means.end()) noise = &it->second;
     }
+    Tensor seed = reduce_motion_vectors(device_, history_[offset]);
     profile().mark(device_, "other");
     PairMotion pair = estimate_pair(device_, frames_.at(frame).prepared, frames_.at(reference).prepared, seed, noise);
     profile().mark(device_, "motion");
@@ -247,8 +247,10 @@ Tensor Sequence::render(int frame) {
       reference_features.push_back(frames_.at(frame + k).features);
       refined_vectors.push_back(refined.at(k));
     }
+    const int finest_level = w_ >= 3000 ? 7 : 8;
     FloatRepair repair = repair_float_frame(device_, current.features, reference_features, refined_vectors, offsets,
-                                            detection, current.prepared, references, controls_);
+                                            detection, current.prepared, references, controls_,
+                                            &masks.classes[finest_level]);
     finish_rgb(device_, repair.output, current.original.buf, h_, w_, controls_, output.buf);
     profile().mark(device_, "repair");
     if (controls_.detail_guard) {

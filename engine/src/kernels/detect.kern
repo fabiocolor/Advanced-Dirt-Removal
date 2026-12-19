@@ -334,12 +334,15 @@ KERNEL void detect_gauss_v(GLOBAL const uchar* src, GLOBAL const int* weights, G
   BARRIER;
   if (x >= p.w) return;
   if (tiled) {
+    const int mid = p.window >> 1;
+    const int last = p.window - 1;
     for (int q = 0; q < 4; ++q) {
       const int y = gy0 + ly * 4 + q;
       if (y >= p.h) break;
-      int total = 0;
       const int base = ly * 4 + q;
-      for (int k = 0; k < p.window; ++k) total += (int)tile[(base + k) * 16 + lx] * sw[k];
+      int total = (int)tile[(base + mid) * 16 + lx] * sw[mid];
+      for (int k = 0; k < mid; ++k)
+        total += ((int)tile[(base + k) * 16 + lx] + (int)tile[(base + last - k) * 16 + lx]) * sw[k];
       out[z * n + y * p.w + x] = (uchar)detect_gauss_scale(total, p.rcp8192);
     }
   } else {
@@ -394,9 +397,11 @@ KERNEL void detect_gauss_h(GLOBAL const uchar* src, GLOBAL const int* weights, G
     if (x >= p.w || y >= p.h) return;
     int g;
     if (tiled) {
-      int total = 0;
+      const int mid = p.window >> 1, last = p.window - 1;
       const int row_base = ly * 112 + lx;
-      for (int k = 0; k < p.window; ++k) total += (int)tile[row_base + k] * sw[k];
+      int total = (int)tile[row_base + mid] * sw[mid];
+      for (int k = 0; k < mid; ++k)
+        total += ((int)tile[row_base + k] + (int)tile[row_base + last - k]) * sw[k];
       g = detect_gauss_scale(total, p.rcp8192);
     } else {
       g = detect_gauss_row_local(src + z * n + y * p.w, sw, x, p.w, p.window, p.rcp8192);
@@ -424,9 +429,11 @@ KERNEL void detect_gauss_h(GLOBAL const uchar* src, GLOBAL const int* weights, G
     if (x < p.w && y < p.h) {
       int g;
       if (tiled) {
-        int total = 0;
+        const int mid = p.window >> 1, last = p.window - 1;
         const int row_base = ly * 112 + lx;
-        for (int k = 0; k < p.window; ++k) total += (int)tile[row_base + k] * sw[k];
+        int total = (int)tile[row_base + mid] * sw[mid];
+        for (int k = 0; k < mid; ++k)
+          total += ((int)tile[row_base + k] + (int)tile[row_base + last - k]) * sw[k];
         g = detect_gauss_scale(total, p.rcp8192);
       } else {
         g = detect_gauss_row_local(src + c * n + y * p.w, sw, x, p.w, p.window, p.rcp8192);
@@ -685,6 +692,186 @@ KERNEL void detect_contrast_u16(GLOBAL const ushort* repaired, GLOBAL const usho
     const int sum16 = s_rsum[lid] + s_rsum[lid + 1];
     if (sum16) ATOMIC_ADD(&row_sums[z * p.h + y], sum16);
   }
+}
+
+/* Helper: exact compensate_analysis sample at (xx, yy) for channel c. */
+DEVICE_FN int detect_compensate_at(GLOBAL const uchar* image, GLOBAL const short* vectors, int h, int w, int block,
+                                   int cs, int c, int xx, int yy) {
+  const int vi = ((yy / block) * ((w + block - 1) / block) + xx / block) * 2;
+  const int x2 = xx * 2 + (int)vectors[vi], y2 = yy * 2 + (int)vectors[vi + 1];
+  const int x = x2 >> 1, y = y2 >> 1, fx = x2 & 1, fy = y2 & 1;
+  if (!(fx | fy)) {
+    const int cy = adr_clampi(y, 0, h - 1), cx = adr_clampi(x, 0, w - 1);
+    return (int)image[(cy * w + cx) * cs + c];
+  }
+  if (!fy) {
+    const int row = adr_clampi(y, 0, h - 1) * w;
+    const int a = (int)image[(row + adr_clampi(x - 1, 0, w - 1)) * cs + c];
+    const int b = (int)image[(row + adr_clampi(x, 0, w - 1)) * cs + c];
+    const int d = (int)image[(row + adr_clampi(x + 1, 0, w - 1)) * cs + c];
+    const int e = (int)image[(row + adr_clampi(x + 2, 0, w - 1)) * cs + c];
+    return adr_clampi(((-a + 5 * b + 5 * d - e) * 8 + 32) >> 6, 0, 255);
+  }
+  if (!fx) {
+    const int cx = adr_clampi(x, 0, w - 1);
+    const int a = (int)image[(adr_clampi(y - 1, 0, h - 1) * w + cx) * cs + c];
+    const int b = (int)image[(adr_clampi(y, 0, h - 1) * w + cx) * cs + c];
+    const int d = (int)image[(adr_clampi(y + 1, 0, h - 1) * w + cx) * cs + c];
+    const int e = (int)image[(adr_clampi(y + 2, 0, h - 1) * w + cx) * cs + c];
+    return adr_clampi(((-a + 5 * b + 5 * d - e) * 8 + 32) >> 6, 0, 255);
+  }
+  const int x0 = adr_clampi(x - 1, 0, w - 1), x1 = adr_clampi(x, 0, w - 1);
+  const int x2c = adr_clampi(x + 1, 0, w - 1), x3 = adr_clampi(x + 2, 0, w - 1);
+  int result = 0;
+  for (int j = 0; j < 4; ++j) {
+    const int wy = (j == 0 || j == 3) ? -1 : 5;
+    const int row = adr_clampi(y + j - 1, 0, h - 1) * w;
+    const int rsum = -(int)image[(row + x0) * cs + c] + 5 * (int)image[(row + x1) * cs + c] +
+                     5 * (int)image[(row + x2c) * cs + c] - (int)image[(row + x3) * cs + c];
+    result += rsum * wy;
+  }
+  return adr_clampi((result + 32) >> 6, 0, 255);
+}
+
+/* Sparse re-compensation and temporal combine after motion refinement.
+ * Pixels whose block was not refined (classes == 0) copy detection's exact result. */
+KERNEL void detect_combine_sparse(GLOBAL const uchar* current, GLOBAL const uchar* r0, GLOBAL const uchar* r1,
+                                  GLOBAL const uchar* r2, GLOBAL const uchar* r3, GLOBAL const short* v0,
+                                  GLOBAL const short* v1, GLOBAL const short* v2, GLOBAL const short* v3,
+                                  GLOBAL const uchar* classes, GLOBAL const uchar* detect_residual,
+                                  GLOBAL const uchar* detect_spread, GLOBAL uchar* residual_out,
+                                  GLOBAL uchar* spread_out, PARAMS(DetectCombineSparseParams) KARGS) {
+  const int xx = GID_X, yy = GID_Y, z = GID_Z;
+  if (xx >= p.w || yy >= p.h || z >= p.nchan) return;
+  const int n = p.h * p.w, i = yy * p.w + xx, k = z * n + i;
+  if (classes[(yy / p.cls_block) * p.cls_gw + (xx / p.cls_block)] == 0) {
+    residual_out[k] = detect_residual[k];
+    spread_out[k] = detect_spread[k];
+    return;
+  }
+  const int c = p.c0 + z;
+  const int t = (int)current[i * p.cstride + c];
+  int cnt = p.count;
+  int s[4];
+  if (cnt == 0) {
+    s[0] = t;
+    s[1] = t;
+    cnt = 2;
+  } else if (cnt == 1) {
+    s[0] = detect_compensate_at(r0, v0, p.h, p.w, p.b0, p.cstride, c, xx, yy);
+    s[1] = s[0];
+    cnt = 2;
+  } else {
+    s[0] = detect_compensate_at(r0, v0, p.h, p.w, p.b0, p.cstride, c, xx, yy);
+    s[1] = detect_compensate_at(r1, v1, p.h, p.w, p.b1, p.cstride, c, xx, yy);
+    s[2] = cnt > 2 ? detect_compensate_at(r2, v2, p.h, p.w, p.b2, p.cstride, c, xx, yy) : 0;
+    s[3] = cnt > 3 ? detect_compensate_at(r3, v3, p.h, p.w, p.b3, p.cstride, c, xx, yy) : 0;
+  }
+  int pairs[10];
+  int npairs;
+  if (cnt == 2) {
+    npairs = 1;
+    pairs[0] = 0; pairs[1] = 1;
+  } else if (cnt == 3) {
+    npairs = 3;
+    pairs[0] = 0; pairs[1] = 1; pairs[2] = 1; pairs[3] = 2; pairs[4] = 0; pairs[5] = 1;
+  } else {
+    npairs = 5;
+    pairs[0] = 0; pairs[1] = 1; pairs[2] = 2; pairs[3] = 3; pairs[4] = 0;
+    pairs[5] = 2; pairs[6] = 1; pairs[7] = 3; pairs[8] = 1; pairs[9] = 2;
+  }
+  for (int q = 0; q < npairs; ++q) {
+    const int l = pairs[2 * q], r = pairs[2 * q + 1];
+    const int a = s[l], b = s[r];
+    if (adr_absi(t - b) < adr_absi(t - a)) {
+      s[l] = b;
+      s[r] = a;
+    }
+  }
+  int d[4];
+  for (int q = 0; q < cnt; ++q) d[q] = adr_absi(t - s[q]);
+  const int radius = adr_maxi(d[0] + 1, d[1] + 3);
+  int total = 0, numerator = 0;
+  for (int q = 0; q < cnt; ++q) {
+    const int wq = adr_maxi(radius - d[q], 0);
+    total += wq;
+    numerator += wq * s[q];
+  }
+  numerator += total / 2;
+  const int base = numerator / total;
+  residual_out[k] = (uchar)adr_clampi(t - base + 128, 0, 255);
+  float spread = (float)adr_absi(s[0] - s[1]);
+  if (cnt >= 3) spread = spread + (float)adr_absi(s[0] - s[2]) * p.third;
+  if (cnt == 4) spread = spread + (float)adr_absi(s[0] - s[3]) * p.fourth;
+  spread_out[k] = (uchar)(((int)spread) & 255);
+}
+
+/* Fused reference compensation + temporal combine for detect_frame.
+ * Eliminates up to four intermediate full-frame compensated byte planes. */
+KERNEL void detect_combine_compensated(GLOBAL const uchar* current, GLOBAL const uchar* r0, GLOBAL const uchar* r1,
+                                       GLOBAL const uchar* r2, GLOBAL const uchar* r3, GLOBAL const short* v0,
+                                       GLOBAL const short* v1, GLOBAL const short* v2, GLOBAL const short* v3,
+                                       GLOBAL uchar* base_out, GLOBAL uchar* residual_out, GLOBAL uchar* spread_out,
+                                       PARAMS(DetectCombineSparseParams) KARGS) {
+  const int xx = GID_X, yy = GID_Y, z = GID_Z;
+  if (xx >= p.w || yy >= p.h || z >= p.nchan) return;
+  const int n = p.h * p.w, i = yy * p.w + xx, k = z * n + i;
+  const int c = p.c0 + z;
+  const int t = (int)current[i * p.cstride + c];
+  int cnt = p.count;
+  int s[4];
+  if (cnt == 0) {
+    s[0] = t;
+    s[1] = t;
+    cnt = 2;
+  } else if (cnt == 1) {
+    s[0] = detect_compensate_at(r0, v0, p.h, p.w, p.b0, p.cstride, c, xx, yy);
+    s[1] = s[0];
+    cnt = 2;
+  } else {
+    s[0] = detect_compensate_at(r0, v0, p.h, p.w, p.b0, p.cstride, c, xx, yy);
+    s[1] = detect_compensate_at(r1, v1, p.h, p.w, p.b1, p.cstride, c, xx, yy);
+    s[2] = cnt > 2 ? detect_compensate_at(r2, v2, p.h, p.w, p.b2, p.cstride, c, xx, yy) : 0;
+    s[3] = cnt > 3 ? detect_compensate_at(r3, v3, p.h, p.w, p.b3, p.cstride, c, xx, yy) : 0;
+  }
+  int pairs[10];
+  int npairs;
+  if (cnt == 2) {
+    npairs = 1;
+    pairs[0] = 0; pairs[1] = 1;
+  } else if (cnt == 3) {
+    npairs = 3;
+    pairs[0] = 0; pairs[1] = 1; pairs[2] = 1; pairs[3] = 2; pairs[4] = 0; pairs[5] = 1;
+  } else {
+    npairs = 5;
+    pairs[0] = 0; pairs[1] = 1; pairs[2] = 2; pairs[3] = 3; pairs[4] = 0;
+    pairs[5] = 2; pairs[6] = 1; pairs[7] = 3; pairs[8] = 1; pairs[9] = 2;
+  }
+  for (int q = 0; q < npairs; ++q) {
+    const int l = pairs[2 * q], r = pairs[2 * q + 1];
+    const int a = s[l], b = s[r];
+    if (adr_absi(t - b) < adr_absi(t - a)) {
+      s[l] = b;
+      s[r] = a;
+    }
+  }
+  int d[4];
+  for (int q = 0; q < cnt; ++q) d[q] = adr_absi(t - s[q]);
+  const int radius = adr_maxi(d[0] + 1, d[1] + 3);
+  int total = 0, numerator = 0;
+  for (int q = 0; q < cnt; ++q) {
+    const int wq = adr_maxi(radius - d[q], 0);
+    total += wq;
+    numerator += wq * s[q];
+  }
+  numerator += total / 2;
+  const int base = numerator / total;
+  base_out[k] = (uchar)base;
+  residual_out[k] = (uchar)adr_clampi(t - base + 128, 0, 255);
+  float spread = (float)adr_absi(s[0] - s[1]);
+  if (cnt >= 3) spread = spread + (float)adr_absi(s[0] - s[2]) * p.third;
+  if (cnt == 4) spread = spread + (float)adr_absi(s[0] - s[3]) * p.fourth;
+  spread_out[k] = (uchar)(((int)spread) & 255);
 }
 
 /* Reduce per-row sums into 3 channel totals (one 256-thread group per channel). */

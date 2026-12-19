@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 
+#include "kernels/params_detect.h"
 #include "kernels/params_repair.h"
 #include "stages/repair.h"
 
@@ -20,6 +22,9 @@ void repair_finish_blend(Device& device, const Tensor& features, const Tensor& v
                          const Buffer& output, int h, int w, const Tensor& bounds);
 void repair_finish_fused(Device& device, const Tensor& features, const Buffer& original, const Tensor* table,
                          const Buffer& output, int h, int w, const Controls& controls, const Tensor& bounds);
+void repair_finish_v3(Device& device, const Tensor& features, const Buffer& original, const Tensor* table,
+                      const Tensor& repair_mask, const Buffer& output, int h, int w, const Controls& controls,
+                      const Tensor& bounds);
 
 namespace {
 
@@ -45,7 +50,7 @@ FloatRepair repair_float_frame(Device& device, const Tensor& current_features,
                                const std::vector<Tensor>& reference_features, const std::vector<Tensor>& refined,
                                const std::vector<int>& reference_offsets, const FrameDetection& detection,
                                const Prepared& current, const std::vector<const Prepared*>& references,
-                               const Controls& controls) {
+                               const Controls& controls, const Tensor* refined_classes) {
   require(current_features.dtype == DType::f32 && current_features.shape.size() == 3 && current_features.dim(0) == 3,
           "repair_float_frame: expected three float32 feature planes");
   const int count = int(reference_offsets.size());
@@ -70,7 +75,58 @@ FloatRepair repair_float_frame(Device& device, const Tensor& current_features,
   const std::pair<float, float> weights = controls.spread_weights(count);
   FloatRepair out;
   Tensor spread;
-  if (controls.mode == 1) {
+  const bool can_sparse = refined_classes && refined_classes->buf && detection.combined.centered_residual.buf &&
+                          detection.combined.temporal_spread.buf && count > 0;
+  if (can_sparse) {
+    const int nchan = controls.mode == 1 ? 3 : 1;
+    const Tensor& cur_img = controls.mode == 1 ? current.rgb_planes : current.planes;
+    const int cls_block = refined_classes->dim(0) == (h + 1) / 2 ? 2 : 4;
+    const int cls_gw = refined_classes->dim(1);
+    const Buffer* rbufs[4];
+    const Buffer* vbufs[4];
+    int bsz[4] = {2, 2, 2, 2};
+    for (int i = 0; i < 4; ++i) {
+      if (i < count) {
+        const int k = combine_order[i];
+        const Tensor& rimg = controls.mode == 1 ? references[k]->rgb_planes : references[k]->planes;
+        rbufs[i] = rimg.b();
+        vbufs[i] = refined[k].b();
+        bsz[i] = repair_vector_block(h, w, refined[k]);
+      } else {
+        rbufs[i] = cur_img.b();
+        vbufs[i] = refined[0].b();
+      }
+    }
+    const std::vector<int64_t> cshape = nchan == 3 ? std::vector<int64_t>{3, h, w} : std::vector<int64_t>{h, w};
+    Tensor res = empty(device, DType::u8, cshape);
+    Tensor spr = empty(device, DType::u8, cshape);
+    DetectCombineSparseParams sp{h, w, count, nchan, 3, 0, cls_block, cls_gw,
+                                 bsz[0], bsz[1], bsz[2], bsz[3], weights.first, weights.second};
+    device.launch("detect_combine_sparse", Dim3{w, h, nchan}, kGroup2,
+                  {cur_img.b(), rbufs[0], rbufs[1], rbufs[2], rbufs[3], vbufs[0], vbufs[1], vbufs[2], vbufs[3],
+                   refined_classes->b(), detection.combined.centered_residual.b(),
+                   detection.combined.temporal_spread.b(), res.b(), spr.b()},
+                  sp);
+    if (controls.mode == 1) {
+      Tensor spreads[3], masks[3];
+      for (int c = 0; c < 3; ++c) {
+        Tensor noise = select0(device, detection.noise.noise, c);
+        Tensor mean = select0(device, detection.noise.trimmed_mean, c);
+        masks[c] = build_repair_mask(device, select0(device, res, c), noise, count, controls);
+        spreads[c] = condition_repair_spread(device, select0(device, spr, c), &mean, count);
+      }
+      spread = empty(device, DType::u8, {h, w});
+      out.repair_mask = empty(device, DType::u8, {h, w});
+      SizeParams szp{h * w};
+      device.launch("repair_rgb_masks", grid1(size_t(h) * w), kGroup1,
+                    {spreads[0].b(), spreads[1].b(), spreads[2].b(), masks[0].b(), masks[1].b(), masks[2].b(),
+                     spread.b(), out.repair_mask.b()},
+                    szp);
+    } else {
+      spread = condition_repair_spread(device, spr, &detection.noise.trimmed_mean, count);
+      out.repair_mask = build_repair_mask(device, res, detection.noise.noise, count, controls);
+    }
+  } else if (controls.mode == 1) {
     Tensor spreads[3], masks[3];
     for (int c = 0; c < 3; ++c) {
       std::vector<Tensor> aligned;
