@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -51,8 +52,18 @@ Buffer forward(Device& device, const Network& network, const Buffer& input, int 
     const int pixels = batch * side * side;
     const NnConvParams params{batch,shape.in,side,side,shape.out,side,side,shape.kernel,1,shape.kernel/2,
                               shape.out!=1,0};
-    device.launch("nn_conv", Dim3{((pixels+127)/128)*256,(shape.out+63)/64,1}, Dim3{256,1,1},
-                  {&src,&layer.weights,&layer.bias,&dst,&dst},params);
+    static const bool force_scalar = [] {
+      const char* v = std::getenv("ADR_NN_EXACT_SCALAR");
+      return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    const bool use_matrix = !force_scalar && device.backend() == "metal";
+    if (use_matrix) {
+      device.launch("nn_conv_matrix", Dim3{((pixels+63)/64)*256,(shape.out+63)/64,1}, Dim3{256,1,1},
+                    {&src,&layer.weights,&layer.bias,&dst,&dst},params);
+    } else {
+      device.launch("nn_conv", Dim3{((pixels+127)/128)*256,(shape.out+63)/64,1}, Dim3{256,1,1},
+                    {&src,&layer.weights,&layer.bias,&dst,&dst},params);
+    }
     return dst;
   };
   auto block = [&](Buffer x) {

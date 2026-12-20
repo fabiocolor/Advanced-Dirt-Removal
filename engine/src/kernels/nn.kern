@@ -115,6 +115,145 @@ KERNEL void nn_conv(GLOBAL const float* in, GLOBAL const float* weight, GLOBAL c
   }
 }
 
+/* Hardware matrix-accelerated neural convolution (64 x 64 output tile, 256 threads = 8 simdgroups):
+ * - Apple Silicon Metal: simdgroup_float8x8 (full FP32 x FP32 -> FP32 hardware matrix units)
+ * - Fallback (non-Metal): exact scalar 64 x 64 tile */
+KERNEL void nn_conv_matrix(GLOBAL const float* in, GLOBAL const float* weight, GLOBAL const float* bias,
+                           GLOBAL const float* residual, GLOBAL float* out, PARAMS(NnConvParams) KARGS) {
+  LOCAL float smem[64 * 64];
+  const int t = LID_X;
+  const int m0 = GROUP_Y * 64, n0 = GROUP_X * 64;
+  const int kk = p.k * p.k, K = p.ci * kk, hw = p.ho * p.wo, N = p.batch * hw;
+
+  /* Weight load mapping: 256 threads load 64 x 16 row-major into smem[0..1023] (coalesced in K). */
+  const int wm_l = t >> 2, wk0 = (t & 3) * 4;
+  const int wm_g = m0 + wm_l, wm_ok = wm_g < p.co, w_base = wm_g * K;
+
+  /* Input load mapping: 256 threads load 16 x 64 row-major into smem[1024..2047]. */
+  const int col = t & 63, row0 = t >> 6;
+  const int xn = n0 + col, xn_ok = xn < N;
+  const int xb = xn_ok ? (xn / hw) : 0;
+  const int xpix = xn_ok ? (xn - xb * hw) : 0;
+  const int xoy = xpix / p.wo, xox = xpix - xoy * p.wo;
+  const int xiy0 = xoy * p.stride - p.pad, xix0 = xox * p.stride - p.pad;
+  const int xb_ci = xb * p.ci;
+  const int dq = 16 / kk, dr = 16 - dq * kk;
+  int c_l[4], r_l[4];
+  for (int l = 0; l < 4; ++l) {
+    const int kinit = row0 + l * 4;
+    c_l[l] = kinit / kk;
+    r_l[l] = kinit - c_l[l] * kk;
+  }
+
+#if defined(ADR_METAL) && (__METAL_VERSION__ >= 230)
+  const int sg = t >> 5;
+  const int sg_m = (sg >> 1) * 16;
+  const int sg_n = (sg & 1) * 32;
+  simdgroup_float8x8 acc[2][4];
+  for (int r = 0; r < 2; ++r)
+    for (int c = 0; c < 4; ++c) acc[r][c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+#else
+  const int tm = (t >> 4) * 4, tn0 = t & 15;
+  float acc[16];
+  for (int a = 0; a < 16; ++a) acc[a] = 0.0f;
+#endif
+
+  for (int k0 = 0; k0 < K; k0 += 16) {
+    for (int l = 0; l < 4; ++l) {
+      const int wks = wk0 + l;
+      const int wkw = k0 + wks;
+      smem[wm_l * 16 + wks] = (wkw < K && wm_ok) ? weight[w_base + wkw] : 0.0f;
+
+      const int xks = row0 + l * 4;
+      const int xkw = k0 + xks;
+      float v = 0.0f;
+      if (xkw < K && xn_ok) {
+        const int r = r_l[l];
+        int ky = 0, kxx = 0;
+        if (p.k == 3) {
+          ky = r >= 6 ? 2 : (r >= 3 ? 1 : 0);
+          kxx = r - ky * 3;
+        } else if (p.k > 1) {
+          ky = r / p.k;
+          kxx = r - ky * p.k;
+        }
+        const int iy = xiy0 + ky, ix = xix0 + kxx;
+        if (iy >= 0 && iy < p.hi && ix >= 0 && ix < p.wi)
+          v = in[((xb_ci + c_l[l]) * p.hi + iy) * p.wi + ix];
+      }
+      smem[1024 + xks * 64 + col] = v;
+      c_l[l] += dq;
+      r_l[l] += dr;
+      if (r_l[l] >= kk) {
+        r_l[l] -= kk;
+        c_l[l] += 1;
+      }
+    }
+    BARRIER;
+#if defined(ADR_METAL) && (__METAL_VERSION__ >= 230)
+    for (int s = 0; s < 16; s += 8) {
+      simdgroup_float8x8 a0, a1;
+      simdgroup_load(a0, smem + (sg_m + 0) * 16 + s, 16);
+      simdgroup_load(a1, smem + (sg_m + 8) * 16 + s, 16);
+      for (int c = 0; c < 4; ++c) {
+        simdgroup_float8x8 b;
+        simdgroup_load(b, smem + 1024 + s * 64 + sg_n + c * 8, 64);
+        simdgroup_multiply_accumulate(acc[0][c], a0, b, acc[0][c]);
+        simdgroup_multiply_accumulate(acc[1][c], a1, b, acc[1][c]);
+      }
+    }
+#else
+    for (int s = 0; s < 16; ++s) {
+      float wv[4], xv[4];
+      for (int a = 0; a < 4; ++a) wv[a] = smem[(tm + a) * 16 + s];
+      for (int c = 0; c < 4; ++c) xv[c] = smem[1024 + s * 64 + tn0 + c * 16];
+      for (int a = 0; a < 4; ++a)
+        for (int c = 0; c < 4; ++c) acc[a * 4 + c] = acc[a * 4 + c] + wv[a] * xv[c];
+    }
+#endif
+    BARRIER;
+  }
+
+#if defined(ADR_METAL) && (__METAL_VERSION__ >= 230)
+  for (int r = 0; r < 2; ++r)
+    for (int c = 0; c < 4; ++c)
+      simdgroup_store(acc[r][c], smem + (sg_m + r * 8) * 64 + sg_n + c * 8, 64);
+  BARRIER;
+  const int on_col = t & 63;
+  const int on = n0 + on_col;
+  if (on < N) {
+    const int ob = on / hw, opix = on - ob * hw, ob_co = ob * p.co;
+    const int m_start = (t >> 6) * 16;
+    for (int dm = 0; dm < 16; ++dm) {
+      const int ml = m_start + dm;
+      const int om = m0 + ml;
+      if (om >= p.co) break;
+      const int o = (ob_co + om) * hw + opix;
+      float v = smem[ml * 64 + on_col] + bias[om];
+      if (p.residual) v = v + residual[o];
+      if (p.relu) v = v > 0.0f ? v : 0.0f;
+      out[o] = v;
+    }
+  }
+#else
+  for (int c = 0; c < 4; ++c) {
+    const int on = n0 + tn0 + c * 16;
+    if (on >= N) continue;
+    const int ob = on / hw, opix = on - ob * hw;
+    const int ob_co = ob * p.co;
+    for (int a = 0; a < 4; ++a) {
+      const int om = m0 + tm + a;
+      if (om >= p.co) continue;
+      const int o = (ob_co + om) * hw + opix;
+      float v = acc[a * 4 + c] + bias[om];
+      if (p.residual) v = v + residual[o];
+      if (p.relu) v = v > 0.0f ? v : 0.0f;
+      out[o] = v;
+    }
+  }
+#endif
+}
+
 /* 3x3 max pooling, stride 2, padding 1. */
 KERNEL void nn_maxpool(GLOBAL const float* in, GLOBAL float* out, PARAMS(NnPoolParams) KARGS) {
   const int i = GID_X, total = p.batch * p.c * p.ho * p.wo;

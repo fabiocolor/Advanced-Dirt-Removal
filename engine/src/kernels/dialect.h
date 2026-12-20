@@ -14,6 +14,7 @@
 
 #if defined(ADR_METAL)
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 #pragma METAL fp math_mode(safe)
 #pragma METAL fp contract(off)

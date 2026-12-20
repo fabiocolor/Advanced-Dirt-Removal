@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -241,8 +242,18 @@ void recovery_forward_tensor(Device& device, const RecoveryModel& model, Tensor 
     const int add = (L.flags & 2) ? 1 : 0;
     NnConvParams cp{B, L.ci, ih, iw, L.co, ho, wo, L.k, L.stride, L.pad, (L.flags & 1) ? 1 : 0, add};
     const int N = B * ho * wo;
-    device.launch("nn_conv", Dim3{((N + 127) / 128) * 256, (L.co + 63) / 64, 1}, Dim3{256, 1, 1},
-                  {input.b(), L.weight.b(), L.bias.b(), add ? residual.b() : out.b(), out.b()}, cp);
+    static const bool force_scalar = [] {
+      const char* v = std::getenv("ADR_NN_EXACT_SCALAR");
+      return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    const bool use_matrix = !force_scalar && device.backend() == "metal";
+    if (use_matrix) {
+      device.launch("nn_conv_matrix", Dim3{((N + 63) / 64) * 256, (L.co + 63) / 64, 1}, Dim3{256, 1, 1},
+                    {input.b(), L.weight.b(), L.bias.b(), add ? residual.b() : out.b(), out.b()}, cp);
+    } else {
+      device.launch("nn_conv", Dim3{((N + 127) / 128) * 256, (L.co + 63) / 64, 1}, Dim3{256, 1, 1},
+                    {input.b(), L.weight.b(), L.bias.b(), add ? residual.b() : out.b(), out.b()}, cp);
+    }
     if (downsample) {
       residual = out, rh = ho, rw = wo;
       continue;
