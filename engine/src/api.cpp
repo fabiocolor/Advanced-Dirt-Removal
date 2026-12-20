@@ -514,6 +514,82 @@ ADR_API int adr_gpu_copy_host_image(adr_context* context, void* host_src_ptr, si
     return -1;
   }
 }
+
+ADR_API int adr_gpu_finish_host_output(adr_context* context, const adr_gpu_frame* cleaned,
+                                       const adr_gpu_frame* source, void* host_src_ptr_opt, size_t host_src_bytes,
+                                       void* host_dst_ptr, size_t host_dst_bytes, void* host_queue, int width,
+                                       int height, int src_row_bytes, int dst_row_bytes, int channels,
+                                       int all_alpha_one, int cineon_delta, const unsigned char* prob_u8_opt,
+                                       const float* paint_val_opt, const float* paint_touched_opt,
+                                       const adr_gpu_finish_params* params, char* error, int error_bytes) {
+  try {
+    adr::require(context && context->device && cleaned && cleaned->rgb.buf && source && source->rgb.buf &&
+                     host_dst_ptr && params,
+                 "GPU finish output: missing args");
+    adr::require((channels == 3 || channels == 4) && (dst_row_bytes & 3) == 0 && dst_row_bytes >= width * channels * 4,
+                 "GPU finish output: invalid geometry");
+    std::lock_guard<std::mutex> lock(context->mutex);
+    adr::Device& device = *context->device;
+    if (cineon_delta) {
+      adr::require(device.supports_fp64_cineon(), "GPU finish Cineon delta requires FP64 support");
+    }
+    // Validate every repaired sample is finite BEFORE writing any byte to host_dst_ptr.
+    adr::Tensor ok_buf = adr::empty(device, adr::DType::i32, {256});
+    HostValidateParams vp{int(cleaned->rgb.numel())};
+    device.launch("host_validate_f32", adr::Dim3{256 * 256, 1, 1}, adr::Dim3{256, 1, 1},
+                  {cleaned->rgb.b(), ok_buf.b()}, vp);
+    uint32_t ok_host[256] = {};
+    device.download(ok_host, ok_buf.buf, sizeof(ok_host));
+    for (int g = 0; g < 256; ++g)
+      adr::require(ok_host[g] != 0, "nonfinite or unrepresentable repaired output");
+
+    const size_t npix = size_t(width) * size_t(height);
+    const int auto_on = (prob_u8_opt != nullptr && params->prob_cut > 0) ? 1 : 0;
+    const int painted = (paint_val_opt != nullptr && paint_touched_opt != nullptr) ? 1 : 0;
+    adr::Tensor prob_buf = auto_on ? adr::upload(device, adr::DType::u8, {int64_t(npix)}, prob_u8_opt)
+                                   : adr::empty(device, adr::DType::u8, {4});
+    adr::Tensor pval_buf = painted ? adr::upload(device, adr::DType::f32, {int64_t(npix)}, paint_val_opt)
+                                   : adr::empty(device, adr::DType::f32, {4});
+    adr::Tensor ptch_buf = painted ? adr::upload(device, adr::DType::f32, {int64_t(npix)}, paint_touched_opt)
+                                   : adr::empty(device, adr::DType::f32, {4});
+    auto tables = cineon_gpu_tables(device);
+
+    device.wait_host_queue(host_queue);
+    adr::Buffer ext_dst = adr::Device::wrap_external(host_dst_ptr, host_dst_bytes);
+    adr::Buffer ext_src =
+        host_src_ptr_opt ? adr::Device::wrap_external(host_src_ptr_opt, host_src_bytes) : cleaned->rgb.buf;
+    HostFinishParams fp{height,
+                        width,
+                        host_src_ptr_opt ? (src_row_bytes / 4) : 0,
+                        dst_row_bytes / 4,
+                        channels,
+                        all_alpha_one ? 1 : 0,
+                        cineon_delta == 1 ? 1 : 0,
+                        cineon_delta ? 1 : 0,
+                        params->mask_mode,
+                        auto_on,
+                        params->prob_cut,
+                        painted,
+                        params->frame_ok ? 1 : 0,
+                        params->view,
+                        params->wipe_x,
+                        params->amount,
+                        params->thr,
+                        params->red_intensity,
+                        params->red_opacity,
+                        params->gray,
+                        params->gain};
+    device.launch("host_finish_pack_f32", adr::Dim3{width, height, 1}, adr::Dim3{16, 16, 1},
+                  {cleaned->rgb.b(), source->rgb.b(), &ext_src, tables->lin.b(), tables->log_of_lin.b(), prob_buf.b(),
+                   pval_buf.b(), ptch_buf.b(), &ext_dst},
+                  fp);
+    device.signal_host_queue(host_queue);
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(error, error_bytes, e.what());
+    return -1;
+  }
+}
 #endif
 
 ADR_API void adr_controls_default(adr_controls* c) {

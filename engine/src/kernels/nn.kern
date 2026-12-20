@@ -6,8 +6,10 @@
  * the same bytes. */
 
 #define NN_TM 64
-#define NN_TN 64
+#define NN_TN 128
 #define NN_TK 16
+#define NN_TM_S 65
+#define NN_TN_S 129
 
 /* Crops (B,13,H,W) as bytes -> float in [0,1]. */
 KERNEL void nn_bytes_to_float(GLOBAL const uchar* in, GLOBAL float* out, PARAMS(SizeParams) KARGS) {
@@ -18,20 +20,29 @@ KERNEL void nn_bytes_to_float(GLOBAL const uchar* in, GLOBAL float* out, PARAMS(
 
 KERNEL void nn_conv(GLOBAL const float* in, GLOBAL const float* weight, GLOBAL const float* bias,
                     GLOBAL const float* residual, GLOBAL float* out, PARAMS(NnConvParams) KARGS) {
-  LOCAL float wtile[NN_TK * NN_TM];
-  LOCAL float xtile[NN_TK * NN_TN];
+  LOCAL float wtile[NN_TK * NN_TM_S];
+  LOCAL float xtile[NN_TK * NN_TN_S];
   const int t = LID_X;
   const int m0 = GROUP_Y * NN_TM, n0 = GROUP_X * NN_TN;
   const int kk = p.k * p.k, K = p.ci * kk, hw = p.ho * p.wo, N = p.batch * hw;
   const int col = t & 63, row0 = t >> 6;
   const int tm = (t >> 4) * 4, tn0 = t & 15;
   const int wm = m0 + col, wm_ok = wm < p.co, w_base = wm * K;
-  const int xn = n0 + col, xn_ok = xn < N;
-  const int xb = xn_ok ? (xn / hw) : 0;
-  const int xpix = xn_ok ? (xn - xb * hw) : 0;
-  const int xoy = xpix / p.wo, xox = xpix - xoy * p.wo;
-  const int xiy0 = xoy * p.stride - p.pad, xix0 = xox * p.stride - p.pad;
-  const int xb_ci = xb * p.ci;
+
+  const int xn0 = n0 + col, xn0_ok = xn0 < N;
+  const int xb0 = xn0_ok ? (xn0 / hw) : 0;
+  const int xpix0 = xn0_ok ? (xn0 - xb0 * hw) : 0;
+  const int xoy0 = xpix0 / p.wo, xox0 = xpix0 - xoy0 * p.wo;
+  const int xiy0_a = xoy0 * p.stride - p.pad, xix0_a = xox0 * p.stride - p.pad;
+  const int xb0_ci = xb0 * p.ci;
+
+  const int xn1 = n0 + col + 64, xn1_ok = xn1 < N;
+  const int xb1 = xn1_ok ? (xn1 / hw) : 0;
+  const int xpix1 = xn1_ok ? (xn1 - xb1 * hw) : 0;
+  const int xoy1 = xpix1 / p.wo, xox1 = xpix1 - xoy1 * p.wo;
+  const int xiy0_b = xoy1 * p.stride - p.pad, xix0_b = xox1 * p.stride - p.pad;
+  const int xb1_ci = xb1 * p.ci;
+
   const int dq = NN_TK / kk, dr = NN_TK - dq * kk;
   int c_l[4], r_l[4];
   for (int l = 0; l < 4; ++l) {
@@ -39,15 +50,15 @@ KERNEL void nn_conv(GLOBAL const float* in, GLOBAL const float* weight, GLOBAL c
     c_l[l] = kinit / kk;
     r_l[l] = kinit - c_l[l] * kk;
   }
-  float acc[16];
-  for (int a = 0; a < 16; ++a) acc[a] = 0.0f;
+  float acc[32];
+  for (int a = 0; a < 32; ++a) acc[a] = 0.0f;
   for (int k0 = 0; k0 < K; k0 += NN_TK) {
     for (int l = 0; l < 4; ++l) {
       const int ks = row0 + l * 4;
       const int kw = k0 + ks;
-      wtile[ks * NN_TM + col] = (kw < K && wm_ok) ? weight[w_base + kw] : 0.0f;
-      float v = 0.0f;
-      if (kw < K && xn_ok) {
+      wtile[ks * NN_TM_S + col] = (kw < K && wm_ok) ? weight[w_base + kw] : 0.0f;
+      float v0 = 0.0f, v1 = 0.0f;
+      if (kw < K) {
         const int r = r_l[l];
         int ky = 0, kxx = 0;
         if (p.k == 3) {
@@ -57,11 +68,19 @@ KERNEL void nn_conv(GLOBAL const float* in, GLOBAL const float* weight, GLOBAL c
           ky = r / p.k;
           kxx = r - ky * p.k;
         }
-        const int iy = xiy0 + ky, ix = xix0 + kxx;
-        if (iy >= 0 && iy < p.hi && ix >= 0 && ix < p.wi)
-          v = in[((xb_ci + c_l[l]) * p.hi + iy) * p.wi + ix];
+        if (xn0_ok) {
+          const int iy = xiy0_a + ky, ix = xix0_a + kxx;
+          if (iy >= 0 && iy < p.hi && ix >= 0 && ix < p.wi)
+            v0 = in[((xb0_ci + c_l[l]) * p.hi + iy) * p.wi + ix];
+        }
+        if (xn1_ok) {
+          const int iy = xiy0_b + ky, ix = xix0_b + kxx;
+          if (iy >= 0 && iy < p.hi && ix >= 0 && ix < p.wi)
+            v1 = in[((xb1_ci + c_l[l]) * p.hi + iy) * p.wi + ix];
+        }
       }
-      xtile[ks * NN_TN + col] = v;
+      xtile[ks * NN_TN_S + col] = v0;
+      xtile[ks * NN_TN_S + col + 64] = v1;
       c_l[l] += dq;
       r_l[l] += dr;
       if (r_l[l] >= kk) {
@@ -71,15 +90,15 @@ KERNEL void nn_conv(GLOBAL const float* in, GLOBAL const float* weight, GLOBAL c
     }
     BARRIER;
     for (int s = 0; s < NN_TK; ++s) {
-      float wv[4], xv[4];
-      for (int a = 0; a < 4; ++a) wv[a] = wtile[s * NN_TM + tm + a];
-      for (int c = 0; c < 4; ++c) xv[c] = xtile[s * NN_TN + tn0 + c * 16];
+      float wv[4], xv[8];
+      for (int a = 0; a < 4; ++a) wv[a] = wtile[s * NN_TM_S + tm + a];
+      for (int c = 0; c < 8; ++c) xv[c] = xtile[s * NN_TN_S + tn0 + c * 16];
       for (int a = 0; a < 4; ++a)
-        for (int c = 0; c < 4; ++c) acc[a * 4 + c] = acc[a * 4 + c] + wv[a] * xv[c];
+        for (int c = 0; c < 8; ++c) acc[a * 8 + c] = acc[a * 8 + c] + wv[a] * xv[c];
     }
     BARRIER;
   }
-  for (int c = 0; c < 4; ++c) {
+  for (int c = 0; c < 8; ++c) {
     const int on = n0 + tn0 + c * 16;
     if (on >= N) continue;
     const int ob = on / hw, opix = on - ob * hw;
@@ -88,7 +107,7 @@ KERNEL void nn_conv(GLOBAL const float* in, GLOBAL const float* weight, GLOBAL c
       const int om = m0 + tm + a;
       if (om >= p.co) continue;
       const int o = (ob_co + om) * hw + opix;
-      float v = acc[a * 4 + c] + bias[om];
+      float v = acc[a * 8 + c] + bias[om];
       if (p.residual) v = v + residual[o];
       if (p.relu) v = v > 0.0f ? v : 0.0f;
       out[o] = v;
@@ -145,19 +164,161 @@ KERNEL void nn_pool2(GLOBAL const float* in, GLOBAL float* out, PARAMS(NnPoolPar
 /* Bilinear x2 with align_corners=false, followed by the same-size skip tensor. */
 KERNEL void nn_up_skip(GLOBAL const float* low, GLOBAL const float* skip, GLOBAL float* out,
                        PARAMS(NnUpParams) KARGS) {
-  const int i = GID_X, h = p.hi * 2, w = p.wi * 2, plane = h * w;
-  if (i >= (p.low_channels + p.skip_channels) * plane) return;
-  const int c = i / plane;
+  const int h = p.hi * 2, w = p.wi * 2, plane = h * w;
+  const int out_c = p.low_channels + p.skip_channels;
+  const int per_b = out_c * plane;
+  const int i = GID_X;
+  if (i >= p.batch * per_b) return;
+  const int b = i / per_b;
+  const int rem = i - b * per_b;
+  const int c = rem / plane;
+  const int pix = rem - c * plane;
   if (c >= p.low_channels) {
-    out[i] = skip[i - p.low_channels * plane];
+    out[i] = skip[(b * p.skip_channels + (c - p.low_channels)) * plane + pix];
     return;
   }
-  const int y = (i % plane) / w, x = i % w;
+  const int y = pix / w, x = pix - y * w;
   const int iy = y / 2, ix = x / 2;
   const int ny = adr_clampi(iy + ((y & 1) ? 1 : -1), 0, p.hi - 1);
   const int nx = adr_clampi(ix + ((x & 1) ? 1 : -1), 0, p.wi - 1);
-  const int a = (c * p.hi + iy) * p.wi, b = (c * p.hi + ny) * p.wi;
+  const int base = (b * p.low_channels + c) * p.hi * p.wi;
+  const int a = base + iy * p.wi, d = base + ny * p.wi;
   const float line0 = low[a + ix] * .75f + low[a + nx] * .25f;
-  const float line1 = low[b + ix] * .75f + low[b + nx] * .25f;
+  const float line1 = low[d + ix] * .75f + low[d + nx] * .25f;
   out[i] = line0 * .75f + line1 * .25f;
+}
+
+/* Extract a batch of 9-channel (prev/cur/next RGB) Figue tiles directly on GPU. */
+KERNEL void nn_figue_tiles(GLOBAL const uchar* f0, GLOBAL const uchar* f1, GLOBAL const uchar* f2,
+                           GLOBAL const int* tile_xy, GLOBAL float* out, PARAMS(FigueTileParams) KARGS) {
+  const int tile_pix = p.tile * p.tile;
+  const int per_tile = 9 * tile_pix;
+  const int i = GID_X;
+  if (i >= p.batch * per_tile) return;
+  const int b = i / per_tile;
+  const int rem = i - b * per_tile;
+  const int ch = rem / tile_pix;
+  const int pix = rem - ch * tile_pix;
+  const int y = pix / p.tile, x = pix - y * p.tile;
+  const int f = ch / 3, c = ch - f * 3;
+  const int x0 = tile_xy[b * 2 + 0], y0 = tile_xy[b * 2 + 1];
+  const int sx = x0 + x < p.w ? x0 + x : p.w - 1;
+  const int sy = y0 + y < p.h ? y0 + y : p.h - 1;
+  const int px = (sy * p.w + sx) * 3 + c;
+  const uchar v = f == 0 ? f0[px] : (f == 1 ? f1[px] : f2[px]);
+  out[i] = (float)v / 255.0f;
+}
+
+/* Video float RGB (row-strided) -> tightly packed 10-bit uint16 codes. */
+KERNEL void nn_rec_to_codes(GLOBAL const float* rgb, GLOBAL ushort* codes, PARAMS(NnRecEnlargeParams) KARGS) {
+  const int x3 = GID_X, y = GID_Y;
+  const int w3 = p.w * 3;
+  if (x3 >= w3 || y >= p.h) return;
+  float v = rgb[y * p.row_floats + x3];
+  const uint bits = (uint)adr_as_int(v);
+  if ((bits & 0x7f800000u) == 0x7f800000u) v = 0.0f;
+  const float r = adr_rint(v * 1023.0f);
+  codes[y * w3 + x3] = (ushort)adr_clampf(r, 0.0f, 1023.0f);
+}
+
+/* Pack 10-bit interleaved codes (scale == 1) -> 3 planar uint8 (code >> 2) planes. */
+KERNEL void nn_rec_codes_to_planes(GLOBAL const ushort* codes, GLOBAL uchar* planes,
+                                   PARAMS(NnRecEnlargeParams) KARGS) {
+  const int x = GID_X, y = GID_Y;
+  if (x >= p.W || y >= p.H) return;
+  const int pix = y * p.W + x;
+  const int plane_size = p.W * p.H;
+  planes[0 * plane_size + pix] = (uchar)(codes[pix * 3 + 0] >> 2);
+  planes[1 * plane_size + pix] = (uchar)(codes[pix * 3 + 1] >> 2);
+  planes[2 * plane_size + pix] = (uchar)(codes[pix * 3 + 2] >> 2);
+}
+
+/* Horizontal bicubic enlargement pass (exact taps uploaded from host). */
+KERNEL void nn_rec_enlarge_h(GLOBAL const ushort* src, GLOBAL const int* tx_i, GLOBAL const float* tx_c,
+                             GLOBAL float* mid, PARAMS(NnRecEnlargeParams) KARGS) {
+  const int x = GID_X, y = GID_Y;
+  if (x >= p.W || y >= p.h) return;
+  const int tb = x * 4;
+  const int i0 = tx_i[tb + 0], i1 = tx_i[tb + 1], i2 = tx_i[tb + 2], i3 = tx_i[tb + 3];
+  const float c0 = tx_c[tb + 0], c1 = tx_c[tb + 1], c2 = tx_c[tb + 2], c3 = tx_c[tb + 3];
+  const int row = y * p.w;
+  const int ob = (y * p.W + x) * 3;
+  for (int c = 0; c < 3; ++c) {
+    float v = 0.0f;
+    v = v + c0 * (float)src[(row + i0) * 3 + c];
+    v = v + c1 * (float)src[(row + i1) * 3 + c];
+    v = v + c2 * (float)src[(row + i2) * 3 + c];
+    v = v + c3 * (float)src[(row + i3) * 3 + c];
+    mid[ob + c] = v;
+  }
+}
+
+/* Vertical bicubic enlargement pass -> 10-bit uint16 codes + 3 planar uint8 planes (code >> 2). */
+KERNEL void nn_rec_enlarge_v(GLOBAL const float* mid, GLOBAL const int* ty_i, GLOBAL const float* ty_c,
+                             GLOBAL ushort* codes_out, GLOBAL uchar* planes_out,
+                             PARAMS(NnRecEnlargeParams) KARGS) {
+  const int x = GID_X, y = GID_Y;
+  if (x >= p.W || y >= p.H) return;
+  const int tb = y * 4;
+  const int i0 = ty_i[tb + 0], i1 = ty_i[tb + 1], i2 = ty_i[tb + 2], i3 = ty_i[tb + 3];
+  const float c0 = ty_c[tb + 0], c1 = ty_c[tb + 1], c2 = ty_c[tb + 2], c3 = ty_c[tb + 3];
+  const int w3 = p.W * 3;
+  const int pix = y * p.W + x;
+  const int plane_size = p.W * p.H;
+  for (int c = 0; c < 3; ++c) {
+    const int col = x * 3 + c;
+    float v = 0.0f;
+    v = v + c0 * mid[i0 * w3 + col];
+    v = v + c1 * mid[i1 * w3 + col];
+    v = v + c2 * mid[i2 * w3 + col];
+    v = v + c3 * mid[i3 * w3 + col];
+    const ushort q = (ushort)adr_clampf(adr_rint(v), 0.0f, 1023.0f);
+    codes_out[pix * 3 + c] = q;
+    planes_out[c * plane_size + pix] = (uchar)(q >> 2);
+  }
+}
+
+/* Compute binary red-difference mask (max channel delta > 8 codes) on GPU. */
+KERNEL void nn_rec_diff_red(GLOBAL const ushort* base_codes, GLOBAL const ushort* dry_codes, GLOBAL uchar* red_out,
+                            PARAMS(NnRecEnlargeParams) KARGS) {
+  const int x = GID_X, y = GID_Y;
+  if (x >= p.W || y >= p.H) return;
+  const int pix = y * p.W + x;
+  const int b = pix * 3;
+  const int d0 = adr_absi((int)base_codes[b + 0] - (int)dry_codes[b + 0]);
+  const int d1 = adr_absi((int)base_codes[b + 1] - (int)dry_codes[b + 1]);
+  const int d2 = adr_absi((int)base_codes[b + 2] - (int)dry_codes[b + 2]);
+  const int m = adr_maxi(d0, adr_maxi(d1, d2));
+  red_out[pix] = m > 8 ? (uchar)1 : (uchar)0;
+}
+
+/* Fused GPU extraction of (B, 13, 160, 160) float crops directly from 4 GPU-resident 3-plane images
+ * plus the 1-channel spot masks (eliminates 21 MiB/batch PCIe uploads and CPU memcpy). */
+KERNEL void nn_rec_extract_crops(GLOBAL const uchar* p_base, GLOBAL const uchar* p_dry,
+                                 GLOBAL const uchar* p_prev, GLOBAL const uchar* p_next,
+                                 GLOBAL const uchar* masks, GLOBAL const int* crop_xy, GLOBAL float* out,
+                                 PARAMS(NnRecCropParams) KARGS) {
+  const int crop_pix = p.crop * p.crop;
+  const int per_crop = 13 * crop_pix;
+  const int i = GID_X;
+  if (i >= p.batch * per_crop) return;
+  const int b = i / per_crop;
+  const int rem = i - b * per_crop;
+  const int ch = rem / crop_pix;
+  const int pix = rem - ch * crop_pix;
+  if (ch == 12) {
+    out[i] = (float)masks[b * crop_pix + pix] / 255.0f;
+    return;
+  }
+  const int yy = pix / p.crop, xx = pix - yy * p.crop;
+  const int sx = crop_xy[b * 2 + 0] + xx;
+  const int sy = crop_xy[b * 2 + 1] + yy;
+  if (sx < 0 || sx >= p.W || sy < 0 || sy >= p.H) {
+    out[i] = 0.0f;
+    return;
+  }
+  const int grp = ch / 3, c = ch - grp * 3;
+  const int idx = c * (p.W * p.H) + sy * p.W + sx;
+  const uchar v = grp == 0 ? p_base[idx] : (grp == 1 ? p_dry[idx] : (grp == 2 ? p_prev[idx] : p_next[idx]));
+  out[i] = (float)v / 255.0f;
 }
