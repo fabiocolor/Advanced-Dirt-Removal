@@ -121,6 +121,9 @@ HostContextScope::~HostContextScope() noexcept {
 }
 bool gpuTransportActive() noexcept{return current&&current->backend!=GpuBackend::Cpu;}
 const char* gpuTransportName() noexcept{return !current||current->backend==GpuBackend::Cpu?"CPU":current->backend==GpuBackend::Cuda?"CUDA":"OpenCL";}
+GpuBackend gpuTransportBackend() noexcept{return current?current->backend:GpuBackend::Cpu;}
+void* gpuHostContext() noexcept{return current?current->hostContext:nullptr;}
+void* gpuHostQueue() noexcept{return current?current->queue:nullptr;}
 void gpuHostReleaseStatus(int status) noexcept{if(current&&status)current->releaseError=status;}
 GpuStagingMemory gpuStagingMemory() noexcept{return {liveBytes.load(),peakBytes.load()};}
 namespace {

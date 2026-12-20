@@ -35,4 +35,30 @@ typedef struct {
   int n, dst_offset, src_offset;
 } CopyParams;
 
+typedef struct {
+  int h, w;
+  int src_stride_floats; /* host bottom-up row stride in floats */
+  int channels;          /* 3 or 4 */
+  int write_dst;         /* 1: write top-down packed RGB to dst, 0: scan/hash only */
+  int check_cineon;      /* 1: also check exact 10-bit Cineon code match against lut */
+} HostUnpackParams;
+
+typedef struct {
+  int n;
+  int all_10bit; /* 1: use exact 10-bit LUT, 0: evaluate exact FP64 pow10 (CUDA) */
+} HostCineonParams;
+
+typedef struct {
+  int n;
+} HostValidateParams;
+
+typedef struct {
+  int h, w;
+  int src_stride_floats; /* host bottom-up source row stride in floats (for alpha or Cineon log) */
+  int dst_stride_floats; /* host bottom-up output row stride in floats */
+  int channels;          /* 3 or 4 */
+  int all_alpha_one;     /* 1: write 1.0f alpha directly without reading host source */
+  int all_10bit;         /* 1: use exact 10-bit Cineon LUT for untouched ref, 0: FP64 pow10/log10 */
+} HostPackParams;
+
 #endif

@@ -115,6 +115,25 @@ class Device {
 
   // Native queue/stream handles for host interoperability (may be null).
   virtual void* native_queue() const { return nullptr; }
+  // True when a host GPU transport ("cuda" + CUcontext, or "metal" + id<MTLCommandQueue>)
+  // shares this engine device and can bind host buffers directly with zero PCIe copy.
+  virtual bool host_gpu_compatible(const char* transport, void* host_handle) const {
+    (void)transport;
+    (void)host_handle;
+    return false;
+  }
+  virtual bool supports_fp64_cineon() const { return false; }
+  // Orders engine work after prior work submitted on host_queue (GPU-side wait where possible).
+  virtual void wait_host_queue(void* host_queue) { (void)host_queue; }
+  // Ensures engine work affecting host buffers is visible to host_queue before returning.
+  virtual void signal_host_queue(void* host_queue) {
+    (void)host_queue;
+    synchronize();
+  }
+  // Wraps an external host GPU buffer without taking ownership.
+  static Buffer wrap_external(void* native_handle, size_t bytes) {
+    return Buffer(nullptr, BufferHandle{native_handle, bytes});
+  }
 
  protected:
   virtual BufferHandle allocate_native(size_t bytes) = 0;

@@ -213,12 +213,13 @@ struct UiFetchScope {
 };
 struct Image {
  OfxPropertySetHandle handle=nullptr; char*data=nullptr; std::array<int,4>b{};int stride=0,channels=0,sampleBytes=0;PixelDepth depth=PixelDepth::Float;bool premult=false;
+ void* rawGpuPtr=nullptr; size_t rawGpuBytes=0;
 #if ADR_HOST_METAL_TRANSPORT
  std::unique_ptr<adr_host::MetalImage> metalImage;
 #elif ADR_HOST_GPU_TRANSPORT
  std::unique_ptr<adr_host::GpuImage> gpuImage;
 #endif
- Image(OfxImageClipHandle clip,int t,OfxImageEffectHandle=nullptr,const char*role="probe",bool preview=false,const OfxRectD* region=nullptr){
+ Image(OfxImageClipHandle clip,int t,OfxImageEffectHandle=nullptr,const char*role="probe",bool preview=false,const OfxRectD* region=nullptr,bool deferStage=false){
 #if ADR_HOST_GPU_TRANSPORT
   adr_host::HostContextScope hostContext;
 #endif
@@ -245,17 +246,40 @@ struct Image {
    if(hostMetalQueue) {
     require(stride>0,"Metal host transport requires positive rowBytes");
     const size_t bytes=size_t(height()-1)*size_t(stride)+size_t(width())*channels*sampleBytes;
-    metalImage=adr_host::stageMetalImage(hostMetalQueue,data,bytes,std::strcmp(role,"output")!=0);
-    data=metalImage->data();
+    rawGpuPtr=data;rawGpuBytes=bytes;
+    if(!deferStage||depth!=PixelDepth::Float||(stride&3)!=0) {
+     metalImage=adr_host::stageMetalImage(hostMetalQueue,data,bytes,std::strcmp(role,"output")!=0);
+     data=metalImage->data();
+    }
    }
 #elif ADR_HOST_GPU_TRANSPORT
    if(adr_host::gpuTransportActive()){
     require(stride>0,"GPU host transport requires positive rowBytes");
     const size_t bytes=size_t(height()-1)*size_t(stride)+size_t(width())*channels*sampleBytes;
-    gpuImage=adr_host::stageGpuImage(data,bytes,std::strcmp(role,"output")!=0);data=gpuImage->data();
+    rawGpuPtr=data;rawGpuBytes=bytes;
+    if(!deferStage||depth!=PixelDepth::Float||(stride&3)!=0){
+     gpuImage=adr_host::stageGpuImage(data,bytes,std::strcmp(role,"output")!=0);data=gpuImage->data();
+    }
    }
+#else
+   (void)deferStage;
 #endif
   }catch(...){if(handle)releaseHostImage(handle);handle=nullptr;throw;}
+ }
+ void ensureStaged(bool download) {
+#if ADR_HOST_METAL_TRANSPORT
+  if(rawGpuPtr&&!metalImage&&hostMetalQueue) {
+   metalImage=adr_host::stageMetalImage(hostMetalQueue,rawGpuPtr,rawGpuBytes,download);
+   data=metalImage->data();
+  }
+#elif ADR_HOST_GPU_TRANSPORT
+  if(rawGpuPtr&&!gpuImage&&adr_host::gpuTransportActive()) {
+   gpuImage=adr_host::stageGpuImage(rawGpuPtr,rawGpuBytes,download);
+   data=gpuImage->data();
+  }
+#else
+  (void)download;
+#endif
  }
  ~Image(){
 #if ADR_HOST_GPU_TRANSPORT
@@ -537,6 +561,8 @@ struct CleaningProfileUI {
  int previousMode=0,depth=0;
  bool modeChanged=false,userMode=false,controlsRestored=false,profilesRestored=false;
 };
+using GpuFramePtr=std::shared_ptr<adr_gpu_frame>;
+inline GpuFramePtr makeGpuFrame(adr_gpu_frame* f){return GpuFramePtr(f,adr_gpu_frame_destroy);}
 struct Instance {
  OfxImageClipHandle source=nullptr,output=nullptr,mask=nullptr,original=nullptr;
  std::map<std::string,OfxParamHandle> parameters;
@@ -555,11 +581,15 @@ struct Instance {
  int cachedFrame=std::numeric_limits<int>::min();
  std::atomic<int> frameW{0},frameH{0}; // last rendered size, so frames-needed can find a cached Spanish clean
  frame_cache::Cache::Frame cached;  // immutable shared output, top-down packed RGB
+ GpuFramePtr cachedGpu;             // GPU-resident cleaned frame (lazily downloaded if CPU finishing needed)
  // Bounded per-node LRU window of cleaned frames, keyed by cleanKeyFor(...).
  // Protected by pinLock so GetFramesNeeded can inspect and pin cached frames
  // without taking the render lock.
  struct RecentEntry {uint64_t print=0;frame_cache::Cache::Frame frame;size_t bytes=0;uint64_t used=0;};
  std::map<std::string,RecentEntry> recent;
+ struct RecentGpuEntry {uint64_t print=0;GpuFramePtr frame;size_t bytes=0;uint64_t used=0;};
+ std::map<std::string,RecentGpuEntry> recentGpu;
+ size_t recentGpuBytes=0;
  uint64_t recentClock=0;
  std::atomic<size_t> recentBytes{0};  // this instance's share of the process-wide window budget
  void recentClear();
@@ -567,7 +597,7 @@ struct Instance {
  // held so eviction cannot leave the render without its frames.
  // Released by that frame's render or a purge; at most 8 (oldest evicted if
  // the host queries more without rendering).
- struct Pin {uint64_t print=0;frame_cache::Cache::Frame frame;uint64_t order=0;};
+ struct Pin {uint64_t print=0;frame_cache::Cache::Frame frame;uint64_t order=0;GpuFramePtr gpuFrame;};
  std::mutex pinLock;std::map<std::string,Pin> pins;uint64_t pinOrder=0;
  void clearPins(){std::lock_guard<std::mutex> g(pinLock);pins.clear();}
  paint::LayerCache paintLayers;
@@ -576,10 +606,13 @@ struct Instance {
  std::vector<float> scratch;
  std::vector<float> currentSourceBuf,rgbBuf,linBuf,encBuf,finishedBuf;
  std::vector<float> prefetch;  // next source frame, fetched while the GPU renders
+ GpuFramePtr prefetchGpu;
+ bool prefetchGpuAll10Bit=false;
  uint64_t prefetchPrint=0;
  int prefetchTime=std::numeric_limits<int>::min();
  std::string prefetchKey;
  PullWorker pullWorker;
+ bool directGpuLogged=false;
  std::mutex lock;            // serializes this instance's actions
  std::string recoveryId,recoveryIdFor; // auto-recovery shot folder and what it was computed for
  std::mutex recoveryIdLock;           // a UI-thread calculation may read them beside a render
@@ -619,21 +652,21 @@ struct Instance {
   }
   rendered=servedCached=0;renderMs=0;sourceSeen=flatWarned=rangeWarned=false;
  }
- void close(){sourcePrints.clear();fetchedPrints.clear();originalSource.clear();preparedFrames.clear();summary("closed");prefetchTime=std::numeric_limits<int>::min();prefetchPrint=0;const bool live=sequence!=nullptr;if(sequence)adr_sequence_destroy(sequence);sequence=nullptr;if(history)adr_history_destroy(history);history=nullptr;key.clear();cachedFrame=std::numeric_limits<int>::min();cached.reset();recentClear();clearPins();{std::lock_guard<std::mutex> g(recoveryIdLock);recoveryIdFor.clear();}
+ void close(){sourcePrints.clear();fetchedPrints.clear();originalSource.clear();preparedFrames.clear();summary("closed");prefetchTime=std::numeric_limits<int>::min();prefetchPrint=0;prefetchGpu.reset();prefetchGpuAll10Bit=false;const bool live=sequence!=nullptr;if(sequence)adr_sequence_destroy(sequence);sequence=nullptr;if(history)adr_history_destroy(history);history=nullptr;key.clear();cachedFrame=std::numeric_limits<int>::min();cached.reset();cachedGpu.reset();recentClear();clearPins();{std::lock_guard<std::mutex> g(recoveryIdLock);recoveryIdFor.clear();}
   // A closed sequence (new settings or clip, error, instance gone) leaves its
   // buffers in the engine's reuse pool. Release them: the next sequence may use
   // other sizes, and on unified-memory Macs pooled buffers are system RAM.
   if(live&&engineContext)adr_context_trim(engineContext);}
  // Host memory purges drop frames and GPU buffers but keep the few-KB
  // motion-history checkpoints, which stay valid for the same key.
- void purge(){fetchedPrints.clear();originalSource.clear();preparedFrames.clear();summary("host purged caches");prefetchTime=std::numeric_limits<int>::min();prefetchPrint=0;prefetch.clear();prefetch.shrink_to_fit();currentSourceBuf.clear();currentSourceBuf.shrink_to_fit();rgbBuf.clear();rgbBuf.shrink_to_fit();linBuf.clear();linBuf.shrink_to_fit();encBuf.clear();encBuf.shrink_to_fit();finishedBuf.clear();finishedBuf.shrink_to_fit();if(sequence)adr_sequence_destroy(sequence);sequence=nullptr;if(engineContext)adr_context_trim(engineContext);cachedFrame=std::numeric_limits<int>::min();cached.reset();paintLayers.clear();recentClear();clearPins();scratch.clear();scratch.shrink_to_fit();}
+ void purge(){fetchedPrints.clear();originalSource.clear();preparedFrames.clear();summary("host purged caches");prefetchTime=std::numeric_limits<int>::min();prefetchPrint=0;prefetchGpu.reset();prefetchGpuAll10Bit=false;prefetch.clear();prefetch.shrink_to_fit();currentSourceBuf.clear();currentSourceBuf.shrink_to_fit();rgbBuf.clear();rgbBuf.shrink_to_fit();linBuf.clear();linBuf.shrink_to_fit();encBuf.clear();encBuf.shrink_to_fit();finishedBuf.clear();finishedBuf.shrink_to_fit();if(sequence)adr_sequence_destroy(sequence);sequence=nullptr;if(engineContext)adr_context_trim(engineContext);cachedFrame=std::numeric_limits<int>::min();cached.reset();cachedGpu.reset();paintLayers.clear();recentClear();clearPins();scratch.clear();scratch.shrink_to_fit();}
  ~Instance(){recentClear();auto preparation=std::atomic_load(&prepareFeedback);if(preparation){preparation->cancel=true;if(preparation->phase<recovery_feedback::State::Complete)preparation->phase=recovery_feedback::State::Cancelled;}auto feedback=std::atomic_load(&recoveryFeedback);if(feedback){int busy=recovery_feedback::State::Queued;if(!feedback->phase.compare_exchange_strong(busy,recovery_feedback::State::Cancelled)){busy=recovery_feedback::State::Running;feedback->phase.compare_exchange_strong(busy,recovery_feedback::State::Cancelled);}feedback->cancel=true;}close();}
 };
 // All nodes' frame windows share one budget, so many nodes cannot add up to
 // the memory growth of issue #9.
 std::atomic<size_t> recentTotalBytes{0};
 size_t recentBudget(){const size_t shared=frame_cache::shared().capacity();return std::min<size_t>(size_t(2)<<30,std::max<size_t>(size_t(512)<<20,shared));}
-void Instance::recentClear(){std::lock_guard<std::mutex> g(pinLock);const size_t prev=recentBytes.exchange(0);recentTotalBytes-=prev;recent.clear();}
+void Instance::recentClear(){std::lock_guard<std::mutex> g(pinLock);const size_t prev=recentBytes.exchange(0);recentTotalBytes-=prev;recent.clear();recentGpu.clear();recentGpuBytes=0;}
 Instance& instance(OfxImageEffectHandle e){void*p=nullptr;check(prop->propGetPointer(properties(e),kOfxPropInstanceData,0,&p),"instance data");require(p,"missing instance",kOfxStatErrBadHandle);return *static_cast<Instance*>(p);}
 void updateRecoveryEnabled(Instance&);
 void refreshRecoveryUI(OfxImageEffectHandle);
@@ -685,6 +718,7 @@ void recordSourceDiagnostics(Instance&i,Image&image,int time,float lo,float hi,d
 // Packs a fetched source frame as top-down float RGB, validates it, and computes
 // its exact frame_cache::fingerprint() in the same cache-hot pass.
 uint64_t packSource(Instance&i,OfxImageEffectHandle e,Image&image,int time,int w,int h,std::vector<float>&rgb,double hostMs,bool* allAlphaOne=nullptr){
+ image.ensureStaged(true);
  require(image.width()==w&&image.height()==h,"source geometry changed");
  auto tc=std::chrono::steady_clock::now();
  rgb.resize(size_t(w)*h*3);
@@ -742,6 +776,7 @@ uint64_t packSource(Instance&i,OfxImageEffectHandle e,Image&image,int time,int w
 // Validates and computes the exact frame_cache::fingerprint() directly on the host
 // Image without allocating or writing a full-frame packed RGB buffer (48 KB L1 row scratch).
 uint64_t scanAndFingerprintSource(Instance&i,OfxImageEffectHandle e,Image&image,int time,int w,int h,double hostMs,bool* allAlphaOne=nullptr){
+ image.ensureStaged(true);
  require(image.width()==w&&image.height()==h,"source geometry changed");
  auto tc=std::chrono::steady_clock::now();
  require(!fx->abort(e),"render aborted",kOfxStatFailed);
@@ -801,6 +836,22 @@ uint64_t readSource(Instance&i,OfxImageEffectHandle e,int time,int w,int h,const
  auto th=std::chrono::steady_clock::now();
  Image image(i.source,time,e,"temporal source");require(image.b==bounds,"source geometry changed");
  return packSource(i,e,image,time,w,h,rgb,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-th).count());
+}
+// Zero-copy GPU variant: unpacks a host GPU source frame directly into an engine GPU frame.
+GpuFramePtr readSourceGpu(Instance&i,OfxImageEffectHandle e,int time,int w,int h,const std::array<int,4>&bounds,void* hostQueue,bool checkCineon,uint64_t& outPrint,bool& outAll10Bit){
+ auto th=std::chrono::steady_clock::now();
+ Image image(i.source,time,e,"temporal source",false,nullptr,true);
+ require(image.b==bounds,"source geometry changed");
+ const double hostMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-th).count();
+ require(image.rawGpuPtr&&image.depth==PixelDepth::Float&&(image.stride&3)==0,"GPU temporal source format changed");
+ auto tc=std::chrono::steady_clock::now();
+ require(!fx->abort(e),"render aborted",kOfxStatFailed);
+ char error[1024]={};float lo=0,hi=0;int aOne=0,a10=0;uint64_t print=0;
+ adr_gpu_frame* f=adr_gpu_unpack_host_image(context(),image.rawGpuPtr,image.rawGpuBytes,hostQueue,w,h,image.stride,image.channels,checkCineon?1:0,&print,&lo,&hi,&aOne,&a10,error,sizeof(error));
+ require(f!=nullptr,std::string(error[0]?error:"GPU host unpack failed"),kOfxStatFailed);
+ recordSourceDiagnostics(i,image,time,lo,hi,hostMs,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tc).count());
+ outPrint=print;outAll10Bit=(a10!=0);
+ return makeGpuFrame(f);
 }
 // The Additional source input (the aligned original of a processed picture), packed RGB like readSource.
 bool clipConnected(OfxImageClipHandle clip){
@@ -1271,17 +1322,18 @@ bool frameCleanCached(OfxImageEffectHandle e,int time,bool windowed){
  {const auto entry=shotCadence(i,e,readSettings(i,time),sourceRange(i),false);if(!entry)return false;time=entry->map.representative(time);}
  std::string identity;readControls(i,time,identity);
  const std::string key=cleanKeyFor(i,identity,sourceRange(i),w,h,readSettings(i,time).encoding,windowed,time);
- frame_cache::Cache::Frame frame;uint64_t print=0;
+ frame_cache::Cache::Frame frame;GpuFramePtr gpuFrame;uint64_t print=0;
  {
   std::lock_guard<std::mutex> g(i.pinLock);
   auto it=i.recent.find(key);
   if(it!=i.recent.end()){frame=it->second.frame;print=it->second.print;}
+  else if(auto git=i.recentGpu.find(key);git!=i.recentGpu.end()){gpuFrame=git->second.frame;print=git->second.print;}
  }
- if(!frame&&frame_cache::shared().capacity()>0){
+ if(!frame&&!gpuFrame&&frame_cache::shared().capacity()>0){
   auto entry=frame_cache::shared().peek(key);
   frame=entry.first;print=entry.second;
  }
- if(!frame)return false;
+ if(!frame&&!gpuFrame)return false;
  // Keep this exact clean until the render that relies on the [t,t] promise.
  // Bound the hold table at 8 entries (evicting the oldest unrendered hold if
  // the host queried ahead while scrubbing and abandoned earlier frames).
@@ -1291,7 +1343,7 @@ bool frameCleanCached(OfxImageEffectHandle e,int time,bool windowed){
   for(auto it=i.pins.begin();it!=i.pins.end();++it)if(it->second.order<oldest->second.order)oldest=it;
   i.pins.erase(oldest);
  }
- i.pins[key]=Instance::Pin{print,std::move(frame),++i.pinOrder};return true;
+ i.pins[key]=Instance::Pin{print,std::move(frame),++i.pinOrder,std::move(gpuFrame)};return true;
 }
 bool untouchedSpanish(OfxImageEffectHandle e,int time){
  auto&i=instance(e);
@@ -1988,10 +2040,25 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
   time=cad.representative(hostTime);
   const int vtime=cad.toVirtual(time);const auto vrange=cad.virtualRange();
   const auto fetchStart=std::chrono::steady_clock::now();
-  Image source(i.source,time,e,"current");
+  Image source(i.source,time,e,"current",false,nullptr,true);
   const double currentFetchMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-fetchStart).count();
-  Image output(i.output,hostTime,e,"output");int w=source.width(),h=source.height();
+  Image output(i.output,hostTime,e,"output",false,nullptr,true);int w=source.width(),h=source.height();
   require(w>=256&&w<=16384&&h>=256&&h<=16384,"Advanced Dirt Removal needs full frames of 256 to 16384 pixels per side");require(source.b==output.b&&source.channels==output.channels,"output geometry/components differ");
+  const char* hostTransportTag=nullptr;
+  void* hostCompatHandle=nullptr;
+  void* hostQueueHandle=nullptr;
+#if ADR_HOST_METAL_TRANSPORT
+  if(hostMetalQueue){hostTransportTag="metal";hostCompatHandle=hostMetalQueue;hostQueueHandle=hostMetalQueue;}
+#elif ADR_HOST_GPU_TRANSPORT
+  if(adr_host::gpuTransportActive()&&adr_host::gpuTransportBackend()==adr_host::GpuBackend::Cuda){
+   hostTransportTag="cuda";hostCompatHandle=adr_host::gpuHostContext();hostQueueHandle=adr_host::gpuHostQueue();
+  }
+#endif
+  const bool directGpu=hostTransportTag!=nullptr&&source.rawGpuPtr!=nullptr&&output.rawGpuPtr!=nullptr&&
+                       source.depth==PixelDepth::Float&&output.depth==PixelDepth::Float&&!hashLogDir()&&
+                       adr_context_host_gpu_compatible(context(),hostTransportTag,hostCompatHandle)==1;
+  if(!directGpu){source.ensureStaged(true);output.ensureStaged(false);}
+  else if(!i.directGpuLogged){i.directGpuLogged=true;adrlog::info(i.label()+" using zero-copy GPU-to-GPU host transport ("+hostTransportTag+")");}
   auto window=renderWindow(e,in,source.b);
   std::string identity;adr_controls c=readControls(i,time,identity);const Settings st=readSettings(i,time);if(st.encoding)c.extended_range=1;
   if(i.prepareRequested)prepareShot(e,i);
@@ -2025,22 +2092,56 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
   // cleaned frame instead of restarting the temporal engine. Every hit requires
   // this frame's source to be bit-identical to the one that was cleaned.
   std::vector<float>& currentSource=i.currentSourceBuf;
-  bool haveCurrentSource=false,haveCurrentPrint=false,sourceAllAlphaOne=false;
+  GpuFramePtr currentSourceGpu;
+  bool haveCurrentSource=false,haveCurrentPrint=false,sourceAllAlphaOne=false,currentAll10Bit=false;
   uint64_t currentPrint=0;double tShared=0;bool sharedHit=false;
   // Pack directly up-front when finishing/Cineon will definitely need currentSource;
   // otherwise fingerprint directly on source rows without writing a 150 MB buffer.
   const bool needCurrentRgb=st.encoding||st.mode||painted||st.maskMode==2||st.rect||st.frames||st.amount<1||st.view!=0;
+  auto ensureCurrentSourceGpu=[&]{
+   if(!currentSourceGpu){
+    auto t0=std::chrono::steady_clock::now();
+    char err[1024]={};float lo=0,hi=0;int aOne=0,a10=0;uint64_t pr=0;
+    adr_gpu_frame* f=adr_gpu_unpack_host_image(context(),source.rawGpuPtr,source.rawGpuBytes,hostQueueHandle,w,h,source.stride,source.channels,st.encoding?1:0,&pr,&lo,&hi,&aOne,&a10,err,sizeof(err));
+    require(f!=nullptr,std::string(err[0]?err:"GPU host unpack failed"),kOfxStatFailed);
+    currentSourceGpu=makeGpuFrame(f);currentPrint=pr;sourceAllAlphaOne=(aOne!=0);currentAll10Bit=(a10!=0);haveCurrentPrint=true;
+    const double dt=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+    recordSourceDiagnostics(i,source,time,lo,hi,currentFetchMs,dt);
+    tShared+=dt;
+   }
+  };
   auto ensureCurrentSource=[&]{
    if(!haveCurrentSource){
     auto t0=std::chrono::steady_clock::now();
-    currentPrint=packSource(i,e,source,time,w,h,currentSource,currentFetchMs,&sourceAllAlphaOne);
-    haveCurrentSource=true;haveCurrentPrint=true;
+    if(directGpu&&currentSourceGpu){
+     currentSource.resize(size_t(w)*h*3);
+     char err[1024]={};
+     require(adr_gpu_frame_download(currentSourceGpu.get(),currentSource.data(),err,sizeof(err))==0,std::string(err[0]?err:"GPU source download failed"),kOfxStatFailed);
+    }else{
+     currentPrint=packSource(i,e,source,time,w,h,currentSource,currentFetchMs,&sourceAllAlphaOne);
+     haveCurrentPrint=true;
+    }
+    haveCurrentSource=true;
     tShared+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
    }
   };
   auto sourcePrint=[&]{
    if(!haveCurrentPrint){
     auto t0=std::chrono::steady_clock::now();
+    if(directGpu){
+     if(st.encoding){
+      ensureCurrentSourceGpu();
+      return currentPrint;
+     }
+     char err[1024]={};float lo=0,hi=0;int aOne=0,a10=0;uint64_t pr=0;
+     const int stScan=adr_gpu_scan_host_image(context(),source.rawGpuPtr,source.rawGpuBytes,hostQueueHandle,w,h,source.stride,source.channels,0,&pr,&lo,&hi,&aOne,&a10,err,sizeof(err));
+     require(stScan==0,std::string(err[0]?err:"GPU host scan failed"),kOfxStatFailed);
+     currentPrint=pr;sourceAllAlphaOne=(aOne!=0);currentAll10Bit=(a10!=0);haveCurrentPrint=true;
+     const double dt=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+     recordSourceDiagnostics(i,source,time,lo,hi,currentFetchMs,dt);
+     tShared+=dt;
+     return currentPrint;
+    }
     if(needCurrentRgb){
      currentPrint=packSource(i,e,source,time,w,h,currentSource,currentFetchMs,&sourceAllAlphaOne);
      haveCurrentSource=true;
@@ -2079,26 +2180,29 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
   if(i.sharedReason<0||i.sharedReason!=int(paintingNode)){i.sharedReason=int(paintingNode);adrlog::info(i.label()+(paintingNode?" keeps cleaned frames for painting (paint ":" keeps no cleaned frames (paint ")+std::to_string(paintOn)+", strokes "+std::to_string(strokes.strokes.size())+", mode "+std::to_string(st.maskMode)+", mask input "+std::to_string(int(clipConnected(i.mask)))+")");}
   const bool useShared=paintingNode&&!prepared&&!skipCleaning&&frame_cache::shared().capacity()>0;
   if(!prepared&&!skipCleaning){
-   frame_cache::Cache::Frame localHit,pinned;uint64_t localPrint=0,pinnedPrint=0;
+   frame_cache::Cache::Frame localHit,pinned;GpuFramePtr localGpuHit,pinnedGpu;uint64_t localPrint=0,localGpuPrint=0,pinnedPrint=0;
    {
     std::lock_guard<std::mutex> g(i.pinLock);
-    if(auto pit=i.pins.find(cleanKey);pit!=i.pins.end()){pinned=std::move(pit->second.frame);pinnedPrint=pit->second.print;i.pins.erase(pit);}
+    if(auto pit=i.pins.find(cleanKey);pit!=i.pins.end()){pinned=std::move(pit->second.frame);pinnedGpu=std::move(pit->second.gpuFrame);pinnedPrint=pit->second.print;i.pins.erase(pit);}
     if(i.cachedFrame!=time){
      if(auto rit=i.recent.find(cleanKey);rit!=i.recent.end()){localHit=rit->second.frame;localPrint=rit->second.print;rit->second.used=++i.recentClock;}
+     if(auto git=i.recentGpu.find(cleanKey);git!=i.recentGpu.end()){localGpuHit=git->second.frame;localGpuPrint=git->second.print;git->second.used=++i.recentClock;}
     }
    }
-   if(i.cachedFrame!=time&&localHit&&localPrint==sourcePrint()){
-    i.cached=std::move(localHit);i.cachedFrame=time;if(i.key.empty())i.key=key.str();traceWhat="cached";
+   if(i.cachedFrame!=time&&localGpuHit&&localGpuPrint==sourcePrint()){
+    i.cachedGpu=std::move(localGpuHit);i.cached=localHit&&localPrint==localGpuPrint?std::move(localHit):nullptr;i.cachedFrame=time;if(i.key.empty())i.key=key.str();traceWhat="cached";
+   }else if(i.cachedFrame!=time&&localHit&&localPrint==sourcePrint()){
+    i.cached=std::move(localHit);i.cachedGpu.reset();i.cachedFrame=time;if(i.key.empty())i.key=key.str();traceWhat="cached";
    }
    if(useShared&&i.cachedFrame!=time&&frame_cache::shared().contains(cleanKey)){
     const uint64_t print=sourcePrint();auto t0=std::chrono::steady_clock::now();
-    if(auto hit=frame_cache::shared().find(cleanKey,print)){i.cached=hit;i.cachedFrame=time;if(i.key.empty())i.key=key.str();traceWhat="cached";sharedHit=true;}
+    if(auto hit=frame_cache::shared().find(cleanKey,print)){i.cached=hit;i.cachedGpu.reset();i.cachedFrame=time;if(i.key.empty())i.key=key.str();traceWhat="cached";sharedHit=true;}
     tShared+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
    }
    // Frames-needed promised the host that this cached frame needs only itself:
    // use the clean it held even if both caches evicted it before render ran.
-   if(i.cachedFrame!=time&&pinned&&pinnedPrint==sourcePrint()){
-    i.cached=std::move(pinned);i.cachedFrame=time;if(i.key.empty())i.key=key.str();traceWhat="cached";sharedHit=useShared;
+   if(i.cachedFrame!=time&&(pinned||pinnedGpu)&&pinnedPrint==sourcePrint()){
+    i.cached=std::move(pinned);i.cachedGpu=std::move(pinnedGpu);i.cachedFrame=time;if(i.key.empty())i.key=key.str();traceWhat="cached";sharedHit=useShared&&i.cached!=nullptr;
    }
   }
   std::vector<float> working;std::shared_ptr<const std::vector<float>> original,preparedClean;
@@ -2155,6 +2259,21 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
    adrlog::info(i.label()+" Spanish frame "+std::to_string(time)+": no active strokes; current source only, cleaning engine bypassed");
   }else if(i.cachedFrame!=time){
    char error[2048]={};
+   GpuFramePtr pulledGpu;
+   const bool gpuFp64Cineon=directGpu&&adr_context_supports_fp64_cineon(context())!=0;
+   auto pushGpuFrame=[&](adr_sequence* seq,const GpuFramePtr& gf,bool all10Bit){
+    if(!st.encoding||all10Bit||gpuFp64Cineon){
+     const int cinMode=!st.encoding?0:(all10Bit?1:2);
+     const int pushed=adr_sequence_push_gpu(seq,gf.get(),cinMode,error,sizeof(error));
+     require(pushed==0,std::string("Advanced Dirt Removal upload: ")+error,kOfxStatFailed);
+    }else{
+     i.rgbBuf.resize(size_t(w)*h*3);
+     require(adr_gpu_frame_download(gf.get(),i.rgbBuf.data(),error,sizeof(error))==0,std::string("Advanced Dirt Removal upload: ")+error,kOfxStatFailed);
+     toLinear(i.rgbBuf.data(),i.rgbBuf.size(),i.linBuf);
+     const int pushed=adr_sequence_push(seq,i.linBuf.data(),size_t(w)*12,error,sizeof(error));
+     require(pushed==0,std::string("Advanced Dirt Removal upload: ")+error,kOfxStatFailed);
+    }
+   };
    if(windowed){
     // A fresh sequence over this frame's window only; no motion history.
     if(i.sequence)adr_sequence_destroy(i.sequence);i.sequence=nullptr;
@@ -2184,26 +2303,39 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
     require(seq!=nullptr,std::string("Advanced Dirt Removal sequence: ")+error,kOfxStatFailed);
     i.key=key.str();i.first=range[0];
     if(hashLogDir())hashLog("window "+std::to_string(w)+"x"+std::to_string(h)+" first="+std::to_string(first)+" last="+std::to_string(last)+" target="+std::to_string(time)+" key="+i.key);
-    i.scratch=floatPool()->acquire(size_t(w)*h*3);std::vector<float>& rgb=i.rgbBuf;std::vector<float>& lin=i.linBuf;
+    const bool useWindowGpu=directGpu&&!i.relativeNeighbours;
+    if(!useWindowGpu)i.scratch=floatPool()->acquire(size_t(w)*h*3);
+    std::vector<float>& rgb=i.rgbBuf;std::vector<float>& lin=i.linBuf;
     for(int next=adr_sequence_next_output(seq.get());next>=0&&next<=target;next=adr_sequence_next_output(seq.get())){
      require(!fx->abort(e),"render aborted",kOfxStatFailed);
      auto te=std::chrono::steady_clock::now();
-     const int produced=next==target?adr_sequence_pull(seq.get(),i.scratch.data(),size_t(w)*12,error,sizeof(error)):adr_sequence_skip(seq.get(),error,sizeof(error));
+     int produced=-1;
+     if(next==target){
+      if(useWindowGpu){adr_gpu_frame* f=nullptr;produced=adr_sequence_pull_gpu(seq.get(),&f,error,sizeof(error));if(produced>=0)pulledGpu=makeGpuFrame(f);}
+      else produced=adr_sequence_pull(seq.get(),i.scratch.data(),size_t(w)*12,error,sizeof(error));
+     }else produced=adr_sequence_skip(seq.get(),error,sizeof(error));
      tEngine+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-te).count();
      require(produced>=-1,std::string("Advanced Dirt Removal render: ")+error,kOfxStatFailed);
-     if(produced>=0){if(produced==target)hashFrame("out",time,i.scratch.data(),i.scratch.size());continue;}
+     if(produced>=0){if(produced==target&&!useWindowGpu)hashFrame("out",time,i.scratch.data(),i.scratch.size());continue;}
      const int pending=adr_sequence_next_source(seq.get());require(pending>=0,"Advanced Dirt Removal sequence stalled",kOfxStatFailed);
-     auto tf=std::chrono::steady_clock::now();
-     // The current frame is the one fingerprinted above, so cached results
-     // always describe the pixels that were cleaned.
-     const float* pixels=nullptr;
-     if(first+pending==vtime){ensureCurrentSource();pixels=currentSource.data();}
-     else if(!held.empty())pixels=held[size_t(pending)].data();
-     else{readSource(i,e,cad.toHost(first+pending),w,h,source.b,rgb);pixels=rgb.data();}
-     tFetch+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tf).count();
-     hashFrame("in",cad.toHost(first+pending),pixels,size_t(w)*h*3);
-     if(st.encoding){toLinear(pixels,size_t(w)*h*3,lin);pixels=lin.data();}
-     {const int pushed=adr_sequence_push(seq.get(),pixels,size_t(w)*12,error,sizeof(error));require(pushed==0,std::string("Advanced Dirt Removal upload: ")+error,kOfxStatFailed);}
+     if(useWindowGpu){
+      auto tf=std::chrono::steady_clock::now();
+      GpuFramePtr gf;bool a10=false;uint64_t pr=0;
+      if(first+pending==vtime){ensureCurrentSourceGpu();gf=currentSourceGpu;a10=currentAll10Bit;}
+      else gf=readSourceGpu(i,e,cad.toHost(first+pending),w,h,source.b,hostQueueHandle,st.encoding!=0,pr,a10);
+      tFetch+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tf).count();
+      pushGpuFrame(seq.get(),gf,a10);
+     }else{
+      auto tf=std::chrono::steady_clock::now();
+      const float* pixels=nullptr;
+      if(first+pending==vtime){ensureCurrentSource();pixels=currentSource.data();}
+      else if(!held.empty())pixels=held[size_t(pending)].data();
+      else{readSource(i,e,cad.toHost(first+pending),w,h,source.b,rgb);pixels=rgb.data();}
+      tFetch+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tf).count();
+      hashFrame("in",cad.toHost(first+pending),pixels,size_t(w)*h*3);
+      if(st.encoding){toLinear(pixels,size_t(w)*h*3,lin);pixels=lin.data();}
+      {const int pushed=adr_sequence_push(seq.get(),pixels,size_t(w)*12,error,sizeof(error));require(pushed==0,std::string("Advanced Dirt Removal upload: ")+error,kOfxStatFailed);}
+     }
     }
    }else{
    // Sequence indices count distinct frames (virtual times); identical to
@@ -2253,17 +2385,29 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
     int produced=-1;
     auto te=std::chrono::steady_clock::now();
     if(wanted){
-     i.scratch=floatPool()->acquire(size_t(w)*h*3);
-     // Render on a persistent worker thread while this (host) thread fetches the
-     // source frame the next request will need: host decode overlaps GPU work.
      const int ahead=adr_sequence_next_source(i.sequence);
-     i.pullWorker.start([&]{return adr_sequence_pull(i.sequence,i.scratch.data(),size_t(w)*12,error,sizeof(error));});
-     if(ahead>=0&&i.first+ahead<=std::min(vrange[1],vtime+kLookAhead)&&i.prefetchTime!=i.first+ahead){
-      try{i.prefetchPrint=readSource(i,e,cad.toHost(i.first+ahead),w,h,source.b,i.prefetch);i.prefetchTime=i.first+ahead;i.prefetchKey=i.key;}
-      catch(...){try{i.pullWorker.wait();}catch(...){}throw;}
+     if(directGpu){
+      i.pullWorker.start([&]{adr_gpu_frame* f=nullptr;int r=adr_sequence_pull_gpu(i.sequence,&f,error,sizeof(error));if(r>=0)pulledGpu=makeGpuFrame(f);return r;});
+      if(ahead>=0&&i.first+ahead<=std::min(vrange[1],vtime+kLookAhead)&&i.prefetchTime!=i.first+ahead){
+       try{
+        uint64_t pr=0;bool a10=false;
+        i.prefetchGpu=readSourceGpu(i,e,cad.toHost(i.first+ahead),w,h,source.b,hostQueueHandle,st.encoding!=0,pr,a10);
+        i.prefetchPrint=pr;i.prefetchGpuAll10Bit=a10;i.prefetchTime=i.first+ahead;i.prefetchKey=i.key;
+       }catch(...){try{i.pullWorker.wait();}catch(...){}throw;}
+      }
+      produced=i.pullWorker.wait();
+     }else{
+      i.scratch=floatPool()->acquire(size_t(w)*h*3);
+      // Render on a persistent worker thread while this (host) thread fetches the
+      // source frame the next request will need: host decode overlaps GPU work.
+      i.pullWorker.start([&]{return adr_sequence_pull(i.sequence,i.scratch.data(),size_t(w)*12,error,sizeof(error));});
+      if(ahead>=0&&i.first+ahead<=std::min(vrange[1],vtime+kLookAhead)&&i.prefetchTime!=i.first+ahead){
+       try{i.prefetchPrint=readSource(i,e,cad.toHost(i.first+ahead),w,h,source.b,i.prefetch);i.prefetchGpu.reset();i.prefetchTime=i.first+ahead;i.prefetchKey=i.key;}
+       catch(...){try{i.pullWorker.wait();}catch(...){}throw;}
+      }
+      produced=i.pullWorker.wait();
+      if(produced>=0)hashFrame("out",cad.toHost(i.first+produced),i.scratch.data(),i.scratch.size());
      }
-     produced=i.pullWorker.wait();
-     if(produced>=0)hashFrame("out",cad.toHost(i.first+produced),i.scratch.data(),i.scratch.size());
     }
     else produced=adr_sequence_skip(i.sequence,error,sizeof(error));
     require(produced>=-1,std::string("Advanced Dirt Removal render: ")+error,kOfxStatFailed);
@@ -2271,27 +2415,125 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
     if(produced>=0)continue;
     const int pending=adr_sequence_next_source(i.sequence);require(pending>=0,"Advanced Dirt Removal sequence stalled",kOfxStatFailed);
     const int srcTime=i.first+pending;  // virtual; the host frame is cad.toHost(srcTime)
-    auto tf=std::chrono::steady_clock::now();
-    const float* pixels=nullptr;uint64_t fetchedPrint=0;
-    if(srcTime==vtime){ensureCurrentSource();pixels=currentSource.data();fetchedPrint=currentPrint;if(i.prefetchTime==srcTime)i.prefetchTime=std::numeric_limits<int>::min();}
-    else if(i.prefetchTime==srcTime&&i.prefetchKey==i.key){pixels=i.prefetch.data();fetchedPrint=i.prefetchPrint;i.prefetchTime=std::numeric_limits<int>::min();}
-    else{fetchedPrint=readSource(i,e,cad.toHost(srcTime),w,h,source.b,rgb);pixels=rgb.data();}
-    if(srcTime!=vtime&&cad.identity()&&!i.relativeNeighbours){
-     i.fetchedPrints[srcTime]=fetchedPrint;
-     while(!i.fetchedPrints.empty()&&i.fetchedPrints.begin()->first<time-kWarmupBack)i.fetchedPrints.erase(i.fetchedPrints.begin());
+    if(directGpu){
+     auto tf=std::chrono::steady_clock::now();
+     GpuFramePtr gf;uint64_t fetchedPrint=0;bool a10=false;
+     if(srcTime==vtime){ensureCurrentSourceGpu();gf=currentSourceGpu;fetchedPrint=currentPrint;a10=currentAll10Bit;if(i.prefetchTime==srcTime){i.prefetchTime=std::numeric_limits<int>::min();i.prefetchGpu.reset();}}
+     else if(i.prefetchTime==srcTime&&i.prefetchKey==i.key&&i.prefetchGpu){gf=std::move(i.prefetchGpu);fetchedPrint=i.prefetchPrint;a10=i.prefetchGpuAll10Bit;i.prefetchTime=std::numeric_limits<int>::min();}
+     else{gf=readSourceGpu(i,e,cad.toHost(srcTime),w,h,source.b,hostQueueHandle,st.encoding!=0,fetchedPrint,a10);}
+     if(srcTime!=vtime&&cad.identity()&&!i.relativeNeighbours){
+      i.fetchedPrints[srcTime]=fetchedPrint;
+      while(!i.fetchedPrints.empty()&&i.fetchedPrints.begin()->first<time-kWarmupBack)i.fetchedPrints.erase(i.fetchedPrints.begin());
+     }
+     tFetch+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tf).count();
+     pushGpuFrame(i.sequence,gf,a10);
+    }else{
+     auto tf=std::chrono::steady_clock::now();
+     const float* pixels=nullptr;uint64_t fetchedPrint=0;
+     if(srcTime==vtime){ensureCurrentSource();pixels=currentSource.data();fetchedPrint=currentPrint;if(i.prefetchTime==srcTime)i.prefetchTime=std::numeric_limits<int>::min();}
+     else if(i.prefetchTime==srcTime&&i.prefetchKey==i.key&&!i.prefetch.empty()){pixels=i.prefetch.data();fetchedPrint=i.prefetchPrint;i.prefetchTime=std::numeric_limits<int>::min();}
+     else{fetchedPrint=readSource(i,e,cad.toHost(srcTime),w,h,source.b,rgb);pixels=rgb.data();}
+     if(srcTime!=vtime&&cad.identity()&&!i.relativeNeighbours){
+      i.fetchedPrints[srcTime]=fetchedPrint;
+      while(!i.fetchedPrints.empty()&&i.fetchedPrints.begin()->first<time-kWarmupBack)i.fetchedPrints.erase(i.fetchedPrints.begin());
+     }
+     tFetch+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tf).count();
+     hashFrame("in",cad.toHost(srcTime),pixels,size_t(w)*h*3);
+     if(st.encoding){toLinear(pixels,size_t(w)*h*3,lin);pixels=lin.data();}
+     {const int pushed=adr_sequence_push(i.sequence,pixels,size_t(w)*12,error,sizeof(error));require(pushed==0,std::string("Advanced Dirt Removal upload: ")+error,kOfxStatFailed);}
     }
-    tFetch+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tf).count();
-    hashFrame("in",cad.toHost(srcTime),pixels,size_t(w)*h*3);
-    if(st.encoding){toLinear(pixels,size_t(w)*h*3,lin);pixels=lin.data();}
-    {const int pushed=adr_sequence_push(i.sequence,pixels,size_t(w)*12,error,sizeof(error));require(pushed==0,std::string("Advanced Dirt Removal upload: ")+error,kOfxStatFailed);}
    }
    }
-   i.cached=makeRecycledFrame(std::move(i.scratch));i.cachedFrame=time;i.sourcePrints[time]=sourcePrint();
-   if(useShared){const uint64_t print=sourcePrint();auto t0=std::chrono::steady_clock::now();frame_cache::shared().put(cleanKey,print,i.cached);tShared+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();}
-   // Every node keeps a small bounded LRU window of cleaned frames around recent
-   // renders, so a downstream stacked node, a seek, or a scrub does not clean
-   // them again. Both per-node (1 GiB, up to 24 frames) and process-wide budgets
-   // are enforced so long renders never grow memory (issue #9).
+   if(pulledGpu){
+    i.cachedGpu=std::move(pulledGpu);i.cached.reset();i.cachedFrame=time;i.sourcePrints[time]=sourcePrint();
+    // Bounded GPU-resident LRU window (up to 4 frames / 768 MiB VRAM) so scrubs and
+    // stacked nodes hit GPU memory directly without PCIe downloads.
+    const size_t gbytes=adr_gpu_frame_bytes(i.cachedGpu.get());
+    const uint64_t print=sourcePrint();
+    std::lock_guard<std::mutex> g(i.pinLock);
+    auto& slot=i.recentGpu[cleanKey];
+    if(slot.bytes)i.recentGpuBytes-=slot.bytes;
+    slot=Instance::RecentGpuEntry{print,i.cachedGpu,gbytes,++i.recentClock};
+    i.recentGpuBytes+=gbytes;
+    constexpr size_t kMaxRecentGpuBytes=768u*1024u*1024u;
+    while(i.recentGpu.size()>4||i.recentGpuBytes>kMaxRecentGpuBytes){
+     auto victim=i.recentGpu.end();
+     for(auto it=i.recentGpu.begin();it!=i.recentGpu.end();++it){
+      if(it->first==cleanKey&&i.recentGpu.size()>1)continue;
+      if(victim==i.recentGpu.end()||it->second.used<victim->second.used)victim=it;
+     }
+     if(victim==i.recentGpu.end())break;
+     i.recentGpuBytes-=victim->second.bytes;i.recentGpu.erase(victim);
+    }
+   }else{
+    i.cached=makeRecycledFrame(std::move(i.scratch));i.cachedGpu.reset();i.cachedFrame=time;i.sourcePrints[time]=sourcePrint();
+    if(useShared){const uint64_t print=sourcePrint();auto t0=std::chrono::steady_clock::now();frame_cache::shared().put(cleanKey,print,i.cached);tShared+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();}
+    // Every node keeps a small bounded LRU window of cleaned frames around recent
+    // renders, so a downstream stacked node, a seek, or a scrub does not clean
+    // them again. Both per-node (1 GiB, up to 24 frames) and process-wide budgets
+    // are enforced so long renders never grow memory (issue #9).
+    {
+     const size_t bytes=i.cached->size()*sizeof(float),keep=paint::cacheFrames(bytes);
+     if(keep){
+      const uint64_t print=sourcePrint();
+      std::lock_guard<std::mutex> g(i.pinLock);
+      auto& slot=i.recent[cleanKey];
+      if(slot.bytes){i.recentBytes-=slot.bytes;recentTotalBytes-=slot.bytes;}
+      slot=Instance::RecentEntry{print,i.cached,bytes,++i.recentClock};
+      i.recentBytes+=bytes;recentTotalBytes+=bytes;
+      while(i.recent.size()>keep||recentTotalBytes.load()>recentBudget()){
+       auto victim=i.recent.end();
+       for(auto it=i.recent.begin();it!=i.recent.end();++it){
+        if(it->first==cleanKey&&i.recent.size()>1)continue;
+        if(victim==i.recent.end()||it->second.used<victim->second.used)victim=it;
+       }
+       if(victim==i.recent.end())break;
+       i.recentBytes-=victim->second.bytes;recentTotalBytes-=victim->second.bytes;i.recent.erase(victim);
+      }
+     }
+    }
+   }
+  }
+  trace(&i,time-range[0],traceLive,traceWhat,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-traceStart).count(),tFetch,tEngine);
+  {const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-traceStart).count();
+   if(traceWhat[0]=='c')++i.servedCached;else if(!skipCleaning){++i.rendered;i.renderMs+=ms;}
+   if(hostTime!=time)adrlog::info(i.label()+" frame "+std::to_string(hostTime)+" repeats frame "+std::to_string(time)+": same cleaned picture");
+   char line[240];std::snprintf(line,sizeof line," frame %d (%d/%d) %s in %.1f ms (host fetch %.1f, GPU %.1f, shared cache %.1f)",time,index+1,count,prepared?"prepared (no cleaning)":skipCleaning?"unchanged (no cleaning)":sharedHit?"from shared cache":traceWhat[0]=='c'?"from cache":"rendered",ms,tFetch,tEngine,tShared);
+   adrlog::info(i.label()+line);}
+  // Finishing: Cineon delta, auto recovery, the Mask input, limits and views. Skipped (output = the
+  // engine's picture) when none of them is active.
+  std::vector<float>& finished=i.finishedBuf;
+  std::vector<float>& enc=i.encBuf;
+  std::vector<float> mm,ms;
+  const bool haveMask=sourceKind!=1&&!builtInBrush&&readMask(i,time,w,h,source.b,mm,ms);  // with Additional source the mask input may carry the original
+  const bool finishActive=prepared||st.mode||haveMask||painted||st.maskMode==2||st.rect||st.frames||st.amount<1||st.view!=0;
+  // Zero-copy GPU-to-GPU direct output path: validates finite on GPU (1 KB check) and writes
+  // directly into host GPU output buffer with zero PCIe image transfers.
+  const bool canDirectOutput=directGpu&&!prepared&&!skipCleaning&&!finishActive&&window==source.b&&i.cachedGpu!=nullptr&&
+                             (st.encoding==0||adr_context_supports_fp64_cineon(context())!=0);
+  if(canDirectOutput){
+   const auto tw=std::chrono::steady_clock::now();
+   if(st.encoding)ensureCurrentSourceGpu();
+   require(!fx->abort(e),"render aborted",kOfxStatFailed);
+   char err[1024]={};
+   const int cinDelta=st.encoding?(currentAll10Bit?1:2):0;
+   const int stPack=adr_gpu_pack_host_output(context(),i.cachedGpu.get(),st.encoding?currentSourceGpu.get():nullptr,
+                                             sourceAllAlphaOne?nullptr:source.rawGpuPtr,source.rawGpuBytes,
+                                             output.rawGpuPtr,output.rawGpuBytes,hostQueueHandle,w,h,
+                                             source.stride,output.stride,output.channels,sourceAllAlphaOne?1:0,
+                                             cinDelta,err,sizeof(err));
+   require(stPack==0,std::string(err[0]?err:"GPU host output pack failed"),kOfxStatFailed);
+   completeTiming.success=true;
+   trace(&i,time-range[0],-1,"write-gpu",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tw).count());
+   return kOfxStatOK;
+  }
+  // Fallback / finishing path: lazily download GPU-resident cleaned frame once if needed.
+  if(!prepared&&!skipCleaning&&!i.cached&&i.cachedGpu){
+   auto buf=floatPool()->acquire(size_t(w)*h*3);
+   char err[1024]={};
+   require(adr_gpu_frame_download(i.cachedGpu.get(),buf.data(),err,sizeof(err))==0,std::string(err[0]?err:"GPU cleaned download failed"),kOfxStatFailed);
+   i.cached=makeRecycledFrame(std::move(buf));
+   if(useShared)frame_cache::shared().put(cleanKey,sourcePrint(),i.cached);
    {
     const size_t bytes=i.cached->size()*sizeof(float),keep=paint::cacheFrames(bytes);
     if(keep){
@@ -2313,24 +2555,8 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
     }
    }
   }
-  trace(&i,time-range[0],traceLive,traceWhat,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-traceStart).count(),tFetch,tEngine);
-  {const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-traceStart).count();
-   if(traceWhat[0]=='c')++i.servedCached;else if(!skipCleaning){++i.rendered;i.renderMs+=ms;}
-   if(hostTime!=time)adrlog::info(i.label()+" frame "+std::to_string(hostTime)+" repeats frame "+std::to_string(time)+": same cleaned picture");
-   char line[240];std::snprintf(line,sizeof line," frame %d (%d/%d) %s in %.1f ms (host fetch %.1f, GPU %.1f, shared cache %.1f)",time,index+1,count,prepared?"prepared (no cleaning)":skipCleaning?"unchanged (no cleaning)":sharedHit?"from shared cache":traceWhat[0]=='c'?"from cache":"rendered",ms,tFetch,tEngine,tShared);
-   adrlog::info(i.label()+line);}
   const float* pixels=preparedClean?preparedClean->data():prepared||skipCleaning?working.data():i.cached->data();
-  // Finishing: Cineon delta, auto recovery, the Mask input, limits and views. Skipped (output = the
-  // engine's picture) when none of them is active.
-  std::vector<float>& finished=i.finishedBuf;
-  std::vector<float>& enc=i.encBuf;
-  {std::vector<float> mm,ms;
-   // Existing projects retain the optional external-mask route. Once the
-   // built-in brush is used, its document owns manual recovery on every frame,
-   // including frames without a stroke and while editing is switched off.
-   const bool haveMask=sourceKind!=1&&!builtInBrush&&readMask(i,time,w,h,source.b,mm,ms);  // with Additional source the mask input may carry the original
-   // Spanish dirt removal with nothing painted leaves the picture unrepaired.
-   const bool finishActive=prepared||st.mode||haveMask||painted||st.maskMode==2||st.rect||st.frames||st.amount<1||st.view!=0;
+  {
    const bool active=st.encoding||finishActive;
    if(active){
     const std::vector<float>* sourcePixels=prepared?original.get():skipCleaning?&working:nullptr;
@@ -2366,6 +2592,8 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
      pixels=rep;
     }
    }}
+  output.ensureStaged(false);
+  if(!(output.depth==PixelDepth::Float&&source.depth==PixelDepth::Float&&output.channels==4&&sourceAllAlphaOne))source.ensureStaged(true);
   // Validate every sample before publishing any output pixel. On staged GPU/Metal
   // outputs with a full-frame window, nothing reaches the host until output.publish(),
   // so validate and pack RGB->RGBA in a single memory pass.

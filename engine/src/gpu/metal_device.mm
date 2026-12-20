@@ -58,6 +58,26 @@ class MetalDevice final : public Device {
   std::string name() const override { return device_.name.UTF8String; }
   std::string backend() const override { return "metal"; }
   void* native_queue() const override { return (__bridge void*)queue_; }
+  bool host_gpu_compatible(const char* transport, void* host_handle) const override {
+    if (!transport || std::strcmp(transport, "metal") != 0 || !host_handle) return false;
+    id<MTLCommandQueue> hq = (__bridge id<MTLCommandQueue>)host_handle;
+    return hq != nil && hq.device == device_;
+  }
+  void wait_host_queue(void* host_queue) override {
+    if (!host_queue) return;
+    @autoreleasepool {
+      id<MTLCommandQueue> hq = (__bridge id<MTLCommandQueue>)host_queue;
+      if (hq == queue_) return;
+      id<MTLCommandBuffer> cb = [hq commandBuffer];
+      if (!cb) throw Error("Metal interop: failed to create host sync buffer");
+      [cb commit];
+      [cb waitUntilCompleted];
+    }
+  }
+  void signal_host_queue(void* host_queue) override {
+    (void)host_queue;
+    synchronize();
+  }
 
   void upload(const Buffer& dst, const void* src, size_t bytes, size_t offset) override {
     if (!bytes) return;

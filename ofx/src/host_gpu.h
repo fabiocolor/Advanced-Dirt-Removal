@@ -29,6 +29,9 @@ public:
 };
 bool gpuTransportActive() noexcept;
 const char* gpuTransportName() noexcept;
+GpuBackend gpuTransportBackend() noexcept;
+void* gpuHostContext() noexcept;
+void* gpuHostQueue() noexcept;
 void gpuHostReleaseStatus(int status) noexcept;
 class GpuImage {
 public:

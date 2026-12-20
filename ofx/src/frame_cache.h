@@ -55,18 +55,32 @@ inline size_t defaultBudget(){
  return size_t(b);
 }
 
-// 64-bit row hash matching fingerprint(), so callers can hash cache-hot rows inline.
-inline uint64_t hashRow(const float* row,size_t perRow,int r){
- const unsigned char*p=reinterpret_cast<const unsigned char*>(row);const size_t n=perRow*sizeof(float);
- uint64_t h=0x9e3779b97f4a7c15ull^uint64_t(r);size_t k=0;
- for(;k+8<=n;k+=8){uint64_t x;std::memcpy(&x,p+k,8);h^=x;h*=0xff51afd7ed558ccdull;h^=h>>29;}
- for(;k<n;++k){h^=p[k];h*=0x100000001b3ull;}
- return h;
+inline uint32_t fmix32(uint32_t h){
+ h^=h>>16;h*=0x85ebca6bu;
+ h^=h>>13;h*=0xc2b2ae35u;
+ h^=h>>16;return h;
 }
-inline uint64_t combineRows(const std::vector<uint64_t>&part,size_t totalFloats){
- uint64_t h=0xcbf29ce484222325ull^uint64_t(totalFloats);
- for(uint64_t x:part){h^=x+0x9e3779b97f4a7c15ull+(h<<6)+(h>>2);}
- return h;
+// Order-independent 64-bit dual-sum row hash matching the GPU host_unpack_f32
+// kernel bit-for-bit across CPU, CUDA, Metal, and OpenCL.
+inline uint64_t hashRow(const float* row,size_t perRow,int r){
+ const size_t w=perRow/3;
+ uint32_t sum_lo=0,sum_hi=0;
+ const uint32_t rowBase=uint32_t(size_t(r)*w);
+ for(size_t x=0;x<w;++x){
+  uint32_t rb,gb,bb;
+  std::memcpy(&rb,row+x*3+0,4);
+  std::memcpy(&gb,row+x*3+1,4);
+  std::memcpy(&bb,row+x*3+2,4);
+  const uint32_t up=rowBase+uint32_t(x);
+  sum_lo+=fmix32(rb^(gb*0x9e3779b1u)^(up*0x85ebca77u));
+  sum_hi+=fmix32(bb^(rb*0xc2b2ae3du)^((up+1u)*0x27d4eb2fu));
+ }
+ return (uint64_t(sum_hi)<<32)|uint64_t(sum_lo);
+}
+inline uint64_t combineRows(const std::vector<uint64_t>&part,size_t){
+ uint32_t sum_lo=0,sum_hi=0;
+ for(uint64_t x:part){sum_lo+=uint32_t(x);sum_hi+=uint32_t(x>>32);}
+ return (uint64_t(sum_hi)<<32)|uint64_t(sum_lo);
 }
 // 64-bit fingerprint of float samples, independent of thread count.
 template<class Parallel> uint64_t fingerprint(const std::vector<float>&v,int rows,Parallel parallel){
