@@ -570,3 +570,12 @@ KERNEL void host_cineon_delta_pack_f32(GLOBAL const float* cleaned_lin, GLOBAL c
     host_dst[out_off + 3] = p.all_alpha_one ? 1.0f : host_src[dy * p.src_stride_floats + x * 4 + 3];
   }
 }
+
+/* Coalesced 2D GPU-to-GPU host image passthrough copy (for untouched Spanish frames). */
+KERNEL void host_copy_f32(GLOBAL const float* host_src, GLOBAL float* host_dst, PARAMS(HostPackParams) KARGS) {
+  const int x = GID_X, y = GID_Y;
+  if (x >= p.w || y >= p.h) return;
+  const int so = y * p.src_stride_floats + x * p.channels;
+  const int doff = y * p.dst_stride_floats + x * p.channels;
+  for (int c = 0; c < p.channels; ++c) host_dst[doff + c] = host_src[so + c];
+}
