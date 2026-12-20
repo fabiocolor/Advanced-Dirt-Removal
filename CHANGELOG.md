@@ -26,15 +26,37 @@ Changed
   - Ported Detail guard difference detection, ROI extraction, feathered masking
     and blending onto the GPU (cutting Detail guard overhead from ~2–3× slower to
     a few milliseconds per frame across Metal, CUDA and OpenCL).
-  - Optimized core GPU kernels across Metal, CUDA and OpenCL (hardware 4-byte SAD
+  - Optimised core GPU kernels across Metal, CUDA and OpenCL (hardware 4-byte SAD
     instructions on CUDA/AMD OpenCL and SWAR lanes on Metal, compacted active-block
-    byte searches, tiled Gaussian/contrast/finish passes, GPU-side bounds init,
-    and batched scene-error downloads) while preserving bit-exact output on all
-    58 reference engine hashes.
-  - Optimized OFX host GPU transport and backends: Apple Silicon zero-copy Shared
-    input path, pooled staging buffers, unbroken Metal compute encoders, pinned
-    CUDA staging buffers, persistent OFX row thread pool and single-pass source
-    packing.
+    byte searches, exact branch-and-bound motion search and regularisation,
+    self-checking adaptive L1/L0 motion search, concurrent Metal command
+    dispatch, tiled Gaussian/contrast/finish passes, GPU-side bounds init, and
+    batched scene-error downloads) while preserving bit-exact output on all 58
+    reference engine hashes.
+  - Added zero-copy GPU-to-GPU host transport for CUDA and Metal in DaVinci
+    Resolve, GPU-side finishing (`Restored`, `Auto recovery matte`, `Red
+    difference`, `True difference`, `High frequency`, Cineon delta and paint
+    blending directly into host GPU output with no PCIe round-trips), zero-copy
+    GPU passthrough for untouched Spanish dirt removal frames (~1 ms/frame),
+    pooled staging buffers, persistent OFX row thread pool and single-pass
+    source packing. Real-time 24 fps playback on 2K Cineon log scans with Auto
+    recovery on.
+- **Faster Auto recovery (AI) and Find dirt (shot)**:
+  - Added pure IEEE-754 FP32 double-buffered CUDA convolution kernels
+    (`nn_conv_cuda_m32`, `nn_conv_cuda_m64`, `nn_conv_cuda_m128`) and Apple
+    Silicon Metal `simdgroup_float8x8` matrix kernels (`nn_conv_matrix`,
+    `nn_conv_matrix_m32` for `co <= 32` layers) with zero external library
+    dependencies.
+  - Moved Auto recovery pre-processing and 13-channel crop extraction onto the
+    GPU, skipped unused enlargement outputs on neighbouring frames, replaced
+    full-frame label scans with O(active) counting-sort sparse mask scatter,
+    batched whole-frame dirt-detection filter inference, and added persistent
+    worker thread pools, mathematically exact fused smoothing in the neighbour
+    test, and reusable scratch buffers.
+  - On 48 frames of 2K Cineon log footage in DaVinci Resolve Studio (NVIDIA
+    RTX 4500 Ada, CUDA), whole-shot **Calculate recovery** dropped from 53 s to
+    10.1 s (5.2× faster) and stacked Spanish **Find dirt (shot)** dropped from
+    54.0 s to 14.9 s (3.6× faster), with identical output across backends.
 
 ## 2.2.0
 

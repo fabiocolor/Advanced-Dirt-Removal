@@ -9,10 +9,10 @@ Free, open-source OFX plugin that removes dust and dirt from film scans, for
 DaVinci Resolve, Nuke and other OFX hosts. Built for archives, educators and
 small restoration projects.
 
-![Advanced Dirt Removal 2.2](assets/documentation/demo-2.2.gif)
+![Advanced Dirt Removal showcase](assets/documentation/demo-2.3.gif)
 
-[Full-quality MP4 (1080p60, 59 s)](assets/documentation/demo-2.2.mp4). The
-pictures are real 2.2 output; the Resolve control panels and the terminal are
+[Full-quality MP4 (1080p60, 43 s)](assets/documentation/demo-2.3.mp4). The
+pictures are real engine output; the Resolve control panels and the terminal are
 redrawn so they stay readable.
 
 It looks for dirt, dust and sparkle that appear in a single frame and fills
@@ -34,7 +34,10 @@ One effect does everything:
 - **Paint in the viewer (Resolve):** paint where you want the original back,
   or where you want dust removed, directly in the effect's viewer. Other hosts
   use the Mask input.
-- **Auto recovery & Dirt check:** a built-in recovery model gives back repaired
+- **Detail guard (high frequency):** fast, opt-in GPU protection that checks
+  repaired spots against neighbouring frames and puts back real moving detail
+  (grain, edges, highlights) live during playback with no pre-calculation.
+- **Auto recovery (AI) & Dirt check:** a built-in recovery model gives back repaired
   spots that look like real picture detail, while **Dirt check** keeps the
   repair on one-frame dirt (blobs, hairs, fibres, specks). You can paint on top
   of its matte to add or remove areas.
@@ -83,13 +86,16 @@ repaired.
 
 Sources: [SOURCES.md](assets/documentation/SOURCES.md).
 
-> **New in 2.2.** **Repeated frames** cleans 16/18 fps on 24 fps timelines and
-> optical holds in one pass with byte-identical copies (#10). **Dirt check**
-> keeps repairs on stubborn one-frame dirt in Auto recovery, **Find dirt**
-> proposes editable Spanish dirt brushes for a frame or whole shot, **High
-> frequency** view helps inspect fine detail while painting, Auto recovery uses
-> updated weights (default Confidence 0.50, range down to 0.20), and the `adr`
-> command-line tool now ships for macOS, Windows and Linux.
+> **What's new (unreleased on this branch).** **Detail guard (high frequency)**
+> adds live, GPU-accelerated detail protection with no pre-calculation, the
+> Inspector is simplified to four everyday **Cleaning** controls (with expert
+> options tucked into **Advanced cleaning** and **Auto recovery (AI)** cleanly
+> separated), zero-copy GPU host transport and bit-exact GPU engine
+> optimisations deliver real-time 24 fps 2K Cineon log playback in DaVinci
+> Resolve (including with Auto recovery on and untouched Spanish passthrough),
+> and pure FP32 GPU neural-network kernels speed up **Calculate recovery** by
+> up to 5× and **Find dirt (shot)** by up to 3.6× with identical output across
+> every backend.
 > [Changelog](CHANGELOG.md) · [What was tested](docs/TESTED.md)
 
 ## Install
@@ -158,13 +164,11 @@ on the left and the plugin controls on the right
 | Control group | Controls |
 | --- | --- |
 | Top | Input encoding, View |
-| Repeated frames | Repeated frames (Off / Every N frames / Detect), Copies per frame, First new frame, Copy tolerance |
-| Detection | Analyse, Remove dark spots, Remove light spots, Sensitivity, Extra sensitivity, Analysis detail, Limit spot size, Largest spot, Extended-range input |
-| Processing | Repair amount, Blend repairs, Blend amount |
-| Safeguards | Motion guard, Shot changes, Shot-change guard, Flash guard, Detail guard |
+| Cleaning | Sensitivity, Motion guard, Detail guard (high frequency), Analyse |
+| Auto recovery (AI) | Method (Mode in other hosts), Auto recovery (AI), Dirt check, Confidence, Calculate recovery, Calculation, Matte folder |
 | Paint (Resolve) | Method (Recovery / Spanish dirt removal), Paint in viewer, Show strokes, Tool, Brush, Size, Softness, Undo paint, Redo paint, Strokes, Dirt brushes, Brush options, Source setup |
-| Recovery | Method (Mode in other hosts), Calculate recovery, Auto recovery, Dirt check, Confidence, Matte folder |
-| Cleaning defaults (Resolve) | Save as my default, Load my default, Use factory settings |
+| Advanced cleaning | Remove dark spots, Remove light spots, Repair amount, Blend repairs, Blend amount, Extra sensitivity, Analysis detail, Limit spot size, Largest spot, Shot changes, Shot-change guard, Flash guard, Extended-range input, Cleaning defaults (Resolve) |
+| Repeated frames | Repeated frames (Off / Every N frames / Detect), Copies per frame, First new frame, Copy tolerance |
 | View options | Difference threshold, Red difference intensity, Red highlight opacity, Grayscale background, Difference gain, High frequency sigma, High frequency gain |
 
 ### Held frames and optical effects

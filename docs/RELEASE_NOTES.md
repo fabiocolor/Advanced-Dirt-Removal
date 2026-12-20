@@ -22,7 +22,7 @@ standalone `adr` command-line tool for macOS, Windows and Linux.
   soft-edged Spanish dirt removal strokes for the current frame or the entire
   shot directly inside DaVinci Resolve, with a progress panel and **Cancel**.
   Designed for a two-node workflow: run automatic cleaning + Auto recovery on
-  node 1, then finalize remaining spots with **Find dirt (shot)** and manual
+  node 1, then finalise remaining spots with **Find dirt (shot)** and manual
   painting on node 2.
 - **High frequency view.** Displays the restored picture minus a Gaussian blur
   amplified around 0.5 grey, with **High frequency sigma** and **High frequency
@@ -59,7 +59,7 @@ standalone `adr` command-line tool for macOS, Windows and Linux.
   its own neighbours so every frame renders cleanly, including the last frame.
 - **Grainy 4K auto-recovery memory use and speed.** Streams 64-crop batches
   (~21 MB constant buffer instead of multi-GB allocations on grainy 4K scans)
-  and optimizes neural-network convolution kernels across Metal, CUDA, OpenCL
+  and optimises neural-network convolution kernels across Metal, CUDA, OpenCL
   and CPU with bit-identical output.
 - **Windows Cancel on Find dirt (shot).** The progress window stays responsive
   independently of Resolve's UI thread.

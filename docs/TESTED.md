@@ -8,6 +8,44 @@ Anything not listed has not been tried. Please report results from other hosts,
 systems and GPUs in [GitHub Issues](https://github.com/fabiocolor/Advanced-Dirt-Removal/issues),
 with the diagnostic log.
 
+## Unreleased (Detail guard & performance)
+
+December 2026. Checked across macOS (Apple M5 Pro), Windows 11 (NVIDIA RTX 4500
+Ada and NVIDIA RTX 5090), and Linux x86-64 (AMD Radeon 680M). Every backend
+matches all 58 reference engine hashes byte for byte and passes the OFX contract
+test and unit tests.
+
+| System | Checks | Result |
+| --- | --- | --- |
+| macOS 27, Apple M5 Pro | `tools/check_release.py build --backends metal,opencl,cpu` (58 engine cases + OFX contract on Metal, OpenCL and CPU); `ctest` 4/4 (including `adr_host_metal_transport`); 3-way **Detail guard** parity (Metal == OpenCL == CPU) on 2K 35mm film footage; 14-case Metal plugin-vs-CLI parity (`cli/tests/parity.py`, including Cineon log, views, Spanish/Recovery boxes, mask sequence and Auto recovery); 10-frame 2K Cineon log Auto recovery and Find dirt CLI checks | Passed (`build: passed`, `14/14` plugin parity, `10/10` exact DPX SHA-256 matching CUDA) |
+| Windows 11, NVIDIA RTX 4500 Ada & RTX 5090 | Multi-arch CUDA (`sm_75`–`sm_120`), OpenCL and CPU: 58 engine cases + OFX contract on CUDA, OpenCL and CPU; `ctest` 4/4 (including `adr_host_gpu_transport`); 10-frame and 48-frame 2K Cineon log Auto recovery, Dirt check and Find dirt CLI checks (`10/10` and `48/48` bit-exact DPX SHA-256); live DaVinci Resolve Studio 21.2.2 Color-page 2-node reel workflow (48 frames, 2072×1584 Cineon log) | Passed (`build: passed`, `10/10` and `48/48` exact DPX SHA-256 across RTX 4500 Ada & RTX 5090) |
+| Linux x86-64, AMD Radeon 680M | `tools/check_release.py build --backends opencl` and `--backends cpu` (58 engine cases + OFX contract on OpenCL and CPU); `ctest` 4/4; `ofx/tests/repeated_frames.py` through built OFX plugin on OpenCL (`passed: true`, all one-pass frames byte-identical to two-pass); `tests/test_release_tools.py` (4/4 OK) | Passed |
+
+### Live DaVinci Resolve Studio 21.2.2 reel workflow (Windows 11, NVIDIA RTX 4500 Ada, CUDA)
+
+48-frame 2072×1584 10-bit Cineon log 35mm film scan on a 24 fps timeline, two
+serial Color-page nodes (Node 01: Recovery + Auto recovery; Node 02: Spanish
+dirt removal + Find dirt):
+
+| Step | Before | After | Speedup |
+| --- | ---: | ---: | ---: |
+| Node 01 **Calculate recovery** (48 frames, cold) | 53 s (1.11 s/f) | 10.1 s (0.22 s/f) | 5.2× |
+| Node 02 stacked Spanish **Find dirt (shot)** (48 frames) | 54.0 s (1.13 s/f) | 14.9 s (0.31 s/f) | 3.6× |
+| Node 01 playback with **Auto recovery** on (zero-copy GPU finishing) | 24 fps (35.9 ms/f) | 24 fps (25.4 ms/f median) | Real-time |
+| Node 02 untouched Spanish frames (zero-copy GPU passthrough) | ~35 ms/f | ~1.3 ms/f | ~25× |
+
+### Multi-machine 2K Cineon log CLI timings (10 frames, 2072×1584, 10-bit DPX)
+
+All runs verified `10/10` byte-identical output DPX SHA-256 and `29/29`
+identical Find dirt brush proposals across RTX 4500 Ada, RTX 5090 and Apple M5
+Pro:
+
+| Hardware / backend | Auto recovery | Find dirt (Spanish) | Auto recovery + Dirt check |
+| --- | ---: | ---: | ---: |
+| NVIDIA RTX 4500 Ada (CUDA) | 2.12 s (4.73 fps) | 4.90 s (2.04 fps) | 4.39 s (2.28 fps) |
+| NVIDIA RTX 5090 (CUDA) | 1.44 s (6.96 fps) | 2.73 s (3.66 fps) | 2.59 s (3.87 fps) |
+| Apple M5 Pro (Metal) | 4.92 s (2.03 fps) | 11.04 s (0.91 fps) | 14.71 s (0.68 fps) |
+
 ## Version 2.2.0
 
 December 2026. Built from commit `b1d625d` across macOS (universal
