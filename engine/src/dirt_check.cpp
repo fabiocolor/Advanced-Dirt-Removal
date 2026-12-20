@@ -10,10 +10,12 @@
 // while the area around the spot does line up, the spot keeps its repair.
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -28,19 +30,86 @@ void set_error(char* error, int bytes, const char* message) {
   error[bytes - 1] = 0;
 }
 
+struct DirtPool {
+  std::mutex lock;
+  std::condition_variable cv, done_cv;
+  std::vector<std::thread> workers;
+  const std::function<void(int, int)>* task = nullptr;
+  int n = 0, chunk = 16, active_workers = 0, gen = 0, rem = 0;
+  bool stop = false;
+  DirtPool() {
+    const int t = std::max(1, std::min(16, int(std::thread::hardware_concurrency())));
+    for (int id = 1; id < t; ++id) {
+      workers.emplace_back([this, id] {
+        int seen = 0;
+        for (;;) {
+          const std::function<void(int, int)>* fn = nullptr;
+          int total = 0, ch = 16, aw = 0;
+          {
+            std::unique_lock<std::mutex> ul(lock);
+            cv.wait(ul, [&] { return stop || gen != seen; });
+            if (stop) return;
+            seen = gen;
+            fn = task;
+            total = n;
+            ch = chunk;
+            aw = active_workers;
+          }
+          if (id < aw) {
+            const int a = id * ch, b = std::min(total, a + ch);
+            if (a < b) (*fn)(a, b);
+          }
+          std::lock_guard<std::mutex> g(lock);
+          if (--rem == 0) done_cv.notify_one();
+        }
+      });
+    }
+  }
+  ~DirtPool() {
+    {
+      std::lock_guard<std::mutex> g(lock);
+      stop = true;
+    }
+    cv.notify_all();
+    for (auto& w : workers)
+      if (w.joinable()) w.join();
+  }
+  void run(int total, const std::function<void(int, int)>& fn, int min_chunk) {
+    const int threads = int(workers.size()) + 1;
+    if (threads <= 1 || total < min_chunk * 2) {
+      fn(0, total);
+      return;
+    }
+    std::unique_lock<std::mutex> ul(lock);
+    if (rem > 0) {
+      ul.unlock();
+      fn(0, total);
+      return;
+    }
+    const int ch = std::max(min_chunk, (total + threads - 1) / threads);
+    const int aw = std::min(threads, (total + ch - 1) / ch);
+    if (aw <= 1) {
+      ul.unlock();
+      fn(0, total);
+      return;
+    }
+    task = &fn;
+    n = total;
+    chunk = ch;
+    active_workers = aw;
+    rem = int(workers.size());
+    ++gen;
+    ul.unlock();
+    cv.notify_all();
+    fn(0, std::min(total, ch));
+    ul.lock();
+    done_cv.wait(ul, [&] { return rem == 0; });
+  }
+};
+
 void parallel_for(int n, const std::function<void(int, int)>& fn, int min_chunk = 16) {
-  const int threads = std::max(1, std::min(16, int(std::thread::hardware_concurrency())));
-  if (threads == 1 || n < min_chunk * 2) {
-    fn(0, n);
-    return;
-  }
-  const int chunk = std::max(min_chunk, (n + threads - 1) / threads);
-  std::vector<std::thread> pool;
-  for (int a = 0; a < n; a += chunk) {
-    const int b = std::min(n, a + chunk);
-    pool.emplace_back(fn, a, b);
-  }
-  for (auto& t : pool) t.join();
+  static DirtPool pool;
+  pool.run(n, fn, min_chunk);
 }
 
 struct Plane {
@@ -62,34 +131,85 @@ Plane luma(const float* rgb, int w, int h) {
   return p;
 }
 
-// Two passes of a [1 2 1]/4 kernel in each direction: about a Gaussian of
-// sigma 1, enough to keep film grain from deciding a match.
-Plane smooth(const Plane& in) {
-  Plane a = in;
-  Plane b{in.w, in.h, std::vector<float>(in.v.size())};
+// Exact two-pass separable [1 2 1]/4 smooth: H1+H2 fused per row in L1 cache,
+// then V1+V2 fused per row (H and V linear operators commute identically, even
+// with replicate borders). Reuses tmp buffer to avoid OS page faults.
+inline void h121_row(const float* src, float* dst, int w) {
+  dst[0] = 0.25f * src[0] + 0.5f * src[0] + 0.25f * src[std::min(w - 1, 1)];
+  for (int x = 1; x < w - 1; ++x) dst[x] = 0.25f * src[x - 1] + 0.5f * src[x] + 0.25f * src[x + 1];
+  if (w > 1) dst[w - 1] = 0.25f * src[w - 2] + 0.5f * src[w - 1] + 0.25f * src[w - 1];
+}
+
+void smooth_vertical2(const Plane& h2, Plane& out) {
+  const int w = h2.w, h = h2.h;
+  out.w = w;
+  out.h = h;
+  out.v.resize(size_t(w) * h);
+  parallel_for(h, [&](int y0, int y1) {
+    std::vector<float> r_u(static_cast<size_t>(w)), r_m(static_cast<size_t>(w)), r_d(static_cast<size_t>(w));
+    auto v1_row = [&](int y, float* dst) {
+      const int u = std::max(0, y - 1), d = std::min(h - 1, y + 1);
+      const float* su = h2.v.data() + size_t(u) * w;
+      const float* sm = h2.v.data() + size_t(y) * w;
+      const float* sd = h2.v.data() + size_t(d) * w;
+      for (int x = 0; x < w; ++x) dst[x] = 0.25f * su[x] + 0.5f * sm[x] + 0.25f * sd[x];
+    };
+    if (y0 >= y1) return;
+    v1_row(std::max(0, y0 - 1), r_u.data());
+    v1_row(y0, r_m.data());
+    for (int y = y0; y < y1; ++y) {
+      if (y + 1 < h)
+        v1_row(y + 1, r_d.data());
+      else
+        std::memcpy(r_d.data(), r_m.data(), size_t(w) * sizeof(float));
+      float* dst = out.v.data() + size_t(y) * w;
+      for (int x = 0; x < w; ++x) dst[x] = 0.25f * r_u[x] + 0.5f * r_m[x] + 0.25f * r_d[x];
+      std::swap(r_u, r_m);
+      std::swap(r_m, r_d);
+    }
+  });
+}
+
+void smooth_into(const Plane& in, Plane& tmp_h, Plane& out) {
   const int w = in.w, h = in.h;
-  for (int pass = 0; pass < 2; ++pass) {
-    parallel_for(h, [&](int y0, int y1) {
-      for (int y = y0; y < y1; ++y) {
-        const float* src = a.v.data() + size_t(y) * w;
-        float* dst = b.v.data() + size_t(y) * w;
-        dst[0] = 0.25f * src[0] + 0.5f * src[0] + 0.25f * src[std::min(w - 1, 1)];
-        for (int x = 1; x < w - 1; ++x) dst[x] = 0.25f * src[x - 1] + 0.5f * src[x] + 0.25f * src[x + 1];
-        if (w > 1) dst[w - 1] = 0.25f * src[w - 2] + 0.5f * src[w - 1] + 0.25f * src[w - 1];
-      }
-    });
-    parallel_for(h, [&](int y0, int y1) {
-      for (int y = y0; y < y1; ++y) {
-        const int u = std::max(0, y - 1), d = std::min(h - 1, y + 1);
-        const float* su = b.v.data() + size_t(u) * w;
-        const float* sm = b.v.data() + size_t(y) * w;
-        const float* sd = b.v.data() + size_t(d) * w;
-        float* dst = a.v.data() + size_t(y) * w;
-        for (int x = 0; x < w; ++x) dst[x] = 0.25f * su[x] + 0.5f * sm[x] + 0.25f * sd[x];
-      }
-    });
-  }
-  return a;
+  tmp_h.w = w;
+  tmp_h.h = h;
+  tmp_h.v.resize(size_t(w) * h);
+  parallel_for(h, [&](int y0, int y1) {
+    std::vector<float> r1(static_cast<size_t>(w));
+    for (int y = y0; y < y1; ++y) {
+      h121_row(in.v.data() + size_t(y) * w, r1.data(), w);
+      h121_row(r1.data(), tmp_h.v.data() + size_t(y) * w, w);
+    }
+  });
+  smooth_vertical2(tmp_h, out);
+}
+
+void luma_smooth_into(const float* rgb, int w, int h, Plane& tmp_h, Plane& out) {
+  tmp_h.w = w;
+  tmp_h.h = h;
+  tmp_h.v.resize(size_t(w) * h);
+  parallel_for(h, [&](int y0, int y1) {
+    std::vector<float> r0(static_cast<size_t>(w)), r1(static_cast<size_t>(w));
+    for (int y = y0; y < y1; ++y) {
+      const float* s = rgb + size_t(y) * w * 3;
+      for (int x = 0; x < w; ++x)
+        r0[size_t(x)] = 0.2126f * s[x * 3] + 0.7152f * s[x * 3 + 1] + 0.0722f * s[x * 3 + 2];
+      h121_row(r0.data(), r1.data(), w);
+      h121_row(r1.data(), tmp_h.v.data() + size_t(y) * w, w);
+    }
+  });
+  smooth_vertical2(tmp_h, out);
+}
+
+struct DirtScratch {
+  Plane tmp_h, c, p, n;
+  std::vector<uint8_t> cand, dil_x, grown, seen;
+};
+
+DirtScratch& dirt_scratch() {
+  static thread_local DirtScratch ds;
+  return ds;
 }
 
 Plane shrink(const Plane& in, int f) {
@@ -112,24 +232,28 @@ Plane shrink(const Plane& in, int f) {
 double frame_error(const Plane& a, const Plane& b, int dx, int dy, int margin) {
   double e = 0;
   size_t n = 0;
+  int x0 = margin;
+  if (x0 + dx < 0) {
+    const int need = -dx - x0;
+    x0 += (need + 1) & ~1;
+  }
+  const int x1 = std::min(a.w - margin, b.w - dx);
+  if (x0 >= x1) return 1e9;
+  const size_t row_n = size_t((x1 - x0 + 1) / 2);
   for (int y = margin; y < a.h - margin; y += 2) {
     const int by = y + dy;
     if (by < 0 || by >= b.h) continue;
     const float* ra = a.v.data() + size_t(y) * a.w;
-    const float* rb = b.v.data() + size_t(by) * b.w;
-    for (int x = margin; x < a.w - margin; x += 2) {
-      const int bx = x + dx;
-      if (bx < 0 || bx >= b.w) continue;
-      e += std::fabs(ra[x] - rb[bx]);
-      ++n;
-    }
+    const float* rb = b.v.data() + size_t(by) * b.w + dx;
+    for (int x = x0; x < x1; x += 2) e += std::fabs(ra[x] - rb[x]);
+    n += row_n;
   }
   return n ? e / double(n) : 1e9;
 }
 
 // Overall shift from current to neighbour: coarse search at 1/8 size, refined at 1/2.
-void global_shift(const Plane& cur, const Plane& nb, int& sx, int& sy) {
-  const Plane c8 = shrink(cur, 8), n8 = shrink(nb, 8);
+void global_shift_pre(const Plane& c8, const Plane& c2, const Plane& nb, int& sx, int& sy) {
+  const Plane n8 = shrink(nb, 8);
   const int r8 = std::max(4, c8.w / 16);
   struct Shift { int dx, dy; };
   std::vector<Shift> s8;
@@ -145,7 +269,7 @@ void global_shift(const Plane& cur, const Plane& nb, int& sx, int& sy) {
   for (size_t k = 0; k < s8.size(); ++k)
     if (e8[k] < best) best = e8[k], bx = s8[k].dx, by = s8[k].dy;
 
-  const Plane c2 = shrink(cur, 2), n2 = shrink(nb, 2);
+  const Plane n2 = shrink(nb, 2);
   const int m = r8 * 4 + 4;
   std::vector<Shift> s2;
   s2.reserve(81);
@@ -207,7 +331,9 @@ struct Found { Box box; std::vector<int> members; };
 
 struct ShiftContext {
   bool ready = false;
-  Plane c, p, n;
+  Plane* c = nullptr;
+  Plane* p = nullptr;
+  Plane* n = nullptr;
   int psx = 0, psy = 0, nsx = 0, nsy = 0;
 };
 
@@ -216,9 +342,12 @@ struct ShiftContext {
 std::vector<Found> unmatched(const Plane& raw, const float* prev, const float* next, const std::vector<uint8_t>& candidate,
                              int w, int h, int search, ShiftContext* precomputed = nullptr) {
   const size_t count = size_t(w) * h;
-  std::vector<uint8_t> grown(count, 0);
+  auto& ds = dirt_scratch();
+  auto& grown = ds.grown;
+  grown.assign(count, 0);
   // Separable 5x5 dilation (equivalent to growing each candidate pixel by radius 2).
-  std::vector<uint8_t> dil_x(count, 0);
+  auto& dil_x = ds.dil_x;
+  dil_x.assign(count, 0);
   parallel_for(h, [&](int y0, int y1) {
     for (int y = y0; y < y1; ++y) {
       const uint8_t* src = candidate.data() + size_t(y) * w;
@@ -249,8 +378,17 @@ std::vector<Found> unmatched(const Plane& raw, const float* prev, const float* n
 
   std::vector<Found> cands;
   std::vector<int> stack, members;
-  std::vector<uint8_t> seen(count, 0);
+  auto& seen = ds.seen;
+  seen.assign(count, 0);
   for (size_t start = 0; start < count; ++start) {
+    if (start + 8 <= count) {
+      uint64_t w64 = 0;
+      std::memcpy(&w64, grown.data() + start, 8);
+      if (w64 == 0) {
+        start += 7;
+        continue;
+      }
+    }
     if (!grown[start] || seen[start]) continue;
     members.clear();
     stack.assign(1, int(start));
@@ -281,11 +419,15 @@ std::vector<Found> unmatched(const Plane& raw, const float* prev, const float* n
   ShiftContext localCtx;
   ShiftContext& ctx = precomputed ? *precomputed : localCtx;
   if (!ctx.ready) {
-    ctx.c = smooth(raw);
-    ctx.p = smooth(luma(prev, w, h));
-    ctx.n = smooth(luma(next, w, h));
-    global_shift(ctx.c, ctx.p, ctx.psx, ctx.psy);
-    global_shift(ctx.c, ctx.n, ctx.nsx, ctx.nsy);
+    smooth_into(raw, ds.tmp_h, ds.c);
+    luma_smooth_into(prev, w, h, ds.tmp_h, ds.p);
+    luma_smooth_into(next, w, h, ds.tmp_h, ds.n);
+    ctx.c = &ds.c;
+    ctx.p = &ds.p;
+    ctx.n = &ds.n;
+    const Plane c8 = shrink(*ctx.c, 8), c2 = shrink(*ctx.c, 2);
+    global_shift_pre(c8, c2, *ctx.p, ctx.psx, ctx.psy);
+    global_shift_pre(c8, c2, *ctx.n, ctx.nsx, ctx.nsy);
     ctx.ready = true;
   }
 
@@ -306,10 +448,10 @@ std::vector<Found> unmatched(const Plane& raw, const float* prev, const float* n
       spx.reserve(cands[size_t(ci)].members.size());
       for (int y = b.y0; y < b.y1; ++y)
         for (int x = b.x0; x < b.x1; ++x)
-          if (spot[size_t(y - b.y0) * bw + x - b.x0] == 2) spx.push_back({x, y, ctx.c.at(x, y)});
+          if (spot[size_t(y - b.y0) * bw + x - b.x0] == 2) spx.push_back({x, y, ctx.c->at(x, y)});
       double bp, np, bn, nn;
-      match(ctx.c, ctx.p, spot, spx, b, ctx.psx, ctx.psy, radius, bp, np);
-      match(ctx.c, ctx.n, spot, spx, b, ctx.nsx, ctx.nsy, radius, bn, nn);
+      match(*ctx.c, *ctx.p, spot, spx, b, ctx.psx, ctx.psy, radius, bp, np);
+      match(*ctx.c, *ctx.n, spot, spx, b, ctx.nsx, ctx.nsy, radius, bn, nn);
       if (np < 0) np = nn;
       if (nn < 0) nn = np;
       if (np < 0) continue;  // nothing around the spot lines up with either neighbour
@@ -322,8 +464,8 @@ std::vector<Found> unmatched(const Plane& raw, const float* prev, const float* n
           if (x >= b.x0 && x < b.x1 && y >= b.y0 && y < b.y1) continue;
           const int px = std::clamp(x + ctx.psx, 0, w - 1), py = std::clamp(y + ctx.psy, 0, h - 1);
           const int qx = std::clamp(x + ctx.nsx, 0, w - 1), qy = std::clamp(y + ctx.nsy, 0, h - 1);
-          const float v = ctx.c.at(x, y);
-          changed += std::fabs(v - ctx.p.at(px, py)) > 0.06f && std::fabs(v - ctx.n.at(qx, qy)) > 0.06f;
+          const float v = ctx.c->at(x, y);
+          changed += std::fabs(v - ctx.p->at(px, py)) > 0.06f && std::fabs(v - ctx.n->at(qx, qy)) > 0.06f;
           ++total;
         }
       if (total && changed > 0.03 * double(total)) continue;
@@ -354,22 +496,28 @@ std::vector<Found> unmatched(const Plane& raw, const float* prev, const float* n
 
 // Pixels that differ from both neighbours, aligned at the overall shift, in the
 // same direction: darker than both or lighter than both.
-std::vector<uint8_t> outliers(const Plane& raw, const float* prev, const float* next, int w, int h,
-                              ShiftContext& ctx) {
-  ctx.c = smooth(raw);
-  ctx.p = smooth(luma(prev, w, h));
-  ctx.n = smooth(luma(next, w, h));
-  global_shift(ctx.c, ctx.p, ctx.psx, ctx.psy);
-  global_shift(ctx.c, ctx.n, ctx.nsx, ctx.nsy);
+const std::vector<uint8_t>& outliers_fast(const float* current, const float* prev, const float* next, int w, int h,
+                                          ShiftContext& ctx) {
+  auto& ds = dirt_scratch();
+  luma_smooth_into(current, w, h, ds.tmp_h, ds.c);
+  luma_smooth_into(prev, w, h, ds.tmp_h, ds.p);
+  luma_smooth_into(next, w, h, ds.tmp_h, ds.n);
+  ctx.c = &ds.c;
+  ctx.p = &ds.p;
+  ctx.n = &ds.n;
+  const Plane c8 = shrink(*ctx.c, 8), c2 = shrink(*ctx.c, 2);
+  global_shift_pre(c8, c2, *ctx.p, ctx.psx, ctx.psy);
+  global_shift_pre(c8, c2, *ctx.n, ctx.nsx, ctx.nsy);
   ctx.ready = true;
-  std::vector<uint8_t> out(size_t(w) * h, 0);
+  auto& out = ds.cand;
+  out.resize(size_t(w) * h);
   parallel_for(h, [&](int y0, int y1) {
     for (int y = y0; y < y1; ++y) {
       const int py = std::clamp(y + ctx.psy, 0, h - 1);
       const int ny = std::clamp(y + ctx.nsy, 0, h - 1);
-      const float* rc = ctx.c.v.data() + size_t(y) * w;
-      const float* rp = ctx.p.v.data() + size_t(py) * w;
-      const float* rn = ctx.n.v.data() + size_t(ny) * w;
+      const float* rc = ctx.c->v.data() + size_t(y) * w;
+      const float* rp = ctx.p->v.data() + size_t(py) * w;
+      const float* rn = ctx.n->v.data() + size_t(ny) * w;
       uint8_t* dst = out.data() + size_t(y) * w;
       for (int x = 0; x < w; ++x) {
         const int px = std::clamp(x + ctx.psx, 0, w - 1);
@@ -425,10 +573,9 @@ ADR_API int adr_dirt_find(const float* prev, const float* current, const float* 
   try {
     if (!prev || !current || !next || (!boxes && capacity > 0)) throw std::runtime_error("find dirt: missing input");
     if (width < 64 || height < 64) throw std::runtime_error("find dirt: frame too small");
-    const Plane raw = luma(current, width, height);
     ShiftContext ctx;
-    auto cand = outliers(raw, prev, next, width, height, ctx);
-    auto found = unmatched(raw, prev, next, cand, width, height, 48, &ctx);
+    const auto& cand = outliers_fast(current, prev, next, width, height, ctx);
+    auto found = unmatched(*ctx.c, prev, next, cand, width, height, 48, &ctx);
     std::stable_sort(found.begin(), found.end(), [](const Found& a, const Found& b) {
       return a.members.size() > b.members.size();
     });

@@ -17,6 +17,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <mutex>
 #include <thread>
 
 #include "kernels/params.h"
@@ -247,9 +248,26 @@ void recovery_forward_tensor(Device& device, const RecoveryModel& model, Tensor 
       return v && *v && std::strcmp(v, "0") != 0;
     }();
     const bool use_matrix = !force_scalar && device.backend() == "metal";
+    const bool use_cuda_fast = !force_scalar && device.backend() == "cuda";
     if (use_matrix) {
-      device.launch("nn_conv_matrix", Dim3{((N + 63) / 64) * 256, (L.co + 63) / 64, 1}, Dim3{256, 1, 1},
-                    {input.b(), L.weight.b(), L.bias.b(), add ? residual.b() : out.b(), out.b()}, cp);
+      if (L.co <= 32) {
+        device.launch("nn_conv_matrix_m32", Dim3{((N + 127) / 128) * 256, (L.co + 31) / 32, 1}, Dim3{256, 1, 1},
+                      {input.b(), L.weight.b(), L.bias.b(), add ? residual.b() : out.b(), out.b()}, cp);
+      } else {
+        device.launch("nn_conv_matrix", Dim3{((N + 63) / 64) * 256, (L.co + 63) / 64, 1}, Dim3{256, 1, 1},
+                      {input.b(), L.weight.b(), L.bias.b(), add ? residual.b() : out.b(), out.b()}, cp);
+      }
+    } else if (use_cuda_fast) {
+      if (L.co <= 32) {
+        device.launch("nn_conv_cuda_m32", Dim3{((N + 255) / 256) * 256, (L.co + 31) / 32, 1}, Dim3{256, 1, 1},
+                      {input.b(), L.weight.b(), L.bias.b(), add ? residual.b() : out.b(), out.b()}, cp);
+      } else if (L.co >= 128) {
+        device.launch("nn_conv_cuda_m128", Dim3{((N + 127) / 128) * 256, (L.co + 127) / 128, 1}, Dim3{256, 1, 1},
+                      {input.b(), L.weight.b(), L.bias.b(), add ? residual.b() : out.b(), out.b()}, cp);
+      } else {
+        device.launch("nn_conv_cuda_m64", Dim3{((N + 127) / 128) * 256, (L.co + 63) / 64, 1}, Dim3{256, 1, 1},
+                      {input.b(), L.weight.b(), L.bias.b(), add ? residual.b() : out.b(), out.b()}, cp);
+      }
     } else {
       device.launch("nn_conv", Dim3{((N + 127) / 128) * 256, (L.co + 63) / 64, 1}, Dim3{256, 1, 1},
                     {input.b(), L.weight.b(), L.bias.b(), add ? residual.b() : out.b(), out.b()}, cp);
@@ -306,7 +324,30 @@ RecoveryFrame recovery_frame(Device& device, const RecoveryModel& model, const f
   RecoveryFrame result;
   const int scale = w < 3000 ? 2 : 1, W = w * scale, H = h * scale;
   const size_t plane_size = size_t(W) * H;
-  std::vector<uint8_t> red(plane_size);
+  struct RecScratch {
+    std::vector<uint8_t> red;
+    std::vector<int> label, parent, active;
+  };
+  static std::mutex scratch_mu;
+  static std::vector<std::unique_ptr<RecScratch>> scratch_pool;
+  std::unique_ptr<RecScratch> scratch;
+  {
+    std::lock_guard<std::mutex> g(scratch_mu);
+    if (!scratch_pool.empty()) {
+      scratch = std::move(scratch_pool.back());
+      scratch_pool.pop_back();
+    }
+  }
+  if (!scratch) scratch = std::make_unique<RecScratch>();
+  struct ReturnScratch {
+    std::unique_ptr<RecScratch>& s;
+    ~ReturnScratch() {
+      std::lock_guard<std::mutex> g(scratch_mu);
+      if (scratch_pool.size() < 2) scratch_pool.push_back(std::move(s));
+    }
+  } ret_scratch{scratch};
+  auto& red = scratch->red;
+  red.resize(plane_size);
 
   const bool use_gpu_prep = (device.backend() != "cpu" && encoding == ADR_RECOVERY_VIDEO);
   Tensor gpu_planes[4];
@@ -333,10 +374,14 @@ RecoveryFrame recovery_frame(Device& device, const RecoveryModel& model, const f
       } else {
         device.launch("nn_rec_enlarge_h", Dim3{W, h, 1}, Dim3{16, 16, 1},
                       {codes_in.b(), taps->tx_i.b(), taps->tx_c.b(), mid.b()}, ep);
-        Tensor ctmp = empty(device, DType::u16, {H, W, 3});
-        device.launch("nn_rec_enlarge_v", Dim3{W, H, 1}, Dim3{16, 16, 1},
-                      {mid.b(), taps->ty_i.b(), taps->ty_c.b(), ctmp.b(), gpu_planes[slot].b()}, ep);
-        if (keep_codes) codes_out = std::move(ctmp);
+        if (keep_codes) {
+          codes_out = empty(device, DType::u16, {H, W, 3});
+          device.launch("nn_rec_enlarge_v", Dim3{W, H, 1}, Dim3{16, 16, 1},
+                        {mid.b(), taps->ty_i.b(), taps->ty_c.b(), codes_out.b(), gpu_planes[slot].b()}, ep);
+        } else {
+          device.launch("nn_rec_enlarge_v_planes", Dim3{W, H, 1}, Dim3{16, 16, 1},
+                        {mid.b(), taps->ty_i.b(), taps->ty_c.b(), gpu_planes[slot].b()}, ep);
+        }
       }
     };
     prep_frame(current, 0, true, base_codes);
@@ -383,9 +428,13 @@ RecoveryFrame recovery_frame(Device& device, const RecoveryModel& model, const f
     }
   }
 
-  std::vector<int> label(plane_size, -1), parent;
-  std::vector<int> active;
-  active.reserve(plane_size / 64);
+  auto& label = scratch->label;
+  if (label.size() != plane_size) label.assign(plane_size, -1);
+  auto& parent = scratch->parent;
+  parent.clear();
+  auto& active = scratch->active;
+  active.clear();
+  if (active.capacity() < plane_size / 64) active.reserve(plane_size / 64);
   for (int y = 0; y < H; ++y) {
     const uint8_t* rrow = red.data() + size_t(y) * W;
     for (int x = 0; x < W;) {
@@ -447,11 +496,20 @@ RecoveryFrame recovery_frame(Device& device, const RecoveryModel& model, const f
 
   std::vector<float> probs(scored.size());
   if (use_gpu_prep) {
+    // Group active pixels by spot_id once (O(active) counting sort) so building
+    // each crop mask touches only the spot's active pixels (zero label[] scan, zero thread spawns).
+    std::vector<int> spot_off(spots.size() + 1, 0);
+    for (size_t s = 0; s < spots.size(); ++s) spot_off[s + 1] = spot_off[s] + spots[s].area;
+    std::vector<int> spot_cur = spot_off;
+    std::vector<int> spot_px(active.size());
+    for (int idx : active) spot_px[size_t(spot_cur[size_t(label[size_t(idx)])]++)] = idx;
+
     const size_t mask_bytes = size_t(kCrop) * kCrop;
-    std::vector<uint8_t> batch_masks(size_t(kBatch) * mask_bytes);
-    std::vector<int> crop_xy(size_t(kBatch) * 2);
-    for (size_t start = 0; start < scored.size(); start += size_t(kBatch)) {
-      const int used = int(std::min<size_t>(size_t(kBatch), scored.size() - start));
+    const int max_b = (device.backend() == "cuda") ? 128 : kBatch;
+    std::vector<uint8_t> batch_masks(size_t(max_b) * mask_bytes);
+    std::vector<int> crop_xy(size_t(max_b) * 2);
+    for (size_t start = 0; start < scored.size(); start += size_t(max_b)) {
+      const int used = int(std::min<size_t>(size_t(max_b), scored.size() - start));
       int B = 1;
       while (B < used) B *= 2;
       std::memset(batch_masks.data(), 0, size_t(B) * mask_bytes);
@@ -459,28 +517,23 @@ RecoveryFrame recovery_frame(Device& device, const RecoveryModel& model, const f
         crop_xy[size_t(b) * 2 + 0] = -kCrop;
         crop_xy[size_t(b) * 2 + 1] = -kCrop;
       }
-      parallel_rows(used, [&](int a, int b) {
-        for (int bk = a; bk < b; ++bk) {
-          const int spot_id = scored[start + size_t(bk)];
-          const Spot& s = spots[size_t(spot_id)];
-          const double cx = s.sx / s.area, cy = s.sy / s.area;
-          const int x0 = int(std::nearbyint(cx - kCrop / 2.0)), y0 = int(std::nearbyint(cy - kCrop / 2.0));
-          crop_xy[size_t(bk) * 2 + 0] = x0;
-          crop_xy[size_t(bk) * 2 + 1] = y0;
-          const int yy_start = std::max(0, s.y0 - y0);
-          const int yy_end = std::min(kCrop, s.y1 - y0 + 1);
-          const int xx_start = std::max(0, s.x0 - x0);
-          const int xx_end = std::min(kCrop, s.x1 - x0 + 1);
-          if (xx_start >= xx_end || yy_start >= yy_end) continue;
-          uint8_t* mask_plane = batch_masks.data() + size_t(bk) * mask_bytes;
-          for (int yy = yy_start; yy < yy_end; ++yy) {
-            const int* lrow = label.data() + size_t(y0 + yy) * W + size_t(x0);
-            uint8_t* mrow = mask_plane + size_t(yy) * kCrop;
-            for (int xx = xx_start; xx < xx_end; ++xx)
-              if (lrow[xx] == spot_id) mrow[xx] = 255;
-          }
+      for (int bk = 0; bk < used; ++bk) {
+        const int spot_id = scored[start + size_t(bk)];
+        const Spot& s = spots[size_t(spot_id)];
+        const double cx = s.sx / s.area, cy = s.sy / s.area;
+        const int x0 = int(std::nearbyint(cx - kCrop / 2.0)), y0 = int(std::nearbyint(cy - kCrop / 2.0));
+        crop_xy[size_t(bk) * 2 + 0] = x0;
+        crop_xy[size_t(bk) * 2 + 1] = y0;
+        uint8_t* mask_plane = batch_masks.data() + size_t(bk) * mask_bytes;
+        const int p0 = spot_off[size_t(spot_id)], p1 = spot_off[size_t(spot_id + 1)];
+        for (int k = p0; k < p1; ++k) {
+          const int idx = spot_px[size_t(k)];
+          const int py = idx / W, px = idx - py * W;
+          const int yy = py - y0, xx = px - x0;
+          if ((unsigned)yy < (unsigned)kCrop && (unsigned)xx < (unsigned)kCrop)
+            mask_plane[size_t(yy) * kCrop + size_t(xx)] = 255;
         }
-      });
+      }
       Tensor masks_gpu = upload(device, DType::u8, {int64_t(size_t(B) * mask_bytes)}, batch_masks.data());
       Tensor xy_gpu = upload(device, DType::i32, {int64_t(B * 2)}, crop_xy.data());
       Tensor x = empty(device, DType::f32, {B, kChannels, kCrop, kCrop});
@@ -554,6 +607,7 @@ RecoveryFrame recovery_frame(Device& device, const RecoveryModel& model, const f
     uint8_t& dst = probability[size_t(py / scale) * w + (px / scale)];
     if (q > dst) dst = q;
   }
+  for (int idx : active) label[size_t(idx)] = -1;
   return result;
 }
 
