@@ -62,6 +62,7 @@ struct Api {
   CUresult(ADR_CU_API* EventDestroy)(CUevent);
   CUresult(ADR_CU_API* EventRecord)(CUevent, CUstream);
   CUresult(ADR_CU_API* EventSynchronize)(CUevent);
+  CUresult(ADR_CU_API* StreamWaitEvent)(CUstream, CUevent, unsigned);
   CUresult(ADR_CU_API* MemcpyHtoDAsync)(CUdeviceptr, const void*, size_t, CUstream);
   CUresult(ADR_CU_API* MemcpyDtoHAsync)(void*, CUdeviceptr, size_t, CUstream);
   CUresult(ADR_CU_API* MemcpyDtoDAsync)(CUdeviceptr, CUdeviceptr, size_t, CUstream);
@@ -120,6 +121,7 @@ const Api& api() {
   opt(table.EventDestroy, "cuEventDestroy_v2");
   opt(table.EventRecord, "cuEventRecord");
   opt(table.EventSynchronize, "cuEventSynchronize");
+  opt(table.StreamWaitEvent, "cuStreamWaitEvent");
   bind(table.MemcpyHtoDAsync, "cuMemcpyHtoDAsync_v2");
   bind(table.MemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2");
   bind(table.MemcpyDtoDAsync, "cuMemcpyDtoDAsync_v2");
@@ -243,6 +245,9 @@ class CudaDevice final : public Device {
     if (cu.EventCreate && cu.EventDestroy && cu.EventRecord && cu.EventSynchronize && cu.MemHostAlloc && cu.MemFreeHost) {
       if (cu.EventCreate(&upload_event_, CU_EVENT_DISABLE_TIMING) != 0) upload_event_ = nullptr;
     }
+    if (cu.EventCreate && cu.EventDestroy && cu.EventRecord && cu.StreamWaitEvent) {
+      if (cu.EventCreate(&interop_event_, CU_EVENT_DISABLE_TIMING) != 0) interop_event_ = nullptr;
+    }
     check(cu.ModuleLoadData(&module_, cuda_fatbin()), "kernel module load");
   }
 
@@ -257,6 +262,7 @@ class CudaDevice final : public Device {
     if (upload_pinned_ && cu.MemFreeHost) cu.MemFreeHost(upload_pinned_);
     if (download_pinned_ && cu.MemFreeHost) cu.MemFreeHost(download_pinned_);
     if (upload_event_ && cu.EventDestroy) cu.EventDestroy(upload_event_);
+    if (interop_event_ && cu.EventDestroy) cu.EventDestroy(interop_event_);
     if (module_) cu.ModuleUnload(module_);
     if (stream_) cu.StreamDestroy(stream_);
     cu.DevicePrimaryCtxRelease(device_);
@@ -265,6 +271,31 @@ class CudaDevice final : public Device {
   std::string name() const override { return name_; }
   std::string backend() const override { return "cuda"; }
   void* native_queue() const override { return stream_; }
+  bool host_gpu_compatible(const char* transport, void* host_handle) const override {
+    return transport && std::strcmp(transport, "cuda") == 0 && host_handle != nullptr && host_handle == context_;
+  }
+  bool supports_fp64_cineon() const override { return true; }
+  void wait_host_queue(void* host_queue) override {
+    current();
+    auto host_stream = static_cast<CUstream>(host_queue);
+    if (host_stream == stream_) return;
+    if (host_stream && interop_event_ && api().EventRecord && api().StreamWaitEvent) {
+      check(api().EventRecord(interop_event_, host_stream), "host stream record");
+      check(api().StreamWaitEvent(stream_, interop_event_, 0), "engine stream wait");
+    } else {
+      check(api().StreamSynchronize(host_stream), "wait host stream");
+    }
+  }
+  void signal_host_queue(void* host_queue) override {
+    current();
+    auto host_stream = static_cast<CUstream>(host_queue);
+    if (host_stream && host_stream != stream_ && interop_event_ && api().EventRecord && api().StreamWaitEvent) {
+      check(api().EventRecord(interop_event_, stream_), "engine stream record");
+      check(api().StreamWaitEvent(host_stream, interop_event_, 0), "host stream wait");
+    }
+    check(api().StreamSynchronize(stream_), "signal host synchronize");
+    upload_pending_ = false;
+  }
 
   void upload(const Buffer& dst, const void* src, size_t bytes, size_t offset) override {
     if (!bytes) return;
@@ -392,6 +423,7 @@ class CudaDevice final : public Device {
   CUstream stream_ = nullptr;
   CUmodule module_ = nullptr;
   CUevent upload_event_ = nullptr;
+  CUevent interop_event_ = nullptr;
   void* upload_pinned_ = nullptr;
   size_t upload_pinned_bytes_ = 0;
   void* download_pinned_ = nullptr;

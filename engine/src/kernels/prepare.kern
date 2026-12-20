@@ -351,3 +351,222 @@ KERNEL void adr_copy_words(GLOBAL uint* dst, GLOBAL const uint* src, PARAMS(Copy
   if (i >= p.n) return;
   dst[p.dst_offset + i] = src[p.src_offset + i];
 }
+
+DEVICE_FN uint adr_host_fmix32(uint h) {
+  h ^= h >> 16;
+  h *= 0x85ebca6bu;
+  h ^= h >> 13;
+  h *= 0xc2b2ae35u;
+  h ^= h >> 16;
+  return h;
+}
+
+/* Grid-stride (256 groups x 256 threads) host bottom-up float RGB/RGBA ->
+ * top-down packed float RGB unpack + finite/min/max/alphaOne/10-bit Cineon
+ * check + order-independent 64-bit dual-sum fingerprint matching CPU.
+ * Writes 6 uints per workgroup (6 KB total) to stats[]. */
+KERNEL void host_unpack_f32(GLOBAL const float* src, GLOBAL float* dst, GLOBAL const uint* cineon_in_bits,
+                            GLOBAL uint* stats, PARAMS(HostUnpackParams) KARGS) {
+  LOCAL uint s_lo[256];
+  LOCAL uint s_hi[256];
+  LOCAL uint s_fl[256];
+  LOCAL float s_mn[256];
+  LOCAL float s_mx[256];
+  LOCAL uint s_hp[256];
+  const int lid = LID_X;
+  const int total = p.h * p.w;
+  uint sum_lo = 0u, sum_hi = 0u;
+  uint ok = 1u;
+  uint alpha_one = (p.channels == 4) ? 1u : 0u;
+  uint all_10bit = p.check_cineon ? 1u : 0u;
+  uint has_px = 0u;
+  float mn = 3.402823466e+38f;
+  float mx = -3.402823466e+38f;
+  for (int idx = GID_X; idx < total; idx += 65536) {
+    const int y = idx / p.w;
+    const int x = idx - y * p.w;
+    const int sy = p.h - 1 - y;
+    const int so = sy * p.src_stride_floats + x * p.channels;
+    const float r = src[so + 0];
+    const float g = src[so + 1];
+    const float b = src[so + 2];
+    if (p.write_dst) {
+      const int doff = idx * 3;
+      dst[doff + 0] = r;
+      dst[doff + 1] = g;
+      dst[doff + 2] = b;
+    }
+    const uint rb = (uint)adr_as_int(r);
+    const uint gb = (uint)adr_as_int(g);
+    const uint bb = (uint)adr_as_int(b);
+    ok &= ((rb & 0x7f800000u) != 0x7f800000u) ? 1u : 0u;
+    ok &= ((gb & 0x7f800000u) != 0x7f800000u) ? 1u : 0u;
+    ok &= ((bb & 0x7f800000u) != 0x7f800000u) ? 1u : 0u;
+    if (alpha_one) {
+      const uint ab = (uint)adr_as_int(src[so + 3]);
+      if (ab != 0x3f800000u) alpha_one = 0u;
+    }
+    if (all_10bit) {
+      if (r >= 0.0f && r <= 1.0f && g >= 0.0f && g <= 1.0f && b >= 0.0f && b <= 1.0f) {
+        const int ir = (int)(r * 1023.0f + 0.5f);
+        const int ig = (int)(g * 1023.0f + 0.5f);
+        const int ib = (int)(b * 1023.0f + 0.5f);
+        if (rb != cineon_in_bits[ir] || gb != cineon_in_bits[ig] || bb != cineon_in_bits[ib]) all_10bit = 0u;
+      } else {
+        all_10bit = 0u;
+      }
+    }
+    if (r < mn) mn = r;
+    if (g < mn) mn = g;
+    if (b < mn) mn = b;
+    if (r > mx) mx = r;
+    if (g > mx) mx = g;
+    if (b > mx) mx = b;
+    const uint up = (uint)idx;
+    sum_lo += adr_host_fmix32(rb ^ (gb * 0x9e3779b1u) ^ (up * 0x85ebca77u));
+    sum_hi += adr_host_fmix32(bb ^ (rb * 0xc2b2ae3du) ^ ((up + 1u) * 0x27d4eb2fu));
+    has_px = 1u;
+  }
+  s_lo[lid] = sum_lo;
+  s_hi[lid] = sum_hi;
+  s_fl[lid] = ok | (alpha_one << 1) | (all_10bit << 2);
+  s_mn[lid] = mn;
+  s_mx[lid] = mx;
+  s_hp[lid] = has_px;
+  BARRIER;
+  for (int stride = 128; stride > 0; stride >>= 1) {
+    if (lid < stride) {
+      s_lo[lid] += s_lo[lid + stride];
+      s_hi[lid] += s_hi[lid + stride];
+      s_fl[lid] &= s_fl[lid + stride];
+      if (s_hp[lid + stride]) {
+        if (!s_hp[lid] || s_mn[lid + stride] < s_mn[lid]) s_mn[lid] = s_mn[lid + stride];
+        if (!s_hp[lid] || s_mx[lid + stride] > s_mx[lid]) s_mx[lid] = s_mx[lid + stride];
+        s_hp[lid] = 1u;
+      }
+    }
+    BARRIER;
+  }
+  if (lid == 0) {
+    const int base = GROUP_X * 6;
+    stats[base + 0] = s_lo[0];
+    stats[base + 1] = s_hi[0];
+    stats[base + 2] = s_fl[0];
+    stats[base + 3] = (uint)adr_as_int(s_mn[0]);
+    stats[base + 4] = (uint)adr_as_int(s_mx[0]);
+    stats[base + 5] = s_hp[0];
+  }
+}
+
+/* Exact Cineon log -> linear on GPU: 10-bit LUT when all_10bit == 1, or
+ * exact IEEE 754 FP64 pow(10.0, ...) for arbitrary float inputs on CUDA. */
+KERNEL void host_cineon_lut_f32(GLOBAL const float* src, GLOBAL float* dst, GLOBAL const float* lut_lin,
+                                PARAMS(HostCineonParams) KARGS) {
+  const int i = GID_X;
+  if (i >= p.n) return;
+  const float v = src[i];
+  if (p.all_10bit) {
+    const int idx = (int)(v * 1023.0f + 0.5f);
+    dst[i] = lut_lin[idx];
+  } else {
+#if defined(ADR_CUDA)
+    const double c_off = 0.0107977516232771;  /* pow(10.0, (95.0 - 685.0) * 0.002 / 0.6) */
+    const double c_gain = 1.0 / (1.0 - c_off);
+    dst[i] = (float)(c_gain * pow(10.0, ((double)v * 1023.0 - 685.0) * 0.002 / 0.6) - (c_gain - 1.0));
+#else
+    const int idx = adr_clampi((int)(v * 1023.0f + 0.5f), 0, 1023);
+    dst[i] = lut_lin[idx];
+#endif
+  }
+}
+
+/* Grid-stride (256 groups x 256 threads) finite validation on repaired float RGB
+ * before writing any output pixels to the host buffer (1 KB summary). */
+KERNEL void host_validate_f32(GLOBAL const float* src, GLOBAL uint* ok_out, PARAMS(HostValidateParams) KARGS) {
+  LOCAL uint s_ok[256];
+  const int lid = LID_X;
+  uint ok = 1u;
+  for (int i = GID_X; i < p.n; i += 65536) {
+    const uint bits = (uint)adr_as_int(src[i]);
+    if ((bits & 0x7f800000u) == 0x7f800000u) ok = 0u;
+  }
+  s_ok[lid] = ok;
+  BARRIER;
+  for (int stride = 128; stride > 0; stride >>= 1) {
+    if (lid < stride) s_ok[lid] &= s_ok[lid + stride];
+    BARRIER;
+  }
+  if (lid == 0) ok_out[GROUP_X] = s_ok[0];
+}
+
+/* Coalesced 2D top-down packed float RGB -> host bottom-up float RGB/RGBA output. */
+KERNEL void host_pack_f32(GLOBAL const float* rgb, GLOBAL const float* host_src, GLOBAL float* host_dst,
+                          PARAMS(HostPackParams) KARGS) {
+  const int x = GID_X, y = GID_Y;
+  if (x >= p.w || y >= p.h) return;
+  const int in_off = (y * p.w + x) * 3;
+  const int dy = p.h - 1 - y;
+  const int out_off = dy * p.dst_stride_floats + x * p.channels;
+  host_dst[out_off + 0] = rgb[in_off + 0];
+  host_dst[out_off + 1] = rgb[in_off + 1];
+  host_dst[out_off + 2] = rgb[in_off + 2];
+  if (p.channels == 4) {
+    host_dst[out_off + 3] = p.all_alpha_one ? 1.0f : host_src[dy * p.src_stride_floats + x * 4 + 3];
+  }
+}
+
+/* CUDA-exact FP64 Cineon delta + bottom-up host RGBA/RGB pack (10-bit LUT or arbitrary float).
+ * Untouched samples keep exact source_log bits; repaired samples apply exact FP64 linearToCineon. */
+KERNEL void host_cineon_delta_pack_f32(GLOBAL const float* cleaned_lin, GLOBAL const float* src_log,
+                                       GLOBAL const float* host_src, GLOBAL const float* lut_lin,
+                                       GLOBAL const float* lut_log, GLOBAL float* host_dst,
+                                       PARAMS(HostPackParams) KARGS) {
+  const int x = GID_X, y = GID_Y;
+  if (x >= p.w || y >= p.h) return;
+  const int in_off = (y * p.w + x) * 3;
+  const int dy = p.h - 1 - y;
+  const int out_off = dy * p.dst_stride_floats + x * p.channels;
+#if defined(ADR_CUDA)
+  const double c_off = 0.0107977516232771;  /* pow(10.0, (95.0 - 685.0) * 0.002 / 0.6) */
+  const double c_gain = 1.0 / (1.0 - c_off);
+#endif
+  for (int c = 0; c < 3; ++c) {
+    const float sv = src_log[in_off + c];
+    const float cl = cleaned_lin[in_off + c];
+    float ref;
+    int hit = -1;
+    if (p.all_10bit) {
+      hit = (int)(sv * 1023.0f + 0.5f);
+      ref = lut_lin[hit];
+    } else {
+#if defined(ADR_CUDA)
+      ref = (float)(c_gain * pow(10.0, ((double)sv * 1023.0 - 685.0) * 0.002 / 0.6) - (c_gain - 1.0));
+#else
+      ref = sv;
+#endif
+    }
+    float out_v = sv;
+    if (cl != ref) {
+#if defined(ADR_CUDA)
+      double lin_norm = ((double)cl + c_gain - 1.0) / c_gain;
+      if (lin_norm < 1e-10) lin_norm = 1e-10;
+      const float log_c = (float)((685.0 + log10(lin_norm) * 0.6 / 0.002) / 1023.0);
+      float log_ref;
+      if (hit >= 0) {
+        log_ref = lut_log[hit];
+      } else {
+        double ref_norm = ((double)ref + c_gain - 1.0) / c_gain;
+        if (ref_norm < 1e-10) ref_norm = 1e-10;
+        log_ref = (float)((685.0 + log10(ref_norm) * 0.6 / 0.002) / 1023.0);
+      }
+      out_v = sv + (log_c - log_ref);
+#else
+      out_v = sv;
+#endif
+    }
+    host_dst[out_off + c] = out_v;
+  }
+  if (p.channels == 4) {
+    host_dst[out_off + 3] = p.all_alpha_one ? 1.0f : host_src[dy * p.src_stride_floats + x * 4 + 3];
+  }
+}

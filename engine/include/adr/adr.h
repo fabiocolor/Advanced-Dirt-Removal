@@ -100,6 +100,31 @@ ADR_API int adr_sequence_skip(adr_sequence* sequence, char* error, int error_byt
 ADR_API int adr_sequence_pull(adr_sequence* sequence, float* rgb, size_t row_bytes, char* error,
                             int error_bytes);
 
+/* ---- Zero-copy GPU host interop (CUDA / Metal shared-device fast path) ---- */
+typedef struct adr_gpu_frame adr_gpu_frame;
+ADR_API int adr_context_host_gpu_compatible(const adr_context* context, const char* transport, void* host_handle);
+ADR_API int adr_context_supports_fp64_cineon(const adr_context* context);
+ADR_API void adr_gpu_frame_destroy(adr_gpu_frame* frame);
+ADR_API size_t adr_gpu_frame_bytes(const adr_gpu_frame* frame);
+ADR_API int adr_gpu_frame_download(const adr_gpu_frame* frame, float* dst_rgb, char* error, int error_bytes);
+ADR_API adr_gpu_frame* adr_gpu_unpack_host_image(adr_context* context, void* host_ptr, size_t host_bytes,
+                                                 void* host_queue, int width, int height, int row_bytes, int channels,
+                                                 int check_cineon_10bit, uint64_t* out_hash, float* out_min,
+                                                 float* out_max, int* out_all_alpha_one, int* out_all_10bit,
+                                                 char* error, int error_bytes);
+ADR_API int adr_gpu_scan_host_image(adr_context* context, void* host_ptr, size_t host_bytes, void* host_queue,
+                                    int width, int height, int row_bytes, int channels, int check_cineon_10bit,
+                                    uint64_t* out_hash, float* out_min, float* out_max, int* out_all_alpha_one,
+                                    int* out_all_10bit, char* error, int error_bytes);
+ADR_API int adr_sequence_push_gpu(adr_sequence* sequence, const adr_gpu_frame* frame, int cineon_linear, char* error,
+                                  int error_bytes);
+ADR_API int adr_sequence_pull_gpu(adr_sequence* sequence, adr_gpu_frame** out_frame, char* error, int error_bytes);
+ADR_API int adr_gpu_pack_host_output(adr_context* context, const adr_gpu_frame* cleaned,
+                                     const adr_gpu_frame* source_log_opt, void* host_src_ptr_opt, size_t host_src_bytes,
+                                     void* host_dst_ptr, size_t host_dst_bytes, void* host_queue, int width, int height,
+                                     int src_row_bytes, int dst_row_bytes, int channels, int all_alpha_one,
+                                     int cineon_delta, char* error, int error_bytes);
+
 /* ---- Auto recovery ---- */
 /* A small classifier that estimates, for every spot the cleaning changed,
  * whether it was picture detail to give back.
