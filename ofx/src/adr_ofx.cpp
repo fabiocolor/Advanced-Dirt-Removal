@@ -2255,6 +2255,17 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
    // Empty Spanish frames have no repair contribution. Do not start, advance,
    // replace or pollute the cleaned-frame cache; a later stroke still needs
    // the genuine cleaned picture. Diagnostic views use this same original.
+   if(directGpu&&!st.mode&&st.view==0&&window==source.b&&source.channels==output.channels){
+    (void)sourcePrint();  // validates finite on GPU (6 KB stats) & updates source diagnostics
+    traceWhat="untouched";
+    adrlog::info(i.label()+" Spanish frame "+std::to_string(time)+": no active strokes; zero-copy GPU passthrough");
+    require(!fx->abort(e),"render aborted",kOfxStatFailed);
+    char err[1024]={};
+    const int stCopy=adr_gpu_copy_host_image(context(),source.rawGpuPtr,source.rawGpuBytes,output.rawGpuPtr,output.rawGpuBytes,hostQueueHandle,w,h,source.stride,output.stride,output.channels,err,sizeof(err));
+    require(stCopy==0,std::string(err[0]?err:"GPU host passthrough copy failed"),kOfxStatFailed);
+    completeTiming.success=true;
+    return kOfxStatOK;
+   }
    packSource(i,e,source,time,w,h,working,currentFetchMs,&sourceAllAlphaOne);traceWhat="untouched";
    adrlog::info(i.label()+" Spanish frame "+std::to_string(time)+": no active strokes; current source only, cleaning engine bypassed");
   }else if(i.cachedFrame!=time){

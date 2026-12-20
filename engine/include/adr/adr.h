@@ -124,6 +124,9 @@ ADR_API int adr_gpu_pack_host_output(adr_context* context, const adr_gpu_frame* 
                                      void* host_dst_ptr, size_t host_dst_bytes, void* host_queue, int width, int height,
                                      int src_row_bytes, int dst_row_bytes, int channels, int all_alpha_one,
                                      int cineon_delta, char* error, int error_bytes);
+ADR_API int adr_gpu_copy_host_image(adr_context* context, void* host_src_ptr, size_t host_src_bytes,
+                                    void* host_dst_ptr, size_t host_dst_bytes, void* host_queue, int width, int height,
+                                    int src_row_bytes, int dst_row_bytes, int channels, char* error, int error_bytes);
 
 /* ---- Auto recovery ---- */
 /* A small classifier that estimates, for every spot the cleaning changed,

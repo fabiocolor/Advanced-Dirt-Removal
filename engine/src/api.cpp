@@ -487,6 +487,33 @@ ADR_API int adr_gpu_pack_host_output(adr_context* context, const adr_gpu_frame* 
     return -1;
   }
 }
+
+ADR_API int adr_gpu_copy_host_image(adr_context* context, void* host_src_ptr, size_t host_src_bytes,
+                                    void* host_dst_ptr, size_t host_dst_bytes, void* host_queue, int width, int height,
+                                    int src_row_bytes, int dst_row_bytes, int channels, char* error, int error_bytes) {
+  try {
+    adr::require(context && context->device && host_src_ptr && host_dst_ptr, "GPU copy host image: missing args");
+    adr::require((channels == 3 || channels == 4) && (src_row_bytes & 3) == 0 && (dst_row_bytes & 3) == 0 &&
+                     src_row_bytes >= width * channels * 4 && dst_row_bytes >= width * channels * 4,
+                 "GPU copy host image: invalid geometry");
+    std::lock_guard<std::mutex> lock(context->mutex);
+    adr::Device& device = *context->device;
+    device.wait_host_queue(host_queue);
+    adr::Buffer ext_src = adr::Device::wrap_external(host_src_ptr, host_src_bytes);
+    adr::Buffer ext_dst = adr::Device::wrap_external(host_dst_ptr, host_dst_bytes);
+    if (src_row_bytes == dst_row_bytes) {
+      device.copy(ext_dst, ext_src, size_t(height) * size_t(dst_row_bytes));
+    } else {
+      HostPackParams pp{height, width, src_row_bytes / 4, dst_row_bytes / 4, channels, 0, 0};
+      device.launch("host_copy_f32", adr::Dim3{width, height, 1}, adr::Dim3{16, 16, 1}, {&ext_src, &ext_dst}, pp);
+    }
+    device.signal_host_queue(host_queue);
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(error, error_bytes, e.what());
+    return -1;
+  }
+}
 #endif
 
 ADR_API void adr_controls_default(adr_controls* c) {
