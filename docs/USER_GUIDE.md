@@ -201,7 +201,7 @@ project. Spanish starts with stronger settings (Sensitivity 1.0, Extra
 sensitivity on, Analysis detail 1.0, Repair amount 1.5, Motion guard 0) and
 you can change them. Switching **Method** brings back that method's settings.
 
-**Cleaning defaults** (under Automatic cleaning) saves your own settings for
+**Cleaning defaults** (under Advanced cleaning) saves your own settings for
 the selected method. **Load my default** loads them in another node or project;
 **Use factory settings** goes back to the defaults above. Nothing is loaded
 automatically.
@@ -233,9 +233,10 @@ The model's weights are under CC BY-NC 4.0, not the MIT licence of the code
 ([WEIGHTS_LICENSE](../WEIGHTS_LICENSE)).
 
 - **Calculate recovery** works through the whole shot and saves one probability
-  map per frame. The button returns immediately; the calculation runs with the
-  next render (on an Apple M5 Pro, about 1.5 to 3 seconds per 2.4K frame). Without
-  the button, any frame that has no map yet is calculated when it renders.
+  map per frame. In DaVinci Resolve the calculation runs straight away with a
+  progress panel (about 0.2 s per 2K frame on an NVIDIA RTX 4500 Ada or ~0.5 s
+  on an Apple M5 Pro). Without the button, any frame that has no map yet is
+  calculated when it renders.
 - While it runs, **Calculation** shows the progress and the button becomes
   **Cancel calculation**, which stops a queued or running calculation
   immediately (including when **Bypass** is on or the node is cached). If
@@ -353,8 +354,11 @@ of those views by mistake.
 - **Same result everywhere.** Every GPU backend (Metal, CUDA, OpenCL) and the CPU
   fallback give identical output, so a render on one machine matches a render
   on another. Auto-recovery maps are identical between hosts too.
-- **Speed.** On an Apple M5 Pro (Metal) a 2368×1712 frame cleans in about 0.1 s.
-  The CPU fallback works without a GPU but is much slower.
+- **Speed.** On an Apple M5 Pro (Metal) or an NVIDIA RTX 4500 Ada (CUDA), 2K
+  scans play back at real-time 24 fps in DaVinci Resolve (including Cineon log
+  and Auto recovery on, via zero-copy GPU host transport and GPU-side
+  finishing). Untouched Spanish dirt removal frames pass through on the GPU in
+  about 1 ms. The CPU fallback works without a GPU but is much slower.
 - **Backend.** The effect tries Metal, CUDA, OpenCL, then the CPU, and uses the
   first that works. CUDA needs an NVIDIA GPU with compute capability 7.5
   (Turing) or newer; older NVIDIA GPUs, such as the Quadro P5000, use OpenCL

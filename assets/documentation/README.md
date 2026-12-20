@@ -4,6 +4,9 @@ Sources: [SOURCES.md](SOURCES.md).
 
 | File | Shows |
 | --- | --- |
+| `demo-2.3.mp4` / `.gif` | Detail guard (high frequency), simplified Inspector, real-time GPU cleaning, and faster Auto recovery / Find dirt |
+| `demo-2.2.mp4` / `.gif` | High frequency view, Find dirt brushes, Repeated frames, and `adr` CLI |
+| `demo-2.1.mp4` / `.gif` | DaVinci Resolve Color-page walkthrough (Recovery, Auto recovery, Spanish, Additional source) |
 | `cleanup.mp4` / `.gif` | Split view: source and restored |
 | `difference.mp4` / `.gif` | Red difference view |
 | `spanish-dirt-removal.mp4` / `.gif` | Spanish dirt removal |

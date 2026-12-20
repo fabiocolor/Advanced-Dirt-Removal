@@ -50,9 +50,9 @@ backends (CUDA, OpenCL, Metal) and falls back to the CPU.
 # Clean frames 1001-1100 of a shot with the plugin's defaults
 adr clean -i /scans/reel1 -o /out/reel1 --frames 1001-1100
 
-# Cineon log scan, more sensitive, with auto (neural-network) recovery
+# Cineon log scan, with live Detail guard and auto (neural-network) recovery
 adr clean -i '/scans/reel1/reel1.%08d.dpx' -o /out/reel1 \
-    --encoding cineon_log --sensitivity 0.85 --auto-recovery on --json run.json
+    --encoding cineon_log --sensitivity 0.85 --detail-guard on --auto-recovery on --json run.json
 
 # Check what would happen, write nothing
 adr clean -i /scans/reel1 -o /out/reel1 --frames 1001-1010 --dry-run
@@ -171,10 +171,11 @@ The model is found in this order: `--recovery-model PATH`,
 JSON summary records its path and SHA-256. The weights are under
 [WEIGHTS_LICENSE](../WEIGHTS_LICENSE) (non-commercial).
 
-The network is fast on a GPU and slow on a CPU. Its time grows with the number
-of repaired spots: on a 6-thread CPU, 960×640 crops with 73 and 299 spots took
-19 and 72 seconds, and a full 2368×1712 frame with 5878 spots took 28 minutes.
-Use a GPU backend for auto recovery on whole shots.
+The network is fast on a GPU (about 0.2 s per 2K frame on an NVIDIA RTX 4500 Ada
+and ~0.5 s on an Apple M5 Pro) and slow on a CPU: on a 6-thread CPU, 960×640 crops
+with 73 and 299 spots took 19 and 72 seconds, and a full 2368×1712 frame with 5878
+spots took 28 minutes. Use a GPU backend for auto recovery and `--find-dirt` on
+whole shots.
 
 ## Manual masks: Recovery and Spanish dirt removal
 
