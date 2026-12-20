@@ -128,6 +128,28 @@ ADR_API int adr_gpu_copy_host_image(adr_context* context, void* host_src_ptr, si
                                     void* host_dst_ptr, size_t host_dst_bytes, void* host_queue, int width, int height,
                                     int src_row_bytes, int dst_row_bytes, int channels, char* error, int error_bytes);
 
+typedef struct adr_gpu_finish_params {
+  int32_t mask_mode;      /* 0: none, 1: recovery, 2: spanish */
+  int32_t view;           /* plugin internal view 0..7 */
+  int32_t frame_ok;       /* 0 or 1 */
+  int32_t prob_cut;       /* 0 if auto_on == 0, else 1..255 */
+  int32_t wipe_x;         /* x < wipe_x shows source for view == 2 */
+  float amount;
+  float thr;
+  float red_intensity;
+  float red_opacity;
+  float gray;
+  float gain;
+} adr_gpu_finish_params;
+
+ADR_API int adr_gpu_finish_host_output(adr_context* context, const adr_gpu_frame* cleaned,
+                                       const adr_gpu_frame* source, void* host_src_ptr_opt, size_t host_src_bytes,
+                                       void* host_dst_ptr, size_t host_dst_bytes, void* host_queue, int width,
+                                       int height, int src_row_bytes, int dst_row_bytes, int channels,
+                                       int all_alpha_one, int cineon_delta, const unsigned char* prob_u8_opt,
+                                       const float* paint_val_opt, const float* paint_touched_opt,
+                                       const adr_gpu_finish_params* params, char* error, int error_bytes);
+
 /* ---- Auto recovery ---- */
 /* A small classifier that estimates, for every spot the cleaning changed,
  * whether it was picture detail to give back.

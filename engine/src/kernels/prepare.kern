@@ -579,3 +579,136 @@ KERNEL void host_copy_f32(GLOBAL const float* host_src, GLOBAL float* host_dst, 
   const int doff = y * p.dst_stride_floats + x * p.channels;
   for (int c = 0; c < p.channels; ++c) host_dst[doff + c] = host_src[so + c];
 }
+
+/* Coalesced 2D GPU finishing + bottom-up host RGBA/RGB pack:
+ * Optional Cineon delta, auto-recovery matte thresholding, paint compositing,
+ * and checking views (0..7) directly into host GPU output with zero PCIe image transfers. */
+KERNEL void host_finish_pack_f32(GLOBAL const float* cleaned_lin, GLOBAL const float* src_rgb,
+                                 GLOBAL const float* host_src, GLOBAL const float* lut_lin,
+                                 GLOBAL const float* lut_log, GLOBAL const uchar* prob_u8,
+                                 GLOBAL const float* paint_val, GLOBAL const float* paint_touched,
+                                 GLOBAL float* host_dst, PARAMS(HostFinishParams) KARGS) {
+  const int x = GID_X, y = GID_Y;
+  if (x >= p.w || y >= p.h) return;
+  const int pix = y * p.w + x;
+  const int in_off = pix * 3;
+  const int dy = p.h - 1 - y;
+  const int out_off = dy * p.dst_stride_floats + x * p.channels;
+  float sv[3];
+  float rep[3];
+#if defined(ADR_CUDA)
+  const double c_off = 0.0107977516232771;
+  const double c_gain = 1.0 / (1.0 - c_off);
+#endif
+  for (int c = 0; c < 3; ++c) {
+    sv[c] = src_rgb[in_off + c];
+    const float cl = cleaned_lin[in_off + c];
+    if (!p.cineon_delta) {
+      rep[c] = cl;
+    } else {
+      float ref;
+      int hit = -1;
+      if (p.all_10bit) {
+        hit = (int)(sv[c] * 1023.0f + 0.5f);
+        ref = lut_lin[hit];
+      } else {
+#if defined(ADR_CUDA)
+        ref = (float)(c_gain * pow(10.0, ((double)sv[c] * 1023.0 - 685.0) * 0.002 / 0.6) - (c_gain - 1.0));
+#else
+        ref = sv[c];
+#endif
+      }
+      float out_v = sv[c];
+      if (cl != ref) {
+#if defined(ADR_CUDA)
+        double lin_norm = ((double)cl + c_gain - 1.0) / c_gain;
+        if (lin_norm < 1e-10) lin_norm = 1e-10;
+        const float log_c = (float)((685.0 + log10(lin_norm) * 0.6 / 0.002) / 1023.0);
+        float log_ref;
+        if (hit >= 0) {
+          log_ref = lut_log[hit];
+        } else {
+          double ref_norm = ((double)ref + c_gain - 1.0) / c_gain;
+          if (ref_norm < 1e-10) ref_norm = 1e-10;
+          log_ref = (float)((685.0 + log10(ref_norm) * 0.6 / 0.002) / 1023.0);
+        }
+        out_v = sv[c] + (log_c - log_ref);
+#else
+        out_v = sv[c];
+#endif
+      }
+      rep[c] = out_v;
+    }
+  }
+  const float A = (p.auto_on && (int)prob_u8[pix] >= p.prob_cut) ? 1.0f : 0.0f;
+  const float P = p.painted ? paint_val[pix] : 0.0f;
+  const float T = p.painted ? paint_touched[pix] : 0.0f;
+  float gate;
+  if (p.mask_mode == 0) gate = 1.0f - A;
+  else if (p.mask_mode == 1) gate = 1.0f - (p.auto_on ? A * (1.0f - T) + P : P);
+  else gate = P;
+  if (!p.frame_ok) gate = 0.0f;
+  const float g = adr_clampf(gate * p.amount, 0.0f, 1.0f);
+  float res[3];
+  for (int c = 0; c < 3; ++c) {
+    res[c] = g <= 0.0f ? sv[c] : (g >= 1.0f ? rep[c] : sv[c] + (rep[c] - sv[c]) * g);
+  }
+  float o0, o1, o2;
+  if (p.view == 0) {
+    o0 = res[0];
+    o1 = res[1];
+    o2 = res[2];
+  } else if (p.view == 1) {
+    o0 = sv[0];
+    o1 = sv[1];
+    o2 = sv[2];
+  } else if (p.view == 2) {
+    const int left = x < p.wipe_x;
+    o0 = left ? sv[0] : res[0];
+    o1 = left ? sv[1] : res[1];
+    o2 = left ? sv[2] : res[2];
+  } else if (p.view == 3) {
+    o0 = adr_fabs(res[0] - sv[0]) * p.gain;
+    o1 = adr_fabs(res[1] - sv[1]) * p.gain;
+    o2 = adr_fabs(res[2] - sv[2]) * p.gain;
+  } else if (p.view == 4) {
+    const float d0 = adr_fabs(res[0] - sv[0]);
+    const float d1 = adr_fabs(res[1] - sv[1]);
+    const float d2 = adr_fabs(res[2] - sv[2]);
+    const float d01 = d0 > d1 ? d0 : d1;
+    const float d = d01 > d2 ? d01 : d2;
+    const float sc = d * p.red_intensity;
+    const float changed = sc < 1.0f ? sc : 1.0f;
+    const float red = d > p.thr ? changed : 0.0f;
+    const float op = red * p.red_opacity;
+    const float lum = (0.2126f * sv[0] + 0.7152f * sv[1] + 0.0722f * sv[2]) * p.gray;
+    o0 = lum * (1.0f - op) + op;
+    o1 = lum * (1.0f - op);
+    o2 = lum * (1.0f - op);
+  } else if (p.view == 5) {
+    o0 = g;
+    o1 = g;
+    o2 = g;
+  } else if (p.view == 6) {
+    const float d0 = adr_fabs(res[0] - sv[0]);
+    const float d1 = adr_fabs(res[1] - sv[1]);
+    const float d2 = adr_fabs(res[2] - sv[2]);
+    const float d01 = d0 > d1 ? d0 : d1;
+    const float d = d01 > d2 ? d01 : d2;
+    const float sc = d * p.red_intensity;
+    const float chg = sc < 1.0f ? sc : 1.0f;
+    o0 = chg;
+    o1 = chg;
+    o2 = chg;
+  } else {
+    o0 = A;
+    o1 = A;
+    o2 = A;
+  }
+  host_dst[out_off + 0] = o0;
+  host_dst[out_off + 1] = o1;
+  host_dst[out_off + 2] = o2;
+  if (p.channels == 4) {
+    host_dst[out_off + 3] = p.all_alpha_one ? 1.0f : host_src[dy * p.src_stride_floats + x * 4 + 3];
+  }
+}

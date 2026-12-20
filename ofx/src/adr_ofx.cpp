@@ -591,6 +591,11 @@ struct Instance {
  std::map<std::string,RecentGpuEntry> recentGpu;
  size_t recentGpuBytes=0;
  uint64_t recentClock=0;
+ struct ProbCacheEntry {std::shared_ptr<const std::vector<uint8_t>> data;uint64_t used=0;};
+ std::mutex probCacheLock;
+ std::map<std::string,ProbCacheEntry> probCache;
+ size_t probCacheBytes=0;
+ uint64_t probCacheClock=0;
  std::atomic<size_t> recentBytes{0};  // this instance's share of the process-wide window budget
  void recentClear();
  // A cleaned frame that frames-needed promised to reuse ([t,t] declared),
@@ -652,7 +657,7 @@ struct Instance {
   }
   rendered=servedCached=0;renderMs=0;sourceSeen=flatWarned=rangeWarned=false;
  }
- void close(){sourcePrints.clear();fetchedPrints.clear();originalSource.clear();preparedFrames.clear();summary("closed");prefetchTime=std::numeric_limits<int>::min();prefetchPrint=0;prefetchGpu.reset();prefetchGpuAll10Bit=false;const bool live=sequence!=nullptr;if(sequence)adr_sequence_destroy(sequence);sequence=nullptr;if(history)adr_history_destroy(history);history=nullptr;key.clear();cachedFrame=std::numeric_limits<int>::min();cached.reset();cachedGpu.reset();recentClear();clearPins();{std::lock_guard<std::mutex> g(recoveryIdLock);recoveryIdFor.clear();}
+ void close(){sourcePrints.clear();fetchedPrints.clear();originalSource.clear();preparedFrames.clear();summary("closed");prefetchTime=std::numeric_limits<int>::min();prefetchPrint=0;prefetchGpu.reset();prefetchGpuAll10Bit=false;const bool live=sequence!=nullptr;if(sequence)adr_sequence_destroy(sequence);sequence=nullptr;if(history)adr_history_destroy(history);history=nullptr;key.clear();cachedFrame=std::numeric_limits<int>::min();cached.reset();cachedGpu.reset();recentClear();clearPins();{std::lock_guard<std::mutex> g(probCacheLock);probCache.clear();probCacheBytes=0;}{std::lock_guard<std::mutex> g(recoveryIdLock);recoveryIdFor.clear();}
   // A closed sequence (new settings or clip, error, instance gone) leaves its
   // buffers in the engine's reuse pool. Release them: the next sequence may use
   // other sizes, and on unified-memory Macs pooled buffers are system RAM.
@@ -1724,6 +1729,44 @@ bool loadProbability(const std::string&dir,int time,int w,int h,std::vector<uint
  while(k<p.size()&&f.read(reinterpret_cast<char*>(&n),4)&&f.read(reinterpret_cast<char*>(&v),1)){if(n>p.size()-k)return false;std::fill(p.begin()+k,p.begin()+k+n,v);k+=n;}
  return k==p.size();
 }
+std::string probCacheKey(const std::string&dir,int time,int w,int h){
+ return dir+"|"+std::to_string(time)+"|"+std::to_string(w)+"x"+std::to_string(h);
+}
+void putProbabilityCached(Instance&i,const std::string&dir,int time,int w,int h,std::shared_ptr<const std::vector<uint8_t>> data){
+ if(!data||data->size()!=size_t(w)*h)return;
+ const std::string k=probCacheKey(dir,time,w,h);
+ const size_t sz=data->size();
+ std::lock_guard<std::mutex> g(i.probCacheLock);
+ auto& slot=i.probCache[k];
+ if(slot.data)i.probCacheBytes-=slot.data->size();
+ slot=Instance::ProbCacheEntry{std::move(data),++i.probCacheClock};
+ i.probCacheBytes+=sz;
+ constexpr size_t kMaxProbBytes=256u*1024u*1024u;
+ while(i.probCache.size()>32||i.probCacheBytes>kMaxProbBytes){
+  auto victim=i.probCache.end();
+  for(auto it=i.probCache.begin();it!=i.probCache.end();++it){
+   if(it->first==k&&i.probCache.size()>1)continue;
+   if(victim==i.probCache.end()||it->second.used<victim->second.used)victim=it;
+  }
+  if(victim==i.probCache.end())break;
+  i.probCacheBytes-=victim->second.data->size();i.probCache.erase(victim);
+ }
+}
+bool loadProbabilityCached(Instance&i,const std::string&dir,int time,int w,int h,std::shared_ptr<const std::vector<uint8_t>>&out){
+ const std::string k=probCacheKey(dir,time,w,h);
+ {
+  std::lock_guard<std::mutex> g(i.probCacheLock);
+  auto it=i.probCache.find(k);
+  if(it!=i.probCache.end()&&it->second.data&&it->second.data->size()==size_t(w)*h){
+   it->second.used=++i.probCacheClock;out=it->second.data;return true;
+  }
+ }
+ auto p=std::make_shared<std::vector<uint8_t>>();
+ if(!loadProbability(dir,time,w,h,*p))return false;
+ out=p;
+ putProbabilityCached(i,dir,time,w,h,out);
+ return true;
+}
 // The previous and next source frames, mirrored inside the shot at its ends (as in training).
 std::array<int,2> recoveryNeighbours(int f,int first,int last){
  const int p=f-1>=first?f-1:f+2<=last?f+2:f+1<=last?f+1:f;
@@ -1791,7 +1834,7 @@ void calculateShot(OfxImageEffectHandle e,Instance&i,int renderTime=kNoRenderTim
  }
  char error[2048]={};adr_sequence* seq=adr_sequence_create(context(),&c,w,h,count,error,sizeof error);require(seq,std::string("auto recovery: ")+error,kOfxStatFailed);
  std::map<int,std::vector<float>> src;auto get=[&](int t)->const std::vector<float>&{auto&v=src[t];if(v.empty()){readSource(i,e,t,w,h,bounds,v);requireFetched(t,renderTime,v,rendered,"Auto recovery");}return v;};
- std::vector<int> saved;auto save=[&](int t,const std::vector<uint8_t>&matte){saveProbability(dir,t,w,h,matte);saved.push_back(t);};
+ std::vector<int> saved;auto save=[&](int t,const std::vector<uint8_t>&matte){saveProbability(dir,t,w,h,matte);putProbabilityCached(i,dir,t,w,h,std::make_shared<std::vector<uint8_t>>(matte));saved.push_back(t);};
  std::vector<float> out(size_t(w)*h*3),lin,enc;p.resize(size_t(w)*h);
  // Figue check: each frame waits for its next neighbour's restored picture,
  // then Figue checks it (prev, frame, next; mirrored at the shot ends) and the
@@ -2457,8 +2500,8 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
    }
    if(pulledGpu){
     i.cachedGpu=std::move(pulledGpu);i.cached.reset();i.cachedFrame=time;i.sourcePrints[time]=sourcePrint();
-    // Bounded GPU-resident LRU window (up to 4 frames / 768 MiB VRAM) so scrubs and
-    // stacked nodes hit GPU memory directly without PCIe downloads.
+    // Bounded GPU-resident LRU window (up to 16 frames / 1024 MiB VRAM) so scrubs and
+    // stacked Spanish nodes hit upstream GPU memory directly without PCIe downloads or re-cleaning.
     const size_t gbytes=adr_gpu_frame_bytes(i.cachedGpu.get());
     const uint64_t print=sourcePrint();
     std::lock_guard<std::mutex> g(i.pinLock);
@@ -2466,8 +2509,8 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
     if(slot.bytes)i.recentGpuBytes-=slot.bytes;
     slot=Instance::RecentGpuEntry{print,i.cachedGpu,gbytes,++i.recentClock};
     i.recentGpuBytes+=gbytes;
-    constexpr size_t kMaxRecentGpuBytes=768u*1024u*1024u;
-    while(i.recentGpu.size()>4||i.recentGpuBytes>kMaxRecentGpuBytes){
+    constexpr size_t kMaxRecentGpuBytes=1024u*1024u*1024u;
+    while(i.recentGpu.size()>16||i.recentGpuBytes>kMaxRecentGpuBytes){
      auto victim=i.recentGpu.end();
      for(auto it=i.recentGpu.begin();it!=i.recentGpu.end();++it){
       if(it->first==cleanKey&&i.recentGpu.size()>1)continue;
@@ -2536,6 +2579,88 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
    require(stPack==0,std::string(err[0]?err:"GPU host output pack failed"),kOfxStatFailed);
    completeTiming.success=true;
    trace(&i,time-range[0],-1,"write-gpu",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tw).count());
+   return kOfxStatOK;
+  }
+  // Zero-copy GPU-to-GPU finishing path (Auto Recovery mattes, built-in Spanish/Recovery paint,
+  // Cineon delta, and checking views 0..7) — avoids PCIe downloads of source & cleaned frames.
+  const bool canDirectFinish=directGpu&&!prepared&&!skipCleaning&&finishActive&&!haveMask&&!st.rect&&
+                             st.view!=8&&window==source.b&&i.cachedGpu!=nullptr&&
+                             (st.encoding==0||adr_context_supports_fp64_cineon(context())!=0);
+  if(canDirectFinish){
+   if(st.mode&&st.maskMode==2)throw Error(kOfxStatFailed,spanishRecoveryError);
+   std::shared_ptr<const std::vector<uint8_t>> probPtr;
+   int probCut=0;
+   if(st.mode&&st.maskMode!=2){
+    const std::string dir=recoveryShotFolder(i,e,st,identity,range,w,h,source.b);
+    bool have=loadProbabilityCached(i,dir,time,w,h,probPtr);
+    bool keep=true;
+    if(!have&&st.figue){
+     if(i.recoveryState==Instance::Running||i.dirtCheckPending)keep=false;
+     else try{
+      calculateShot(e,i,hostTime);have=loadProbabilityCached(i,dir,time,w,h,probPtr);
+      require(have,"auto recovery: Dirt check could not save its matte",kOfxStatFailed);
+     }catch(const StaleFrames&){
+      i.recoveryState=Instance::Idle;i.dirtCheckPending=true;keep=false;syncRecoveryFeedback(i);
+      adrlog::warn(i.label()+" Dirt check: Resolve could not serve the whole shot inside a render; frames show without Dirt check until Calculate recovery");
+     }
+    }
+    if(!have){
+     ensureCurrentSource();
+     if(!i.cached){
+      auto buf=floatPool()->acquire(size_t(w)*h*3);
+      char err[1024]={};
+      require(adr_gpu_frame_download(i.cachedGpu.get(),buf.data(),err,sizeof(err))==0,std::string(err[0]?err:"GPU cleaned download failed"),kOfxStatFailed);
+      i.cached=makeRecycledFrame(std::move(buf));
+     }
+     const float* repCpu=i.cached->data();
+     if(st.encoding){cineonDelta(currentSource,*i.cached,enc);repCpu=enc.data();}
+     auto p=std::make_shared<std::vector<uint8_t>>();
+     computeProbability(i,e,time,cad,w,h,source.b,currentSource,repCpu,*p);
+     if(keep){saveProbability(dir,time,w,h,*p);putProbabilityCached(i,dir,time,w,h,p);}
+     probPtr=std::move(p);have=true;
+    }
+    if(have&&probPtr)probCut=int(1+std::nearbyint(st.confidence*254));
+   }
+   const auto tw=std::chrono::steady_clock::now();
+   ensureCurrentSourceGpu();
+   auto layers=painted?i.paintLayers.get(strokes,time,w,h):nullptr;
+   require(!fx->abort(e),"render aborted",kOfxStatFailed);
+   int wipeX=0;
+   if(st.view==2){
+    if(st.wipe<=0.0)wipeX=0;
+    else if(st.wipe>=1.0)wipeX=w;
+    else{
+     wipeX=std::max(0,std::min(w,int(std::floor(st.wipe*w-0.5))+1));
+     while(wipeX>0&&(wipeX-1+0.5)/w>=st.wipe)--wipeX;
+     while(wipeX<w&&(wipeX+0.5)/w<st.wipe)++wipeX;
+    }
+   }
+   adr_gpu_finish_params fp{};
+   fp.mask_mode=st.maskMode;
+   fp.view=st.view;
+   fp.frame_ok=(!st.frames||(time>=st.first&&time<=st.last))?1:0;
+   fp.prob_cut=probCut;
+   fp.wipe_x=wipeX;
+   fp.amount=float(st.amount);
+   fp.thr=float(st.threshold/100.0);
+   fp.red_intensity=float(st.redIntensity);
+   fp.red_opacity=float(st.redOpacity);
+   fp.gray=float(st.gray);
+   fp.gain=float(st.gain);
+   char err[1024]={};
+   const int cinDelta=st.encoding?(currentAll10Bit?1:2):0;
+   const int stFin=adr_gpu_finish_host_output(
+       context(),i.cachedGpu.get(),currentSourceGpu.get(),
+       sourceAllAlphaOne?nullptr:source.rawGpuPtr,source.rawGpuBytes,
+       output.rawGpuPtr,output.rawGpuBytes,hostQueueHandle,w,h,
+       source.stride,output.stride,output.channels,sourceAllAlphaOne?1:0,cinDelta,
+       probPtr?probPtr->data():nullptr,
+       layers?layers->value.data():nullptr,
+       layers?layers->touched.data():nullptr,
+       &fp,err,sizeof(err));
+   require(stFin==0,std::string(err[0]?err:"GPU host finish failed"),kOfxStatFailed);
+   completeTiming.success=true;
+   trace(&i,time-range[0],-1,"finish-gpu",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tw).count());
    return kOfxStatOK;
   }
   // Fallback / finishing path: lazily download GPU-resident cleaned frame once if needed.

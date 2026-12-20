@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <functional>
+#include <thread>
 
 #include "kernels/params.h"
 #include "kernels/params_nn.h"
@@ -39,42 +41,61 @@ Buffer read(Device& device, std::istream& stream, size_t count) {
   return buffer;
 }
 
-Buffer forward(Device& device, const Network& network, const Buffer& input) {
+Buffer forward(Device& device, const Network& network, const Buffer& input, int batch) {
   int side = tile;
   size_t index = 0;
   auto conv = [&](const Buffer& src) {
     const Shape shape = shapes[index];
     const auto& layer = network[index++];
-    auto dst = device.alloc(size_t(side) * side * shape.out * sizeof(float));
-    const int pixels = side * side;
-    const NnConvParams params{1,shape.in,side,side,shape.out,side,side,shape.kernel,1,shape.kernel/2,
+    auto dst = device.alloc(size_t(batch) * side * side * shape.out * sizeof(float));
+    const int pixels = batch * side * side;
+    const NnConvParams params{batch,shape.in,side,side,shape.out,side,side,shape.kernel,1,shape.kernel/2,
                               shape.out!=1,0};
-    device.launch("nn_conv", Dim3{((pixels+63)/64)*256,(shape.out+63)/64,1}, Dim3{256,1,1},
+    device.launch("nn_conv", Dim3{((pixels+127)/128)*256,(shape.out+63)/64,1}, Dim3{256,1,1},
                   {&src,&layer.weights,&layer.bias,&dst,&dst},params);
     return dst;
   };
-  auto block = [&](const Buffer& x) { return conv(conv(x)); };
+  auto block = [&](Buffer x) {
+    Buffer h = conv(x);
+    x = {};
+    return conv(h);
+  };
   auto x = input;
   std::array<Buffer, 4> skip;
   for (int level = 0; level < 4; ++level) {
     skip[level] = block(x);
     const int channels = shapes[index-1].out, pooled = side / 2;
-    x = device.alloc(size_t(channels) * pooled * pooled * sizeof(float));
-    device.launch("nn_pool2",grid1(size_t(channels)*pooled*pooled),kGroup1,{&skip[level],&x},
-                  NnPoolParams{1,channels,side,side,pooled,pooled});
+    x = device.alloc(size_t(batch) * channels * pooled * pooled * sizeof(float));
+    device.launch("nn_pool2",grid1(size_t(batch)*channels*pooled*pooled),kGroup1,{&skip[level],&x},
+                  NnPoolParams{1,batch*channels,side,side,pooled,pooled});
     side = pooled;
   }
   x = block(x);
   for (int level = 3; level >= 0; --level) {
     const int channels = shapes[index-1].out, skipChannels = shapes[level*2+1].out;
-    auto joined = device.alloc(size_t(channels+skipChannels) * 4 * side * side * sizeof(float));
-    device.launch("nn_up_skip",grid1(size_t(channels+skipChannels)*4*side*side),kGroup1,
-                  {&x,&skip[level],&joined},NnUpParams{side,side,channels,skipChannels});
+    auto joined = device.alloc(size_t(batch) * (channels+skipChannels) * 4 * side * side * sizeof(float));
+    device.launch("nn_up_skip",grid1(size_t(batch)*(channels+skipChannels)*4*side*side),kGroup1,
+                  {&x,&skip[level],&joined},NnUpParams{batch,side,side,channels,skipChannels});
     side *= 2;
     skip[level] = {};
     x = block(joined);
   }
   return conv(x);
+}
+
+void parallel_rows(int n, const std::function<void(int, int)>& fn) {
+  const int threads = std::max(1, std::min(32, int(std::thread::hardware_concurrency())));
+  if (threads == 1 || n < 32) {
+    fn(0, n);
+    return;
+  }
+  const int chunk = (n + threads - 1) / threads;
+  std::vector<std::thread> pool;
+  for (int t = 0; t < threads; ++t) {
+    const int a = t * chunk, b = std::min(n, a + chunk);
+    if (a < b) pool.emplace_back(fn, a, b);
+  }
+  for (auto& th : pool) th.join();
 }
 
 int code(float x) {
@@ -85,13 +106,25 @@ int code(float x) {
 // detector's training scale and preserve the native scale for smaller inputs.
 std::vector<uint8_t> prepare(const float* rgb, int w, int h, int scale, int W, int H) {
   std::vector<uint8_t> out(size_t(W)*H*3);
-  for(int y=0; y<H; ++y) for(int x=0; x<W; ++x) for(int c=0; c<3; ++c) {
-    int sum=0, n=0;
-    for(int yy=y*scale; yy<std::min(h,(y+1)*scale); ++yy)
-      for(int xx=x*scale; xx<std::min(w,(x+1)*scale); ++xx)
-        sum+=code(rgb[(size_t(yy)*w+xx)*3+c]),++n;
-    out[(size_t(y)*W+x)*3+c]=uint8_t((sum+n/2)/n);
-  }
+  parallel_rows(H, [&](int y0, int y1) {
+    if (scale == 1) {
+      for (int y = y0; y < y1; ++y) {
+        const float* src = rgb + size_t(y) * w * 3;
+        uint8_t* dst = out.data() + size_t(y) * W * 3;
+        for (int i = 0; i < W * 3; ++i) dst[i] = uint8_t(code(src[i]));
+      }
+      return;
+    }
+    for (int y = y0; y < y1; ++y)
+      for (int x = 0; x < W; ++x)
+        for (int c = 0; c < 3; ++c) {
+          int sum = 0, n = 0;
+          for (int yy = y * scale; yy < std::min(h, (y + 1) * scale); ++yy)
+            for (int xx = x * scale; xx < std::min(w, (x + 1) * scale); ++xx)
+              sum += code(rgb[(size_t(yy) * w + xx) * 3 + c]), ++n;
+          out[(size_t(y) * W + x) * 3 + c] = uint8_t((sum + n / 2) / n);
+        }
+  });
   return out;
 }
 
@@ -159,34 +192,95 @@ std::vector<adr_figue_box> infer_frame(Device& device,const Network& detection,c
 
   std::vector<float> detector(size_t(W)*H,-100.f), filter(detector);
   const size_t tilePixels=tile*tile;
-  std::vector<float> input(tilePixels*9), scores(tilePixels);
-  auto buf=device.alloc(input.size()*sizeof(float));
   const int step=tile-2*overlap;
+  struct TilePos { int x0, y0; };
+  std::vector<TilePos> tiles;
   for(int y0=0;;y0=std::min(y0+step,std::max(0,H-tile))) {
     for(int x0=0;;x0=std::min(x0+step,std::max(0,W-tile))) {
-      for(int f=0;f<3;++f)for(int y=0;y<tile;++y)for(int x=0;x<tile;++x) {
-        const auto px=(size_t(std::min(H-1,y0+y))*W+std::min(W-1,x0+x))*3;
-        for(int c=0;c<3;++c) input[(f*3+c)*tilePixels+y*tile+x]=frames[f][px+c]/255.f;
-      }
-      device.upload(buf,input.data(),buf.bytes());
-      const int xa=x0?overlap:0, ya=y0?overlap:0;
-      const int xb=x0+tile<W?tile-overlap:W-x0, yb=y0+tile<H?tile-overlap:H-y0;
-      auto infer=[&](const Network& network,std::vector<float>& out) {
-        auto values=forward(device,network,buf);
-        device.download(scores.data(),values,scores.size()*sizeof(float));
-        bool candidate=false;
-        for(int y=ya;y<yb;++y)for(int x=xa;x<xb;++x) {
-          const float score=scores[y*tile+x];
-          auto& dest=out[size_t(y0+y)*W+x0+x];
-          dest=std::max(dest,score);
-          candidate=candidate||score>=lowLogit;
-        }
-        return candidate;
-      };
-      if(infer(detection,detector))infer(filtering,filter);
+      tiles.push_back({x0, y0});
       if(x0+tile>=W)break;
     }
     if(y0+tile>=H)break;
+  }
+
+  std::array<Buffer, 3> gpuFrames;
+  for (int f = 0; f < 3; ++f) {
+    gpuFrames[f] = device.alloc(frames[f].size());
+    device.upload(gpuFrames[f], frames[f].data(), frames[f].size());
+  }
+
+  const int maxBatch = (device.backend() == "cpu") ? 1 : (device.backend() == "opencl" ? 4 : 8);
+  std::vector<float> batchScores(size_t(maxBatch) * tilePixels);
+  std::vector<int> xyBuf(size_t(maxBatch) * 2);
+  std::vector<int> hitIdx;
+  hitIdx.reserve(size_t(maxBatch));
+
+  auto runBatch = [&](const Network& network, std::vector<int>& xy, int usedCount) {
+    // Pad batch to power-of-two so the GPU buffer pool only holds at most 4 sizes (1, 2, 4, 8).
+    int B = 1;
+    while (B < usedCount) B *= 2;
+    for (int b = usedCount; b < B; ++b) {
+      xy[size_t(b) * 2 + 0] = 0;
+      xy[size_t(b) * 2 + 1] = 0;
+    }
+    auto xyGpu = device.alloc(size_t(B) * 2 * sizeof(int));
+    device.upload(xyGpu, xy.data(), size_t(B) * 2 * sizeof(int));
+    auto tileBuf = device.alloc(size_t(B) * 9 * tilePixels * sizeof(float));
+    FigueTileParams tp{B, W, H, tile};
+    device.launch("nn_figue_tiles", grid1(size_t(B) * 9 * tilePixels), kGroup1,
+                  {&gpuFrames[0], &gpuFrames[1], &gpuFrames[2], &xyGpu, &tileBuf}, tp);
+    auto values = forward(device, network, tileBuf, B);
+    tileBuf = {};
+    device.download(batchScores.data(), values, size_t(usedCount) * tilePixels * sizeof(float));
+  };
+
+  for (size_t start = 0; start < tiles.size(); start += size_t(maxBatch)) {
+    const int B = int(std::min<size_t>(size_t(maxBatch), tiles.size() - start));
+    for (int b = 0; b < B; ++b) {
+      xyBuf[size_t(b) * 2 + 0] = tiles[start + size_t(b)].x0;
+      xyBuf[size_t(b) * 2 + 1] = tiles[start + size_t(b)].y0;
+    }
+    runBatch(detection, xyBuf, B);
+    hitIdx.clear();
+    for (int b = 0; b < B; ++b) {
+      const int x0 = tiles[start + size_t(b)].x0, y0 = tiles[start + size_t(b)].y0;
+      const int xa = x0 ? overlap : 0, ya = y0 ? overlap : 0;
+      const int xb = x0 + tile < W ? tile - overlap : W - x0;
+      const int yb = y0 + tile < H ? tile - overlap : H - y0;
+      const float* sc = batchScores.data() + size_t(b) * tilePixels;
+      bool candidate = false;
+      for (int y = ya; y < yb; ++y)
+        for (int x = xa; x < xb; ++x) {
+          const float score = sc[size_t(y) * tile + x];
+          auto& dest = detector[size_t(y0 + y) * W + x0 + x];
+          dest = std::max(dest, score);
+          candidate = candidate || score >= lowLogit;
+        }
+      if (candidate) hitIdx.push_back(b);
+    }
+    if (!hitIdx.empty()) {
+      const int Hc = int(hitIdx.size());
+      for (int k = 0; k < Hc; ++k) {
+        const auto& t = tiles[start + size_t(hitIdx[size_t(k)])];
+        xyBuf[size_t(k) * 2 + 0] = t.x0;
+        xyBuf[size_t(k) * 2 + 1] = t.y0;
+      }
+      runBatch(filtering, xyBuf, Hc);
+      for (int k = 0; k < Hc; ++k) {
+        const auto& t = tiles[start + size_t(hitIdx[size_t(k)])];
+        const int x0 = t.x0, y0 = t.y0;
+        const int xa = x0 ? overlap : 0, ya = y0 ? overlap : 0;
+        const int xb = x0 + tile < W ? tile - overlap : W - x0;
+        const int yb = y0 + tile < H ? tile - overlap : H - y0;
+        const float* sc = batchScores.data() + size_t(k) * tilePixels;
+        for (int y = ya; y < yb; ++y)
+          for (int x = xa; x < xb; ++x) {
+            const float score = sc[size_t(y) * tile + x];
+            auto& dest = filter[size_t(y0 + y) * W + x0 + x];
+            dest = std::max(dest, score);
+          }
+      }
+    }
   }
   return boxes(detector,filter,W,H,w,h,scale);
 }

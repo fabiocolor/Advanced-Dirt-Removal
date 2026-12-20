@@ -61,4 +61,27 @@ typedef struct {
   int all_10bit;         /* 1: use exact 10-bit Cineon LUT for untouched ref, 0: FP64 pow10/log10 */
 } HostPackParams;
 
+typedef struct {
+  int h, w;
+  int src_stride_floats;
+  int dst_stride_floats;
+  int channels;
+  int all_alpha_one;
+  int all_10bit;
+  int cineon_delta;   /* 0: linear/video, 1: Cineon delta (10-bit LUT or FP64) */
+  int mask_mode;      /* 0: none, 1: recovery, 2: spanish */
+  int auto_on;        /* 1: read prob_u8 and threshold >= prob_cut */
+  int prob_cut;       /* 1..255 */
+  int painted;        /* 1: read paint_val and paint_touched */
+  int frame_ok;       /* 1: inside active frame range */
+  int view;           /* 0..7 */
+  int wipe_x;         /* x < wipe_x => source (precomputed in double) */
+  float amount;
+  float thr;
+  float red_intensity;
+  float red_opacity;
+  float gray;
+  float gain;
+} HostFinishParams;
+
 #endif
