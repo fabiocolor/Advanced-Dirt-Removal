@@ -461,3 +461,653 @@ KERNEL void nn_rec_extract_crops(GLOBAL const uchar* p_base, GLOBAL const uchar*
   const uchar v = grp == 0 ? p_base[idx] : (grp == 1 ? p_dry[idx] : (grp == 2 ? p_prev[idx] : p_next[idx]));
   out[i] = (float)v / 255.0f;
 }
+
+/* Vertical bicubic enlargement pass -> 3 planar uint8 planes only (skips unused 16-bit codes). */
+KERNEL void nn_rec_enlarge_v_planes(GLOBAL const float* mid, GLOBAL const int* ty_i, GLOBAL const float* ty_c,
+                                    GLOBAL uchar* planes_out, PARAMS(NnRecEnlargeParams) KARGS) {
+  const int x = GID_X, y = GID_Y;
+  if (x >= p.W || y >= p.H) return;
+  const int tb = y * 4;
+  const int i0 = ty_i[tb + 0], i1 = ty_i[tb + 1], i2 = ty_i[tb + 2], i3 = ty_i[tb + 3];
+  const float c0 = ty_c[tb + 0], c1 = ty_c[tb + 1], c2 = ty_c[tb + 2], c3 = ty_c[tb + 3];
+  const int w3 = p.W * 3;
+  const int pix = y * p.W + x;
+  const int plane_size = p.W * p.H;
+  for (int c = 0; c < 3; ++c) {
+    const int col = x * 3 + c;
+    float v = 0.0f;
+    v = v + c0 * mid[i0 * w3 + col];
+    v = v + c1 * mid[i1 * w3 + col];
+    v = v + c2 * mid[i2 * w3 + col];
+    v = v + c3 * mid[i3 * w3 + col];
+    const ushort q = (ushort)adr_clampf(adr_rint(v), 0.0f, 1023.0f);
+    planes_out[c * plane_size + pix] = (uchar)(q >> 2);
+  }
+}
+
+/* Hardware matrix-accelerated neural convolution for co <= 32 (32 x 128 output tile, 8 simdgroups):
+ * avoids wasting 50% of simdgroups on co=32 layers (over half of Figue U-Net FLOPs). */
+KERNEL void nn_conv_matrix_m32(GLOBAL const float* in, GLOBAL const float* weight, GLOBAL const float* bias,
+                               GLOBAL const float* residual, GLOBAL float* out, PARAMS(NnConvParams) KARGS) {
+  LOCAL float smem[64 * 64];
+  const int t = LID_X;
+  const int m0 = GROUP_Y * 32, n0 = GROUP_X * 128;
+  const int kk = p.k * p.k, K = p.ci * kk, hw = p.ho * p.wo, N = p.batch * hw;
+
+  /* Weight load: first 128 threads load 32 x 16 row-major into smem[0..511]. */
+  const int wm_l = t >> 2, wk0 = (t & 3) * 4;
+  const int wm_g = m0 + wm_l;
+  const int wm_ok = (t < 128) && (wm_g < p.co);
+  const int w_base = wm_g * K;
+
+  /* Input load: 256 threads load 16 x 128 row-major into smem[512..2559]. */
+  const int col = t & 63, row0 = t >> 6;
+  const int xn0 = n0 + col, xn0_ok = xn0 < N;
+  const int xb0 = xn0_ok ? (xn0 / hw) : 0, xpix0 = xn0_ok ? (xn0 - xb0 * hw) : 0;
+  const int xoy0 = xpix0 / p.wo, xox0 = xpix0 - xoy0 * p.wo;
+  const int xiy0_a = xoy0 * p.stride - p.pad, xix0_a = xox0 * p.stride - p.pad, xb0_ci = xb0 * p.ci;
+
+  const int xn1 = n0 + col + 64, xn1_ok = xn1 < N;
+  const int xb1 = xn1_ok ? (xn1 / hw) : 0, xpix1 = xn1_ok ? (xn1 - xb1 * hw) : 0;
+  const int xoy1 = xpix1 / p.wo, xox1 = xpix1 - xoy1 * p.wo;
+  const int xiy0_b = xoy1 * p.stride - p.pad, xix0_b = xox1 * p.stride - p.pad, xb1_ci = xb1 * p.ci;
+
+  const int dq = 16 / kk, dr = 16 - dq * kk;
+  int c_l[4], r_l[4];
+  for (int l = 0; l < 4; ++l) {
+    const int kinit = row0 + l * 4;
+    c_l[l] = kinit / kk;
+    r_l[l] = kinit - c_l[l] * kk;
+  }
+
+#if defined(ADR_METAL) && (__METAL_VERSION__ >= 230)
+  const int sg = t >> 5;
+  const int sg_m = (sg >> 2) * 16;   /* 0, 16 */
+  const int sg_n = (sg & 3) * 32;    /* 0, 32, 64, 96 */
+  simdgroup_float8x8 acc[2][4];
+  for (int r = 0; r < 2; ++r)
+    for (int c = 0; c < 4; ++c) acc[r][c] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+#else
+  const int tm = (t >> 5) * 4, tn0 = t & 31;
+  float acc[16];
+  for (int a = 0; a < 16; ++a) acc[a] = 0.0f;
+#endif
+
+  for (int k0 = 0; k0 < K; k0 += 16) {
+    if (t < 128) {
+      for (int l = 0; l < 4; ++l) {
+        const int wks = wk0 + l;
+        const int wkw = k0 + wks;
+        smem[wm_l * 16 + wks] = (wkw < K && wm_ok) ? weight[w_base + wkw] : 0.0f;
+      }
+    }
+    for (int l = 0; l < 4; ++l) {
+      const int xks = row0 + l * 4;
+      const int xkw = k0 + xks;
+      float v0 = 0.0f, v1 = 0.0f;
+      if (xkw < K) {
+        const int r = r_l[l];
+        int ky = 0, kxx = 0;
+        if (p.k == 3) {
+          ky = r >= 6 ? 2 : (r >= 3 ? 1 : 0);
+          kxx = r - ky * 3;
+        } else if (p.k > 1) {
+          ky = r / p.k;
+          kxx = r - ky * p.k;
+        }
+        if (xn0_ok) {
+          const int iy = xiy0_a + ky, ix = xix0_a + kxx;
+          if (iy >= 0 && iy < p.hi && ix >= 0 && ix < p.wi)
+            v0 = in[((xb0_ci + c_l[l]) * p.hi + iy) * p.wi + ix];
+        }
+        if (xn1_ok) {
+          const int iy = xiy0_b + ky, ix = xix0_b + kxx;
+          if (iy >= 0 && iy < p.hi && ix >= 0 && ix < p.wi)
+            v1 = in[((xb1_ci + c_l[l]) * p.hi + iy) * p.wi + ix];
+        }
+      }
+      smem[512 + xks * 128 + col] = v0;
+      smem[512 + xks * 128 + col + 64] = v1;
+      c_l[l] += dq;
+      r_l[l] += dr;
+      if (r_l[l] >= kk) {
+        r_l[l] -= kk;
+        c_l[l] += 1;
+      }
+    }
+    BARRIER;
+#if defined(ADR_METAL) && (__METAL_VERSION__ >= 230)
+    for (int s = 0; s < 16; s += 8) {
+      simdgroup_float8x8 a0, a1;
+      simdgroup_load(a0, smem + (sg_m + 0) * 16 + s, 16);
+      simdgroup_load(a1, smem + (sg_m + 8) * 16 + s, 16);
+      for (int c = 0; c < 4; ++c) {
+        simdgroup_float8x8 b;
+        simdgroup_load(b, smem + 512 + s * 128 + sg_n + c * 8, 128);
+        simdgroup_multiply_accumulate(acc[0][c], a0, b, acc[0][c]);
+        simdgroup_multiply_accumulate(acc[1][c], a1, b, acc[1][c]);
+      }
+    }
+#else
+    for (int s = 0; s < 16; ++s) {
+      float wv[4], xv[4];
+      for (int a = 0; a < 4; ++a) wv[a] = smem[(tm + a) * 16 + s];
+      for (int c = 0; c < 4; ++c) xv[c] = smem[512 + s * 128 + tn0 + c * 32];
+      for (int a = 0; a < 4; ++a)
+        for (int c = 0; c < 4; ++c) acc[a * 4 + c] = acc[a * 4 + c] + wv[a] * xv[c];
+    }
+#endif
+    BARRIER;
+  }
+
+#if defined(ADR_METAL) && (__METAL_VERSION__ >= 230)
+  for (int r = 0; r < 2; ++r)
+    for (int c = 0; c < 4; ++c)
+      simdgroup_store(acc[r][c], smem + (sg_m + r * 8) * 128 + sg_n + c * 8, 128);
+  BARRIER;
+  const int on_col = t & 127;
+  const int on = n0 + on_col;
+  if (on < N) {
+    const int ob = on / hw, opix = on - ob * hw, ob_co = ob * p.co;
+    const int m_start = (t >> 7) * 16;
+    for (int dm = 0; dm < 16; ++dm) {
+      const int ml = m_start + dm;
+      const int om = m0 + ml;
+      if (om >= p.co) break;
+      const int o = (ob_co + om) * hw + opix;
+      float v = smem[ml * 128 + on_col] + bias[om];
+      if (p.residual) v = v + residual[o];
+      if (p.relu) v = v > 0.0f ? v : 0.0f;
+      out[o] = v;
+    }
+  }
+#else
+  for (int c = 0; c < 4; ++c) {
+    const int on = n0 + tn0 + c * 32;
+    if (on >= N) continue;
+    const int ob = on / hw, opix = on - ob * hw, ob_co = ob * p.co;
+    for (int a = 0; a < 4; ++a) {
+      const int om = m0 + tm + a;
+      if (om >= p.co) continue;
+      const int o = (ob_co + om) * hw + opix;
+      float v = acc[a * 4 + c] + bias[om];
+      if (p.residual) v = v + residual[o];
+      if (p.relu) v = v > 0.0f ? v : 0.0f;
+      out[o] = v;
+    }
+  }
+#endif
+}
+
+#if defined(ADR_CUDA)
+/* High-throughput pure FP32 CUDA neural convolution kernels (zero external libraries).
+ * Features:
+ *  - Specialized M-tile sizes (32, 64, 128) so co=32 layers never waste 50% of threads
+ *  - Coalesced K-major weight loads with __ldg()
+ *  - Precomputed per-pixel base offsets (reduces inner loop address math to 1 IMAD)
+ *  - Zero-bank-conflict float4 (LDS.128) shared-memory reads
+ *  - Register-staged double-buffered shared memory (1 __syncthreads() per K-slice, load/FMA overlap)
+ *  - Explicit IEEE-754 fmaf() (single-rounded FP32 FMA; bypassable with ADR_NN_NO_FMA)
+ */
+#if defined(ADR_NN_NO_FMA)
+#define ADR_NN_FMA(a, b, c) ((c) + (a) * (b))
+#else
+#define ADR_NN_FMA(a, b, c) fmaf((a), (b), (c))
+#endif
+
+DEVICE_FN void nn_decode_k(int r, int k, int& ky, int& kx) {
+  if (k == 3) {
+    ky = r >= 6 ? 2 : (r >= 3 ? 1 : 0);
+    kx = r - ky * 3;
+  } else if (k > 1) {
+    ky = r / k;
+    kx = r - ky * k;
+  } else {
+    ky = 0;
+    kx = 0;
+  }
+}
+
+/* 32 x 256 x 16 register-staged double-buffered FP32 kernel (256 threads, 4x8 outputs/thread). */
+extern "C" __global__ void __launch_bounds__(256, 2)
+nn_conv_cuda_m32(GLOBAL const float* __restrict__ in, GLOBAL const float* __restrict__ weight,
+                 GLOBAL const float* __restrict__ bias, GLOBAL const float* __restrict__ residual,
+                 GLOBAL float* __restrict__ out, PARAMS(NnConvParams) KARGS) {
+  __shared__ __align__(16) float wtile[2][16][36];
+  __shared__ __align__(16) float xtile[2][16][256];
+  const int t = LID_X;
+  const int m0 = GROUP_Y * 32, n0 = GROUP_X * 256;
+  const int kk = p.k * p.k, K = p.ci * kk, hw = p.ho * p.wo, N = p.batch * hw;
+  const int hi_wi = p.hi * p.wi;
+
+  const int wm_l = t >> 2, wk0 = (t & 3) * 4;
+  const int wm_g = m0 + wm_l;
+  const bool wm_ok = (t < 128) && (wm_g < p.co);
+  const int w_base = wm_g * K;
+
+  const int col = t & 63, row0 = t >> 6;
+  int xbase[4], xiy0[4], xix0[4];
+  bool xn_ok[4];
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int xn = n0 + col + j * 64;
+    xn_ok[j] = xn < N;
+    const int xb = xn_ok[j] ? (xn / hw) : 0;
+    const int xpix = xn_ok[j] ? (xn - xb * hw) : 0;
+    const int xoy = xpix / p.wo, xox = xpix - xoy * p.wo;
+    xiy0[j] = xoy * p.stride - p.pad;
+    xix0[j] = xox * p.stride - p.pad;
+    xbase[j] = (xb * p.ci * p.hi + xiy0[j]) * p.wi + xix0[j];
+  }
+
+  const int dq = 16 / kk, dr = 16 - dq * kk;
+  int c_l[4], r_l[4];
+  #pragma unroll
+  for (int l = 0; l < 4; ++l) {
+    const int kinit = row0 + l * 4;
+    c_l[l] = kinit / kk;
+    r_l[l] = kinit - c_l[l] * kk;
+  }
+
+  float rw[4];
+  float rx[4][4];
+  auto fetch_regs = [&](int k0) {
+    if (t < 128) {
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int kw = k0 + wk0 + j;
+        rw[j] = (wm_ok && kw < K) ? __ldg(weight + w_base + kw) : 0.0f;
+      }
+    }
+    #pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const int ks = row0 + l * 4;
+      const int kw = k0 + ks;
+      int ky = 0, kxx = 0;
+      if (kw < K) nn_decode_k(r_l[l], p.k, ky, kxx);
+      const int c_off = c_l[l] * hi_wi + ky * p.wi + kxx;
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        float v = 0.0f;
+        if (kw < K && xn_ok[j]) {
+          const int iy = xiy0[j] + ky, ix = xix0[j] + kxx;
+          if ((unsigned)iy < (unsigned)p.hi && (unsigned)ix < (unsigned)p.wi)
+            v = __ldg(in + xbase[j] + c_off);
+        }
+        rx[l][j] = v;
+      }
+      c_l[l] += dq;
+      r_l[l] += dr;
+      if (r_l[l] >= kk) {
+        r_l[l] -= kk;
+        c_l[l] += 1;
+      }
+    }
+  };
+  auto commit_regs = [&](int stage) {
+    if (t < 128) {
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) wtile[stage][wk0 + j][wm_l] = rw[j];
+    }
+    #pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const int ks = row0 + l * 4;
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) xtile[stage][ks][col + j * 64] = rx[l][j];
+    }
+  };
+
+  const int tx = t & 31, ty = t >> 5;
+  const int ma = ty * 4, na = tx * 4, nb = tx * 4 + 128;
+  float acc[4][8];
+  #pragma unroll
+  for (int a = 0; a < 4; ++a)
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) acc[a][c] = 0.0f;
+
+  int stage = 0;
+  fetch_regs(0);
+  commit_regs(0);
+  BARRIER;
+
+  for (int k0 = 0; k0 < K; k0 += 16) {
+    const int next_stage = stage ^ 1;
+    const bool has_next = (k0 + 16) < K;
+    if (has_next) fetch_regs(k0 + 16);
+
+    #pragma unroll
+    for (int s = 0; s < 16; ++s) {
+      const float4 w0 = *reinterpret_cast<const float4*>(&wtile[stage][s][ma]);
+      const float4 x0 = *reinterpret_cast<const float4*>(&xtile[stage][s][na]);
+      const float4 x1 = *reinterpret_cast<const float4*>(&xtile[stage][s][nb]);
+      const float wv[4] = {w0.x, w0.y, w0.z, w0.w};
+      const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+      #pragma unroll
+      for (int a = 0; a < 4; ++a)
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) acc[a][c] = ADR_NN_FMA(wv[a], xv[c], acc[a][c]);
+    }
+    if (has_next) {
+      commit_regs(next_stage);
+      BARRIER;
+      stage = next_stage;
+    }
+  }
+
+  #pragma unroll
+  for (int g = 0; g < 2; ++g) {
+    const int nbase = n0 + (g == 0 ? na : nb);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int on = nbase + j;
+      if (on >= N) continue;
+      const int ob = on / hw, opix = on - ob * hw, ob_co = ob * p.co;
+      #pragma unroll
+      for (int a = 0; a < 4; ++a) {
+        const int om = m0 + ma + a;
+        if (om >= p.co) continue;
+        const int o = (ob_co + om) * hw + opix;
+        float v = acc[a][g * 4 + j] + bias[om];
+        if (p.residual) v = v + residual[o];
+        if (p.relu) v = v > 0.0f ? v : 0.0f;
+        out[o] = v;
+      }
+    }
+  }
+}
+
+/* 64 x 128 x 16 register-staged double-buffered FP32 kernel (256 threads, 4x8 outputs/thread). */
+extern "C" __global__ void __launch_bounds__(256, 2)
+nn_conv_cuda_m64(GLOBAL const float* __restrict__ in, GLOBAL const float* __restrict__ weight,
+                 GLOBAL const float* __restrict__ bias, GLOBAL const float* __restrict__ residual,
+                 GLOBAL float* __restrict__ out, PARAMS(NnConvParams) KARGS) {
+  __shared__ __align__(16) float wtile[2][16][68];
+  __shared__ __align__(16) float xtile[2][16][128];
+  const int t = LID_X;
+  const int m0 = GROUP_Y * 64, n0 = GROUP_X * 128;
+  const int kk = p.k * p.k, K = p.ci * kk, hw = p.ho * p.wo, N = p.batch * hw;
+  const int hi_wi = p.hi * p.wi;
+
+  const int wm_l = t >> 2, wk0 = (t & 3) * 4;
+  const int wm_g = m0 + wm_l;
+  const bool wm_ok = wm_g < p.co;
+  const int w_base = wm_g * K;
+
+  const int col = t & 63, row0 = t >> 6;
+  const int xn0 = n0 + col, xn1 = n0 + col + 64;
+  const bool xn0_ok = xn0 < N, xn1_ok = xn1 < N;
+  const int xb0 = xn0_ok ? (xn0 / hw) : 0, xpix0 = xn0_ok ? (xn0 - xb0 * hw) : 0;
+  const int xoy0 = xpix0 / p.wo, xox0 = xpix0 - xoy0 * p.wo;
+  const int xiy0_a = xoy0 * p.stride - p.pad, xix0_a = xox0 * p.stride - p.pad;
+  const int xbase0 = (xb0 * p.ci * p.hi + xiy0_a) * p.wi + xix0_a;
+  const int xb1 = xn1_ok ? (xn1 / hw) : 0, xpix1 = xn1_ok ? (xn1 - xb1 * hw) : 0;
+  const int xoy1 = xpix1 / p.wo, xox1 = xpix1 - xoy1 * p.wo;
+  const int xiy0_b = xoy1 * p.stride - p.pad, xix0_b = xox1 * p.stride - p.pad;
+  const int xbase1 = (xb1 * p.ci * p.hi + xiy0_b) * p.wi + xix0_b;
+
+  const int dq = 16 / kk, dr = 16 - dq * kk;
+  int c_l[4], r_l[4];
+  #pragma unroll
+  for (int l = 0; l < 4; ++l) {
+    const int kinit = row0 + l * 4;
+    c_l[l] = kinit / kk;
+    r_l[l] = kinit - c_l[l] * kk;
+  }
+
+  float rw[4], rx0[4], rx1[4];
+  auto fetch_regs = [&](int k0) {
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int kw = k0 + wk0 + j;
+      rw[j] = (wm_ok && kw < K) ? __ldg(weight + w_base + kw) : 0.0f;
+    }
+    #pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const int ks = row0 + l * 4;
+      const int kw = k0 + ks;
+      float v0 = 0.0f, v1 = 0.0f;
+      if (kw < K) {
+        int ky = 0, kxx = 0;
+        nn_decode_k(r_l[l], p.k, ky, kxx);
+        const int c_off = c_l[l] * hi_wi + ky * p.wi + kxx;
+        if (xn0_ok) {
+          const int iy = xiy0_a + ky, ix = xix0_a + kxx;
+          if ((unsigned)iy < (unsigned)p.hi && (unsigned)ix < (unsigned)p.wi)
+            v0 = __ldg(in + xbase0 + c_off);
+        }
+        if (xn1_ok) {
+          const int iy = xiy0_b + ky, ix = xix0_b + kxx;
+          if ((unsigned)iy < (unsigned)p.hi && (unsigned)ix < (unsigned)p.wi)
+            v1 = __ldg(in + xbase1 + c_off);
+        }
+      }
+      rx0[l] = v0;
+      rx1[l] = v1;
+      c_l[l] += dq;
+      r_l[l] += dr;
+      if (r_l[l] >= kk) {
+        r_l[l] -= kk;
+        c_l[l] += 1;
+      }
+    }
+  };
+  auto commit_regs = [&](int stage) {
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) wtile[stage][wk0 + j][wm_l] = rw[j];
+    #pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const int ks = row0 + l * 4;
+      xtile[stage][ks][col] = rx0[l];
+      xtile[stage][ks][col + 64] = rx1[l];
+    }
+  };
+
+  const int tx = t & 15, ty = t >> 4;
+  const int ma = ty * 4, na = tx * 4, nb = tx * 4 + 64;
+  float acc[4][8];
+  #pragma unroll
+  for (int a = 0; a < 4; ++a)
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) acc[a][c] = 0.0f;
+
+  int stage = 0;
+  fetch_regs(0);
+  commit_regs(0);
+  BARRIER;
+
+  for (int k0 = 0; k0 < K; k0 += 16) {
+    const int next_stage = stage ^ 1;
+    const bool has_next = (k0 + 16) < K;
+    if (has_next) fetch_regs(k0 + 16);
+
+    #pragma unroll
+    for (int s = 0; s < 16; ++s) {
+      const float4 w0 = *reinterpret_cast<const float4*>(&wtile[stage][s][ma]);
+      const float4 x0 = *reinterpret_cast<const float4*>(&xtile[stage][s][na]);
+      const float4 x1 = *reinterpret_cast<const float4*>(&xtile[stage][s][nb]);
+      const float wv[4] = {w0.x, w0.y, w0.z, w0.w};
+      const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+      #pragma unroll
+      for (int a = 0; a < 4; ++a)
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) acc[a][c] = ADR_NN_FMA(wv[a], xv[c], acc[a][c]);
+    }
+    if (has_next) {
+      commit_regs(next_stage);
+      BARRIER;
+      stage = next_stage;
+    }
+  }
+
+  #pragma unroll
+  for (int g = 0; g < 2; ++g) {
+    const int nbase = n0 + (g == 0 ? na : nb);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int on = nbase + j;
+      if (on >= N) continue;
+      const int ob = on / hw, opix = on - ob * hw, ob_co = ob * p.co;
+      #pragma unroll
+      for (int a = 0; a < 4; ++a) {
+        const int om = m0 + ma + a;
+        if (om >= p.co) continue;
+        const int o = (ob_co + om) * hw + opix;
+        float v = acc[a][g * 4 + j] + bias[om];
+        if (p.residual) v = v + residual[o];
+        if (p.relu) v = v > 0.0f ? v : 0.0f;
+        out[o] = v;
+      }
+    }
+  }
+}
+
+/* 128 x 128 x 8 zero-spill register-staged double-buffered FP32 kernel (256 threads, 8x8 = 64 outputs/thread). */
+extern "C" __global__ void __launch_bounds__(256, 2)
+nn_conv_cuda_m128(GLOBAL const float* __restrict__ in, GLOBAL const float* __restrict__ weight,
+                  GLOBAL const float* __restrict__ bias, GLOBAL const float* __restrict__ residual,
+                  GLOBAL float* __restrict__ out, PARAMS(NnConvParams) KARGS) {
+  __shared__ __align__(16) float wtile[2][8][132];
+  __shared__ __align__(16) float xtile[2][8][128];
+  const int t = LID_X;
+  const int m0 = GROUP_Y * 128, n0 = GROUP_X * 128;
+  const int kk = p.k * p.k, K = p.ci * kk, hw = p.ho * p.wo, N = p.batch * hw;
+  const int hi_wi = p.hi * p.wi;
+
+  const int wm_l = t >> 1, wk0 = (t & 1) * 4;
+  const int wm_g = m0 + wm_l;
+  const bool wm_ok = wm_g < p.co;
+  const int w_base = wm_g * K;
+
+  const int col = t & 63, row0 = t >> 6;
+  const int xn0 = n0 + col, xn1 = n0 + col + 64;
+  const bool xn0_ok = xn0 < N, xn1_ok = xn1 < N;
+  const int xb0 = xn0_ok ? (xn0 / hw) : 0, xpix0 = xn0_ok ? (xn0 - xb0 * hw) : 0;
+  const int xoy0 = xpix0 / p.wo, xox0 = xpix0 - xoy0 * p.wo;
+  const int xiy0_a = xoy0 * p.stride - p.pad, xix0_a = xox0 * p.stride - p.pad;
+  const int xbase0 = (xb0 * p.ci * p.hi + xiy0_a) * p.wi + xix0_a;
+  const int xb1 = xn1_ok ? (xn1 / hw) : 0, xpix1 = xn1_ok ? (xn1 - xb1 * hw) : 0;
+  const int xoy1 = xpix1 / p.wo, xox1 = xpix1 - xoy1 * p.wo;
+  const int xiy0_b = xoy1 * p.stride - p.pad, xix0_b = xox1 * p.stride - p.pad;
+  const int xbase1 = (xb1 * p.ci * p.hi + xiy0_b) * p.wi + xix0_b;
+
+  const int dq = 8 / kk, dr = 8 - dq * kk;
+  int c_l[2], r_l[2];
+  #pragma unroll
+  for (int l = 0; l < 2; ++l) {
+    const int kinit = row0 + l * 4;
+    c_l[l] = kinit / kk;
+    r_l[l] = kinit - c_l[l] * kk;
+  }
+
+  float rw[4], rx0[2], rx1[2];
+  auto fetch_regs = [&](int k0) {
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int kw = k0 + wk0 + j;
+      rw[j] = (wm_ok && kw < K) ? __ldg(weight + w_base + kw) : 0.0f;
+    }
+    #pragma unroll
+    for (int l = 0; l < 2; ++l) {
+      const int ks = row0 + l * 4;
+      const int kw = k0 + ks;
+      float v0 = 0.0f, v1 = 0.0f;
+      if (kw < K) {
+        int ky = 0, kxx = 0;
+        nn_decode_k(r_l[l], p.k, ky, kxx);
+        const int c_off = c_l[l] * hi_wi + ky * p.wi + kxx;
+        if (xn0_ok) {
+          const int iy = xiy0_a + ky, ix = xix0_a + kxx;
+          if ((unsigned)iy < (unsigned)p.hi && (unsigned)ix < (unsigned)p.wi)
+            v0 = __ldg(in + xbase0 + c_off);
+        }
+        if (xn1_ok) {
+          const int iy = xiy0_b + ky, ix = xix0_b + kxx;
+          if ((unsigned)iy < (unsigned)p.hi && (unsigned)ix < (unsigned)p.wi)
+            v1 = __ldg(in + xbase1 + c_off);
+        }
+      }
+      rx0[l] = v0;
+      rx1[l] = v1;
+      c_l[l] += dq;
+      r_l[l] += dr;
+      if (r_l[l] >= kk) {
+        r_l[l] -= kk;
+        c_l[l] += 1;
+      }
+    }
+  };
+  auto commit_regs = [&](int stage) {
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) wtile[stage][wk0 + j][wm_l] = rw[j];
+    #pragma unroll
+    for (int l = 0; l < 2; ++l) {
+      const int ks = row0 + l * 4;
+      xtile[stage][ks][col] = rx0[l];
+      xtile[stage][ks][col + 64] = rx1[l];
+    }
+  };
+
+  const int tx = t & 15, ty = t >> 4;
+  const int ma = ty * 4, mb = ty * 4 + 64, na = tx * 4, nb = tx * 4 + 64;
+  float acc[8][8];
+  #pragma unroll
+  for (int a = 0; a < 8; ++a)
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) acc[a][c] = 0.0f;
+
+  int stage = 0;
+  fetch_regs(0);
+  commit_regs(0);
+  BARRIER;
+
+  for (int k0 = 0; k0 < K; k0 += 8) {
+    const int next_stage = stage ^ 1;
+    const bool has_next = (k0 + 8) < K;
+    if (has_next) fetch_regs(k0 + 8);
+
+    #pragma unroll
+    for (int s = 0; s < 8; ++s) {
+      const float4 w0 = *reinterpret_cast<const float4*>(&wtile[stage][s][ma]);
+      const float4 w1 = *reinterpret_cast<const float4*>(&wtile[stage][s][mb]);
+      const float4 x0 = *reinterpret_cast<const float4*>(&xtile[stage][s][na]);
+      const float4 x1 = *reinterpret_cast<const float4*>(&xtile[stage][s][nb]);
+      const float wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+      const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+      #pragma unroll
+      for (int a = 0; a < 8; ++a)
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) acc[a][c] = ADR_NN_FMA(wv[a], xv[c], acc[a][c]);
+    }
+    if (has_next) {
+      commit_regs(next_stage);
+      BARRIER;
+      stage = next_stage;
+    }
+  }
+
+  #pragma unroll
+  for (int g = 0; g < 2; ++g) {
+    const int nbase = n0 + (g == 0 ? na : nb);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int on = nbase + j;
+      if (on >= N) continue;
+      const int ob = on / hw, opix = on - ob * hw, ob_co = ob * p.co;
+      #pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int mbase = m0 + (h == 0 ? ma : mb);
+        #pragma unroll
+        for (int a = 0; a < 4; ++a) {
+          const int om = mbase + a;
+          if (om >= p.co) continue;
+          const int o = (ob_co + om) * hw + opix;
+          float v = acc[h * 4 + a][g * 4 + j] + bias[om];
+          if (p.residual) v = v + residual[o];
+          if (p.relu) v = v > 0.0f ? v : 0.0f;
+          out[o] = v;
+        }
+      }
+    }
+  }
+}
+#endif

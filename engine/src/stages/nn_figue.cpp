@@ -4,9 +4,11 @@
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <condition_variable>
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <mutex>
 #include <thread>
 
 #include "kernels/params.h"
@@ -57,9 +59,26 @@ Buffer forward(Device& device, const Network& network, const Buffer& input, int 
       return v && *v && std::strcmp(v, "0") != 0;
     }();
     const bool use_matrix = !force_scalar && device.backend() == "metal";
+    const bool use_cuda_fast = !force_scalar && device.backend() == "cuda";
     if (use_matrix) {
-      device.launch("nn_conv_matrix", Dim3{((pixels+63)/64)*256,(shape.out+63)/64,1}, Dim3{256,1,1},
-                    {&src,&layer.weights,&layer.bias,&dst,&dst},params);
+      if (shape.out <= 32) {
+        device.launch("nn_conv_matrix_m32", Dim3{((pixels+127)/128)*256,(shape.out+31)/32,1}, Dim3{256,1,1},
+                      {&src,&layer.weights,&layer.bias,&dst,&dst},params);
+      } else {
+        device.launch("nn_conv_matrix", Dim3{((pixels+63)/64)*256,(shape.out+63)/64,1}, Dim3{256,1,1},
+                      {&src,&layer.weights,&layer.bias,&dst,&dst},params);
+      }
+    } else if (use_cuda_fast) {
+      if (shape.out <= 32) {
+        device.launch("nn_conv_cuda_m32", Dim3{((pixels+255)/256)*256,(shape.out+31)/32,1}, Dim3{256,1,1},
+                      {&src,&layer.weights,&layer.bias,&dst,&dst},params);
+      } else if (shape.out >= 128) {
+        device.launch("nn_conv_cuda_m128", Dim3{((pixels+127)/128)*256,(shape.out+127)/128,1}, Dim3{256,1,1},
+                      {&src,&layer.weights,&layer.bias,&dst,&dst},params);
+      } else {
+        device.launch("nn_conv_cuda_m64", Dim3{((pixels+127)/128)*256,(shape.out+63)/64,1}, Dim3{256,1,1},
+                      {&src,&layer.weights,&layer.bias,&dst,&dst},params);
+      }
     } else {
       device.launch("nn_conv", Dim3{((pixels+127)/128)*256,(shape.out+63)/64,1}, Dim3{256,1,1},
                     {&src,&layer.weights,&layer.bias,&dst,&dst},params);
@@ -94,19 +113,76 @@ Buffer forward(Device& device, const Network& network, const Buffer& input, int 
   return conv(x);
 }
 
+struct FiguePool {
+  std::mutex lock;
+  std::condition_variable cv, done_cv;
+  std::vector<std::thread> workers;
+  const std::function<void(int, int)>* task = nullptr;
+  int n = 0, threads = 1, gen = 0, rem = 0;
+  bool stop = false;
+  FiguePool() {
+    threads = std::max(1, std::min(16, int(std::thread::hardware_concurrency())));
+    for (int id = 1; id < threads; ++id) {
+      workers.emplace_back([this, id] {
+        int seen = 0;
+        for (;;) {
+          const std::function<void(int, int)>* fn = nullptr;
+          int total = 0, tcnt = 1;
+          {
+            std::unique_lock<std::mutex> ul(lock);
+            cv.wait(ul, [&] { return stop || gen != seen; });
+            if (stop) return;
+            seen = gen;
+            fn = task;
+            total = n;
+            tcnt = threads;
+          }
+          const int chunk = (total + tcnt - 1) / tcnt;
+          const int a = id * chunk, b = std::min(total, a + chunk);
+          if (a < b) (*fn)(a, b);
+          std::lock_guard<std::mutex> g(lock);
+          if (--rem == 0) done_cv.notify_one();
+        }
+      });
+    }
+  }
+  ~FiguePool() {
+    {
+      std::lock_guard<std::mutex> g(lock);
+      stop = true;
+    }
+    cv.notify_all();
+    for (auto& w : workers)
+      if (w.joinable()) w.join();
+  }
+  void run(int total, const std::function<void(int, int)>& fn) {
+    if (threads <= 1 || total < 32) {
+      fn(0, total);
+      return;
+    }
+    std::unique_lock<std::mutex> ul(lock);
+    if (rem > 0) {
+      ul.unlock();
+      fn(0, total);
+      return;
+    }
+    task = &fn;
+    n = total;
+    rem = threads - 1;
+    ++gen;
+    ul.unlock();
+    cv.notify_all();
+    const int chunk = (total + threads - 1) / threads;
+    const int b = std::min(total, chunk);
+    if (b > 0) fn(0, b);
+    ul.lock();
+    done_cv.wait(ul, [&] { return rem == 0; });
+  }
+};
+
 void parallel_rows(int n, const std::function<void(int, int)>& fn) {
-  const int threads = std::max(1, std::min(32, int(std::thread::hardware_concurrency())));
-  if (threads == 1 || n < 32) {
-    fn(0, n);
-    return;
-  }
-  const int chunk = (n + threads - 1) / threads;
-  std::vector<std::thread> pool;
-  for (int t = 0; t < threads; ++t) {
-    const int a = t * chunk, b = std::min(n, a + chunk);
-    if (a < b) pool.emplace_back(fn, a, b);
-  }
-  for (auto& th : pool) th.join();
+  static FiguePool pool;
+  pool.run(n, fn);
 }
 
 int code(float x) {
@@ -115,8 +191,8 @@ int code(float x) {
 
 // Frame access and coordinates are top-down. Downsample 4K captures to the
 // detector's training scale and preserve the native scale for smaller inputs.
-std::vector<uint8_t> prepare(const float* rgb, int w, int h, int scale, int W, int H) {
-  std::vector<uint8_t> out(size_t(W)*H*3);
+void prepare_into(const float* rgb, int w, int h, int scale, int W, int H, std::vector<uint8_t>& out) {
+  out.resize(size_t(W)*H*3);
   parallel_rows(H, [&](int y0, int y1) {
     if (scale == 1) {
       for (int y = y0; y < y1; ++y) {
@@ -136,7 +212,6 @@ std::vector<uint8_t> prepare(const float* rgb, int w, int h, int scale, int W, i
           out[(size_t(y) * W + x) * 3 + c] = uint8_t((sum + n / 2) / n);
         }
   });
-  return out;
 }
 
 bool near_cut(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
@@ -197,11 +272,38 @@ std::vector<adr_figue_box> infer_frame(Device& device,const Network& detection,c
                                      const float* prev,const float* current,const float* next,int w,int h,int scale) {
   const int W=(w+scale-1)/scale, H=(h+scale-1)/scale;
   require(size_t(W)*H<=maxPixels,"Figue analysis is limited to 16 megapixels at detection scale");
-  const std::array<std::vector<uint8_t>,3> frames={prepare(prev,w,h,scale,W,H),
-      prepare(current,w,h,scale,W,H),prepare(next,w,h,scale,W,H)};
+  struct FigueScratch {
+    std::array<std::vector<uint8_t>, 3> frames;
+    std::vector<float> detector, filter;
+  };
+  static std::mutex fscratch_mu;
+  static std::vector<std::unique_ptr<FigueScratch>> fscratch_pool;
+  std::unique_ptr<FigueScratch> fscratch;
+  {
+    std::lock_guard<std::mutex> g(fscratch_mu);
+    if (!fscratch_pool.empty()) {
+      fscratch = std::move(fscratch_pool.back());
+      fscratch_pool.pop_back();
+    }
+  }
+  if (!fscratch) fscratch = std::make_unique<FigueScratch>();
+  struct RetFScratch {
+    std::unique_ptr<FigueScratch>& s;
+    ~RetFScratch() {
+      std::lock_guard<std::mutex> g(fscratch_mu);
+      if (fscratch_pool.size() < 2) fscratch_pool.push_back(std::move(s));
+    }
+  } ret_fscratch{fscratch};
+  auto& frames = fscratch->frames;
+  prepare_into(prev, w, h, scale, W, H, frames[0]);
+  prepare_into(current, w, h, scale, W, H, frames[1]);
+  prepare_into(next, w, h, scale, W, H, frames[2]);
   if(near_cut(frames[0],frames[1])||near_cut(frames[1],frames[2]))return {};
 
-  std::vector<float> detector(size_t(W)*H,-100.f), filter(detector);
+  auto& detector = fscratch->detector;
+  auto& filter = fscratch->filter;
+  detector.assign(size_t(W)*H, -100.f);
+  filter.assign(size_t(W)*H, -100.f);
   const size_t tilePixels=tile*tile;
   const int step=tile-2*overlap;
   struct TilePos { int x0, y0; };
@@ -220,14 +322,14 @@ std::vector<adr_figue_box> infer_frame(Device& device,const Network& detection,c
     device.upload(gpuFrames[f], frames[f].data(), frames[f].size());
   }
 
-  const int maxBatch = (device.backend() == "cpu") ? 1 : (device.backend() == "opencl" ? 4 : 8);
+  const int maxBatch = (device.backend() == "cpu") ? 1 : (device.backend() == "opencl" ? 4 : (device.backend() == "cuda" ? 16 : 8));
   std::vector<float> batchScores(size_t(maxBatch) * tilePixels);
   std::vector<int> xyBuf(size_t(maxBatch) * 2);
-  std::vector<int> hitIdx;
-  hitIdx.reserve(size_t(maxBatch));
+  std::vector<size_t> allHits;
+  allHits.reserve(tiles.size());
 
   auto runBatch = [&](const Network& network, std::vector<int>& xy, int usedCount) {
-    // Pad batch to power-of-two so the GPU buffer pool only holds at most 4 sizes (1, 2, 4, 8).
+    // Pad batch to power-of-two so the GPU buffer pool holds only a few sizes.
     int B = 1;
     while (B < usedCount) B *= 2;
     for (int b = usedCount; b < B; ++b) {
@@ -245,6 +347,7 @@ std::vector<adr_figue_box> infer_frame(Device& device,const Network& detection,c
     device.download(batchScores.data(), values, size_t(usedCount) * tilePixels * sizeof(float));
   };
 
+  // Pass 1: run detection across all tiles in large batches and collect every hit tile.
   for (size_t start = 0; start < tiles.size(); start += size_t(maxBatch)) {
     const int B = int(std::min<size_t>(size_t(maxBatch), tiles.size() - start));
     for (int b = 0; b < B; ++b) {
@@ -252,7 +355,6 @@ std::vector<adr_figue_box> infer_frame(Device& device,const Network& detection,c
       xyBuf[size_t(b) * 2 + 1] = tiles[start + size_t(b)].y0;
     }
     runBatch(detection, xyBuf, B);
-    hitIdx.clear();
     for (int b = 0; b < B; ++b) {
       const int x0 = tiles[start + size_t(b)].x0, y0 = tiles[start + size_t(b)].y0;
       const int xa = x0 ? overlap : 0, ya = y0 ? overlap : 0;
@@ -267,30 +369,31 @@ std::vector<adr_figue_box> infer_frame(Device& device,const Network& detection,c
           dest = std::max(dest, score);
           candidate = candidate || score >= lowLogit;
         }
-      if (candidate) hitIdx.push_back(b);
+      if (candidate) allHits.push_back(start + size_t(b));
     }
-    if (!hitIdx.empty()) {
-      const int Hc = int(hitIdx.size());
-      for (int k = 0; k < Hc; ++k) {
-        const auto& t = tiles[start + size_t(hitIdx[size_t(k)])];
-        xyBuf[size_t(k) * 2 + 0] = t.x0;
-        xyBuf[size_t(k) * 2 + 1] = t.y0;
-      }
-      runBatch(filtering, xyBuf, Hc);
-      for (int k = 0; k < Hc; ++k) {
-        const auto& t = tiles[start + size_t(hitIdx[size_t(k)])];
-        const int x0 = t.x0, y0 = t.y0;
-        const int xa = x0 ? overlap : 0, ya = y0 ? overlap : 0;
-        const int xb = x0 + tile < W ? tile - overlap : W - x0;
-        const int yb = y0 + tile < H ? tile - overlap : H - y0;
-        const float* sc = batchScores.data() + size_t(k) * tilePixels;
-        for (int y = ya; y < yb; ++y)
-          for (int x = xa; x < xb; ++x) {
-            const float score = sc[size_t(y) * tile + x];
-            auto& dest = filter[size_t(y0 + y) * W + x0 + x];
-            dest = std::max(dest, score);
-          }
-      }
+  }
+  // Pass 2: run filtering once across all hit tiles in dense full batches.
+  for (size_t start = 0; start < allHits.size(); start += size_t(maxBatch)) {
+    const int Hc = int(std::min<size_t>(size_t(maxBatch), allHits.size() - start));
+    for (int k = 0; k < Hc; ++k) {
+      const auto& t = tiles[allHits[start + size_t(k)]];
+      xyBuf[size_t(k) * 2 + 0] = t.x0;
+      xyBuf[size_t(k) * 2 + 1] = t.y0;
+    }
+    runBatch(filtering, xyBuf, Hc);
+    for (int k = 0; k < Hc; ++k) {
+      const auto& t = tiles[allHits[start + size_t(k)]];
+      const int x0 = t.x0, y0 = t.y0;
+      const int xa = x0 ? overlap : 0, ya = y0 ? overlap : 0;
+      const int xb = x0 + tile < W ? tile - overlap : W - x0;
+      const int yb = y0 + tile < H ? tile - overlap : H - y0;
+      const float* sc = batchScores.data() + size_t(k) * tilePixels;
+      for (int y = ya; y < yb; ++y)
+        for (int x = xa; x < xb; ++x) {
+          const float score = sc[size_t(y) * tile + x];
+          auto& dest = filter[size_t(y0 + y) * W + x0 + x];
+          dest = std::max(dest, score);
+        }
     }
   }
   return boxes(detector,filter,W,H,w,h,scale);
