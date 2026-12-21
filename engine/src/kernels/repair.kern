@@ -507,8 +507,12 @@ KERNEL void repair_finish_codes_fused(GLOBAL const float* features, GLOBAL const
     const int cidx = (ly + 1) * 18 + (lx + 1);
     const int is_border_y = (y == 0 || y == p.h - 1);
     const int blocks = (p.w - 2) / 8;
-    const int row_mult = is_border_y ? (x >= 1 && x < p.w - 1 ? 1 : 0)
-                                     : ((x >= 1 && x < 1 + blocks * 8 ? 1 : 0) + (x >= p.w - 9 && x < p.w - 1 ? 1 : 0));
+    /* Plain 0/1 sums, no nested ?: with &&: that form crashes AMD's OpenCL compiler for GCN 4
+     * cards (Radeon RX 400/500, amdhsail64.dll) while it builds the program. */
+    const int inside_x = (x >= 1) & (x < p.w - 1);
+    const int left_blocks = (x >= 1) & (x < 1 + blocks * 8);
+    const int right_block = (x >= p.w - 9) & (x < p.w - 1);
+    const int row_mult = is_border_y ? inside_x : left_blocks + right_block;
     for (int c = 0; c < 3; ++c) {
       const int vbase = c * 320 + lx;
       float t = 0.0f;

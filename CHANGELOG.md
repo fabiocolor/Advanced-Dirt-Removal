@@ -2,6 +2,13 @@
 
 Longer notes for each release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased
+
+Fixed
+- AMD Radeon RX 400 and RX 500 cards (GCN 4) on Windows: 2.3.0 and 2.3.1 crashed
+  as soon as OpenCL started, inside AMD's own compiler. One expression in the
+  repair kernel is now written so that compiler accepts it. Results are unchanged.
+
 ## 2.3.1
 
 Added
