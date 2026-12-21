@@ -8,6 +8,32 @@ Anything not listed has not been tried. Please report results from other hosts,
 systems and GPUs in [GitHub Issues](https://github.com/fabiocolor/Advanced-Dirt-Removal/issues),
 with the diagnostic log.
 
+## Version 2.3.1
+
+December 2026. The cleaning, the controls and the model weights are the same as
+2.3.0, so the 2.3.0 results below still apply. 2.3.1 changes the `adr`
+command-line tool: it gains the High frequency view, which the plugin and the
+tool now compute with the same code, and it finds its models when it is started
+from the `PATH`.
+
+### Release packages (2.3.1)
+
+Built from commit `dbdfbda` on 21 December 2026, with the same model weights as
+2.2.0 and 2.3.0 (`f1e0b7a6…` and `a9ff7c3d…`). The hashes are in
+[`release/2.3.1.json`](../release/2.3.1.json).
+
+| Package | Built on | Checks | Result |
+| --- | --- | --- | --- |
+| macOS `.pkg` and `adr-cli-2.3.1-macos-universal.tar.gz` | macOS 27.2, Apple M5 Pro, Apple clang 21 | `tools/check_release.py build --backends metal,opencl,cpu` (58 engine cases + OFX contract on each); `ctest` 6/6; package contents, universal `arm64`/`x86_64` binaries, version and both model hashes; packaged `adr` started from the `PATH` and through a link finds both models; 8-frame Metal clean with Auto recovery and Detail guard; `adr clean --view high_frequency` and `adr high-frequency` | Passed |
+| Windows `.exe` installer and `adr-cli-2.3.1-win64.zip` | Windows 11, NVIDIA RTX 4500 Ada, MSVC 2022, CUDA 13.1, Inno Setup 6 | `tools/check_release.py build --backends cuda,opencl,cpu` (58 engine cases + OFX contract on each); `ctest` 5/5; bundle contents, CUDA kernels for `sm_75` to `sm_120`, version and both model hashes; packaged `adr` started from the `PATH` in PowerShell and Command Prompt finds both models; 8-frame CUDA clean with Auto recovery and Detail guard; `adr clean --view high_frequency` and `adr high-frequency` | Passed |
+| Linux portable `.tar.gz` and `adr-cli-2.3.1-linux-x86_64.tar.gz` | `manylinux_2_28` container with CUDA 13 and OpenCL | `tools/check_release.py build --backends opencl,cpu` on the same commit (AMD Radeon 680M; 58 engine cases + OFX contract on each); `ctest` 6/6; archive contents, version, both model hashes, no missing libraries, glibc 2.27 symbols at most; the plugin records its source revision; on Ubuntu 24.04 with an NVIDIA RTX 3090, packaged `adr` started from the `PATH` and through a link finds both models; 8-frame 2K CUDA clean of a DPX film scan with Auto recovery and Detail guard; `adr clean --view high_frequency` and `adr high-frequency` | Passed |
+
+The packaged 2.3.1 and 2.3.0 `adr` tools were run on the same frames on each
+system (Metal on macOS, CUDA on Windows and Linux) with four settings: default,
+Auto recovery with Detail guard, Spanish dirt removal with Find dirt, and the
+Red difference view. The output frames were byte-identical in all twelve
+comparisons.
+
 ## Version 2.3.0
 
 December 2026. Checked across macOS (Apple M5 Pro), Windows 11 (NVIDIA RTX 4500
