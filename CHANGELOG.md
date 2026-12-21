@@ -25,8 +25,9 @@ Changed
 - **Real-time playback in DaVinci Resolve**: on CUDA and Metal the picture now
   stays on the GPU between Resolve and the plugin, with no download and upload
   for each frame. The views (**Restored**, **Auto recovery matte**, **Red
-  difference**, **True difference**, **High frequency**), the Cineon log
-  conversion and painted repairs are finished on the GPU as well. Frames that a
+  difference**, **True difference**), the Cineon log conversion and painted
+  repairs are finished on the GPU as well. The **High frequency** view is still
+  filtered on the CPU. Frames that a
   Spanish dirt removal node does not touch pass straight through in about 1 ms.
   A 2K Cineon log scan plays at 24 fps with Auto recovery on (NVIDIA RTX 4500
   Ada, CUDA).

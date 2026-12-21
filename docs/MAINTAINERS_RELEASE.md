@@ -98,7 +98,7 @@ uploads, tags or pushes. Archive members contain no build-machine paths.
 
 The candidate includes only the plugin code already qualified on each platform;
 subsequent documentation/release-tool commits do not invalidate that evidence.
-If any installer is rebuilt, repeat the applicable package, sanitizer and host
+If any installer is rebuilt, repeat the applicable package, sanitiser and host
 checks, then update the manifest with its new hash and build revision. Do not
 publish an untested rebuild merely to change the revision printed in its log.
 
@@ -113,14 +113,14 @@ Update winget only after its installer URL is live and its downloaded bytes
 match the checksum. Check that it installs 2.0.0 before removing the warning
 that winget still provides 1.1.3.
 
-Releases are unsigned by decision: no Apple Developer ID, no notarization and
+Releases are unsigned by decision: no Apple Developer ID, no notarisation and
 no Windows code-signing certificate. The macOS bundle is ad hoc signed (Apple
 silicon hosts need that) and the package is unsigned, so Gatekeeper and
 SmartScreen warn on first use. [INSTALL.md](INSTALL.md) has the steps for
 users. If that ever changes, the build already accepts
 `-DADR_CODESIGN_IDENTITY="Developer ID Application: ..."` and
 `ADR_PKG_SIGN_IDENTITY="Developer ID Installer: ..."`, followed by
-notarization.
+notarisation.
 
 ## winget
 
