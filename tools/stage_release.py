@@ -44,6 +44,21 @@ def check_cli_archive(path: Path, version: str, platform: str) -> None:
         raise ValueError(f'unexpected contents in {path.name}')
 
 
+def check_linux_installer(path: Path) -> None:
+    """Every packed file must be readable by all users: `sudo ./install.sh` copies the modes as
+    they are, and Resolve then runs as an ordinary user."""
+    try:
+        with tarfile.open(path, 'r:gz') as archive:
+            members = archive.getmembers()
+    except tarfile.TarError as error:
+        raise ValueError(f'{path.name} is not a gzip tar archive') from error
+    for member in members:
+        need = 0o555 if member.isdir() else 0o444
+        if member.mode & need != need:
+            raise ValueError(f'{path.name}: {member.name} has mode {member.mode:04o}; '
+                             'it would be unreadable after installation')
+
+
 def stage(manifest: Path, inputs: Path, output: Path, recovery_model: Path | None = None) -> dict:
     spec = json.loads(manifest.read_text())
     version = spec['version']
@@ -71,6 +86,8 @@ def stage(manifest: Path, inputs: Path, output: Path, recovery_model: Path | Non
             raise ValueError('expected one verified command-line tool archive for each platform')
         for asset, source in tools:
             check_cli_archive(source, version, asset['platform'])
+    if tuple(map(int, version.split('.'))) >= (2, 3, 1):
+        check_linux_installer(next(s for a, s in verified if a['platform'] == 'linux'))
     weights = recovery_model if recovery_model is not None else (ROOT / 'ofx' / 'resources' / 'recovery-model.bin')
     weights_hash = digest(weights)
     if spec.get('weights_sha256', weights_hash) != weights_hash:

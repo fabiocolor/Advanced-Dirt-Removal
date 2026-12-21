@@ -18,7 +18,10 @@ cp -R "$BUILD/AdvancedDirtRemoval.ofx.bundle" "$STAGE/"
 cp "$ROOT/LICENSE" "$STAGE/"
 cp "$ROOT/WEIGHTS_LICENSE" "$STAGE/"
 cp "$ROOT/installers/linux/install.sh" "$STAGE/"
-chmod +x "$STAGE/install.sh"
+# The packed modes are the installed modes (install.sh copies them as root), so they must not
+# depend on the umask the source was checked out with.
+chmod -R u+rwX,go+rX,go-w "$STAGE"
+chmod 755 "$STAGE/install.sh"
 mkdir -p "$ROOT/installers/linux/build"
 tar -C "$BUILD" -czf "$ROOT/installers/linux/build/$NAME.tar.gz" "$NAME"
 echo "Built: $ROOT/installers/linux/build/$NAME.tar.gz"

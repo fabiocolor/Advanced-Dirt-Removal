@@ -114,6 +114,30 @@ class ReleaseTools(unittest.TestCase):
                     stage.stage(manifest, inputs, root / 'bad-release')
                 self.assertFalse((root / 'bad-release').exists())
 
+    def test_linux_installer_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def pack(name, modes):
+                path = Path(directory) / name
+                with tarfile.open(path, 'w:gz') as archive:
+                    for member, (mode, is_dir) in modes.items():
+                        info = tarfile.TarInfo(member)
+                        info.mode = mode
+                        if is_dir:
+                            info.type = tarfile.DIRTYPE
+                            archive.addfile(info)
+                        else:
+                            info.size = 1
+                            archive.addfile(info, io.BytesIO(b'x'))
+                return path
+            good = {'top': (0o755, True), 'top/install.sh': (0o755, False), 'top/model.bin': (0o644, False)}
+            stage.check_linux_installer(pack('good.tar.gz', good))
+            for member, mode in [('top/model.bin', 0o600), ('top/install.sh', 0o711), ('top', 0o700)]:
+                with self.assertRaises(ValueError):
+                    stage.check_linux_installer(pack('bad.tar.gz', {**good, member: (mode, good[member][1])}))
+            (Path(directory) / 'plain.tar.gz').write_bytes(b'not an archive')
+            with self.assertRaises(ValueError):
+                stage.check_linux_installer(Path(directory) / 'plain.tar.gz')
+
     def test_cli_archives_required_from_2_2_0(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
