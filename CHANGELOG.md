@@ -2,7 +2,7 @@
 
 Longer notes for each release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
-## Unreleased
+## 2.3.0
 
 Added
 - **Detail guard (high frequency)** (**Cleaning**, off by default; `detail_guard`
@@ -22,41 +22,27 @@ Changed
   **Auto recovery (AI)** clearly separated and collapsed by default, and expert
   controls moved into **Advanced cleaning** (collapsed by default). Existing
   project files and saved cleaning profiles remain compatible.
-- **GPU engine and host transport performance**:
-  - Ported Detail guard difference detection, ROI extraction, feathered masking
-    and blending onto the GPU (cutting Detail guard overhead from ~2–3× slower to
-    a few milliseconds per frame across Metal, CUDA and OpenCL).
-  - Optimised core GPU kernels across Metal, CUDA and OpenCL (hardware 4-byte SAD
-    instructions on CUDA/AMD OpenCL and SWAR lanes on Metal, compacted active-block
-    byte searches, exact branch-and-bound motion search and regularisation,
-    self-checking adaptive L1/L0 motion search, concurrent Metal command
-    dispatch, tiled Gaussian/contrast/finish passes, GPU-side bounds init, and
-    batched scene-error downloads) while preserving bit-exact output on all 58
-    reference engine hashes.
-  - Added zero-copy GPU-to-GPU host transport for CUDA and Metal in DaVinci
-    Resolve, GPU-side finishing (`Restored`, `Auto recovery matte`, `Red
-    difference`, `True difference`, `High frequency`, Cineon delta and paint
-    blending directly into host GPU output with no PCIe round-trips), zero-copy
-    GPU passthrough for untouched Spanish dirt removal frames (~1 ms/frame),
-    pooled staging buffers, persistent OFX row thread pool and single-pass
-    source packing. Real-time 24 fps playback on 2K Cineon log scans with Auto
-    recovery on.
-- **Faster Auto recovery (AI) and Find dirt (shot)**:
-  - Added pure IEEE-754 FP32 double-buffered CUDA convolution kernels
-    (`nn_conv_cuda_m32`, `nn_conv_cuda_m64`, `nn_conv_cuda_m128`) and Apple
-    Silicon Metal `simdgroup_float8x8` matrix kernels (`nn_conv_matrix`,
-    `nn_conv_matrix_m32` for `co <= 32` layers) with zero external library
-    dependencies.
-  - Moved Auto recovery pre-processing and 13-channel crop extraction onto the
-    GPU, skipped unused enlargement outputs on neighbouring frames, replaced
-    full-frame label scans with O(active) counting-sort sparse mask scatter,
-    batched whole-frame dirt-detection filter inference, and added persistent
-    worker thread pools, mathematically exact fused smoothing in the neighbour
-    test, and reusable scratch buffers.
-  - On 48 frames of 2K Cineon log footage in DaVinci Resolve Studio (NVIDIA
-    RTX 4500 Ada, CUDA), whole-shot **Calculate recovery** dropped from 53 s to
-    10.1 s (5.2× faster) and stacked Spanish **Find dirt (shot)** dropped from
-    54.0 s to 14.9 s (3.6× faster), with identical output across backends.
+- **Real-time playback in DaVinci Resolve**: on CUDA and Metal the picture now
+  stays on the GPU between Resolve and the plugin, with no download and upload
+  for each frame. The views (**Restored**, **Auto recovery matte**, **Red
+  difference**, **True difference**, **High frequency**), the Cineon log
+  conversion and painted repairs are finished on the GPU as well. Frames that a
+  Spanish dirt removal node does not touch pass straight through in about 1 ms.
+  A 2K Cineon log scan plays at 24 fps with Auto recovery on (NVIDIA RTX 4500
+  Ada, CUDA).
+- **Faster cleaning on Metal, CUDA and OpenCL**, including Detail guard, whose
+  check runs on the GPU in a few milliseconds per frame. All 58 reference cases
+  still match byte for byte on every backend.
+- **Faster Auto recovery (AI) and Find dirt (shot)**: more of the work runs on
+  the GPU and in parallel, with no new dependencies and the same output on
+  every backend. On 48 frames of 2K Cineon log footage in DaVinci Resolve
+  Studio (NVIDIA RTX 4500 Ada, CUDA), whole-shot **Calculate recovery** went
+  from 53 s to 10.1 s (5.2 times faster) and stacked Spanish **Find dirt
+  (shot)** from 54.0 s to 14.9 s (3.6 times faster).
+
+Fixed
+- The plugin reports its own version. The 2.2.0 plugin identified itself as
+  2.1.1 to hosts and in the diagnostic log.
 
 ## 2.2.0
 

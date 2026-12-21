@@ -1,4 +1,4 @@
-# Advanced Dirt Removal 2.2: user guide
+# Advanced Dirt Removal 2.3: user guide
 
 Advanced Dirt Removal is one OFX effect. It looks for dirt, dust and sparkle
 that appear in a single frame and fills them from the neighbouring frames. So it
