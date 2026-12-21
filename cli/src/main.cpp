@@ -1017,7 +1017,7 @@ std::string figue_model_path(const Options& o, const std::string& exe) {
   if (!o.figue_model.empty()) return o.figue_model;
   if (const char* m = std::getenv("ADR_FIGUE_MODEL"); m && *m) return m;
   std::error_code ec;
-  const fs::path dir = canonical_or_absolute(fs::path(exe)).parent_path();
+  const fs::path dir = program_file(exe).parent_path();
   for (auto p : {dir / "figue-model.bin", dir / ".." / "models" / "figue-model.bin",
                  dir / ".." / "share" / "advanced-dirt-removal" / "figue-model.bin",
                  fs::path(ADR_CLI_DEFAULT_MODEL).parent_path() / "figue-model.bin"})

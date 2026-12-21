@@ -17,6 +17,13 @@ Added
   `hf_sigma`/`hf_gain` fields of `adr_finish_settings` (appended; rebuild hosts
   that link the shared engine library).
 
+Fixed
+- Command-line tool: `adr` started by name from the `PATH` (or through a link)
+  did not find `recovery-model.bin` and `figue-model.bin` next to the program,
+  and stopped with "auto recovery model not found". It now looks next to the
+  real program file. In 2.2.0 and 2.3.0, call the program by its full path, or
+  set `ADR_RECOVERY_MODEL` and `ADR_FIGUE_MODEL`.
+
 ## 2.3.0
 
 Added

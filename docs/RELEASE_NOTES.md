@@ -40,6 +40,13 @@ and faster Auto recovery and Find dirt.
 - **Plugin version.** The 2.2.0 plugin identified itself as 2.1.1 to hosts and
   in the diagnostic log. 2.3.0 reports its own version.
 
+### Known issue
+
+- **`adr` from the `PATH`.** In 2.2.0 and 2.3.0, `adr` started by name from the
+  `PATH` does not find the models next to the program and stops with "auto
+  recovery model not found". Call the program by its full path, or set
+  `ADR_RECOVERY_MODEL` and `ADR_FIGUE_MODEL`. The plugin is not affected.
+
 The model weights are unchanged from 2.2.0.
 
 ## 2.2.0
