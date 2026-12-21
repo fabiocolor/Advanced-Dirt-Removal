@@ -11,7 +11,7 @@ small restoration projects.
 
 ![Advanced Dirt Removal showcase](assets/documentation/demo-2.3.gif)
 
-[Full-quality MP4 (1080p60, 43 s)](assets/documentation/demo-2.3.mp4). The
+[Full-quality MP4 (1080p60, 39 s)](assets/documentation/demo-2.3.mp4). The
 pictures are real engine output; the Resolve control panels and the terminal are
 redrawn so they stay readable.
 
