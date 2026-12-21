@@ -20,10 +20,16 @@ local candidate was assembled with `tools/stage_release.py`, with a verified
 - Added the 2.3.0 winget manifest under
   [`installers/win/winget/2.3.0`](../installers/win/winget/2.3.0). Its release
   date is set to 21 December 2026 and should match the day of publication.
-- Not tested: none of the 2.3.0 packages has been installed or run in a host.
-  Resolve was run live on Windows with a source build of this branch. Resolve
-  on macOS and Linux, and Nuke, were not run for 2.3.0. The Windows installer
-  was not run and its contents were not listed. CUDA was not run on Linux.
+- Installed each package with its own installer and ran it in DaVinci Resolve
+  Studio on macOS (Metal), Windows (CUDA) and Linux (CUDA). Renders match the
+  packaged `adr` tool to within one 10-bit code on a few pixels, which comes
+  from Resolve's own conversion of the file. **Calculate recovery** works from
+  the Inspector on all three ([TESTED.md](TESTED.md)).
+- Pressing **Calculate recovery** by script on the plugin inside a Fusion
+  composition froze Resolve on Windows and Linux. A mouse press on the Fusion
+  page was not tested.
+- Not tested for 2.3.0: Nuke, the plugin on a Color page node with the
+  installed packages, painting in the viewer and **Find dirt (frame)**.
 - The macOS files were built twice from the same commit. The second build, from
   a neutral folder, is the one released. The build check ran on the first.
 - The Linux plugin gives its source revision as `unknown` in the diagnostic
