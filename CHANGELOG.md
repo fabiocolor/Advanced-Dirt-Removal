@@ -5,6 +5,64 @@ Longer notes for each release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.
 ## Unreleased
 
 Added
+- Command-line tool: `adr clean --view high_frequency --hf-sigma S --hf-gain G`,
+  and `adr high-frequency -i FRAMES -o DIR` renders the High frequency view of
+  existing frames without cleaning (to check frames cleaned with DustBuster+,
+  Phoenix or by hand). The plugin's CPU path and the tool use one engine
+  function, `adr_high_frequency`, so their pictures are identical.
+- The **High frequency** view follows the Fabiocolor High frequency view spec
+  v1 and is checked against the spec's golden fixture (`tests/high_frequency`,
+  CTest `adr_high_frequency`).
+- Engine API: `adr_high_frequency`, `ADR_VIEW_HIGH_FREQUENCY` and the
+  `hf_sigma`/`hf_gain` fields of `adr_finish_settings` (appended; rebuild hosts
+  that link the shared engine library).
+
+## 2.3.0
+
+Added
+- **Detail guard (high frequency)** (**Cleaning**, off by default; `detail_guard`
+  on the command line): after cleaning, every repaired spot is checked against the
+  previous and next frames of the same shot, and the source is given back where
+  the cleaning removed real moving detail (grain, edges, highlights) rather than
+  dirt. Spots whose removed signal is mostly colour, contained one-frame defects
+  and spots with no detail to protect keep their repair. In blind tests on unseen
+  frames its few losses were all on stain-damaged colour negative, so leave it off
+  on such material. Off renders bit-identically to 2.2; the check runs on the GPU
+  across Metal, CUDA, OpenCL and CPU with identical output on every backend.
+
+Changed
+- **Simplified Inspector menu**: flattened the nested cleaning sub-groups into a
+  single **Cleaning** group holding the four everyday controls (**Sensitivity**,
+  **Motion guard**, **Detail guard (high frequency)**, **Analyse**), with
+  **Auto recovery (AI)** clearly separated and collapsed by default, and expert
+  controls moved into **Advanced cleaning** (collapsed by default). Existing
+  project files and saved cleaning profiles remain compatible.
+- **Real-time playback in DaVinci Resolve**: on CUDA and Metal the picture now
+  stays on the GPU between Resolve and the plugin, with no download and upload
+  for each frame. The views (**Restored**, **Auto recovery matte**, **Red
+  difference**, **True difference**), the Cineon log conversion and painted
+  repairs are finished on the GPU as well. The **High frequency** view is still
+  filtered on the CPU. Frames that a
+  Spanish dirt removal node does not touch pass straight through in about 1 ms.
+  A 2K Cineon log scan plays at 24 fps with Auto recovery on (NVIDIA RTX 4500
+  Ada, CUDA).
+- **Faster cleaning on Metal, CUDA and OpenCL**, including Detail guard, whose
+  check runs on the GPU in a few milliseconds per frame. All 58 reference cases
+  still match byte for byte on every backend.
+- **Faster Auto recovery (AI) and Find dirt (shot)**: more of the work runs on
+  the GPU and in parallel, with no new dependencies and the same output on
+  every backend. On 48 frames of 2K Cineon log footage in DaVinci Resolve
+  Studio (NVIDIA RTX 4500 Ada, CUDA), whole-shot **Calculate recovery** went
+  from 53 s to 10.1 s (5.2 times faster) and stacked Spanish **Find dirt
+  (shot)** from 54.0 s to 14.9 s (3.6 times faster).
+
+Fixed
+- The plugin reports its own version. The 2.2.0 plugin identified itself as
+  2.1.1 to hosts and in the diagnostic log.
+
+## 2.2.0
+
+Added
 - **Repeated frames** (Off, Every N frames, Detect): cleans footage whose film
   frames were repeated to reach a higher frame rate, such as 16 or 18 fps film
   on a 24 fps timeline, in one pass. Each film frame is cleaned once against
@@ -13,39 +71,72 @@ Added
 - **High frequency** view: the restored picture minus a Gaussian blur, amplified
   around 0.5 grey, for checking repairs. New **High frequency sigma** and
   **High frequency gain** view options for reviewing manual cleanup in Spanish dirt removal.
-  Display only. It follows the Fabiocolor High frequency view spec v1, the
-  same definition as the Experiment Review Hub, and is checked against the
-  spec's golden fixture (`tests/high_frequency`, CTest `adr_high_frequency`).
-- Command-line tool: `adr clean --view high_frequency --hf-sigma S --hf-gain G`,
-  and `adr high-frequency -i FRAMES -o DIR` renders the High frequency view of
-  existing frames without cleaning (to check frames cleaned with DustBuster+,
-  Phoenix or by hand). The plugin and the tool use one engine function,
-  `adr_high_frequency`, so their pictures are identical.
-- Engine API: `adr_high_frequency`, `ADR_VIEW_HIGH_FREQUENCY` and the
-  `hf_sigma`/`hf_gain` fields of `adr_finish_settings` (appended; rebuild hosts
-  that link the shared engine library).
-- **Figue brushes** generate editable Spanish dirt removal strokes from the
-  current frame and its neighbours locally in Resolve.
-- **Figue check** in Ringo auto recovery: Figue looks at the restored picture and
-  its neighbours and keeps the repair on spots it recognises as dirt, so auto
-  recovery cannot give them back. Needs a build with the Figue model.
+  Display only.
+- **Dirt brushes**: **Find dirt** generates editable Spanish dirt removal strokes from the
+  current frame and its neighbours locally in Resolve, for one frame or the
+  whole shot. The shot check shows a progress panel with **Cancel**.
+- Linux: the progress panel for **Calculate recovery** and **Find dirt (shot)**
+  (the desktop's zenity dialog). Before, Linux showed progress only in the
+  **Calculation** field, which Resolve did not refresh until another control
+  changed.
+- **Dirt check** in Auto recovery keeps the repair on dirt that auto recovery
+  would give back, with two checks. The neighbour test looks for each sizeable
+  spot's content in the previous and next frames, around the frames' overall
+  movement; one-frame dirt (blobs, hairs, fibres) is in neither, while real
+  picture that moved is. Spots in moving texture (spray, rain) or in showers
+  of such spots are left to auto recovery. The dirt detection model recognises small dirt in the
+  restored picture (builds with the model). On the command line:
+  `--dirt-check on` and `--find-dirt`.
+- **Find dirt** also adds a brush for every spot the neighbour test finds, so
+  it catches large blobs and hairs that the dirt detection model misses.
+- The `adr` command-line tool is a release download for macOS (universal),
+  Windows and Linux, with both models (`adr-cli-<version>-<platform>`).
 - Build option `ADR_RECOVERY_MODEL_FILE` (with `ADR_RECOVERY_MODEL_JSON`) to
-  bundle a newer converted recovery model, such as the Ringo recovery model
-  recorded in `ofx/resources/ringo-r23m.json`, without changing the weights in
-  the repository. The default build still bundles the 2.1.0 weights. See
+  bundle a newer converted recovery model without changing the weights in the
+  repository. The default build still bundles the 2.1.0 weights. See
   [docs/BUILD.md](docs/BUILD.md).
 
 Changed
 - Auto recovery **Confidence** now starts at 0.50 (was 0.80) and goes down to
   0.20 (was 0.50). The lower default gives back more real picture that cleaning
   removed; raise it on footage where dirt comes back.
-- The bundled recovery model is identified as **Ringo** in the controls and
-  model metadata.
+- Controls and messages use plain names: **Auto recovery**, **Dirt check**,
+  **Dirt brushes**.
 
 Fixed
+- DaVinci Resolve: **Detect** (Repeated frames), **Calculate recovery** and
+  **Dirt check** could read the wrong frames on shots longer than about 200
+  frames. Resolve keeps every frame an effect reads during one render in GPU
+  memory, and once that was full it returned the frame being rendered instead
+  of the one asked for. These whole-shot passes now run as soon as you choose
+  **Detect**, click **Calculate recovery** or turn **Dirt check** on, outside
+  the render, with the progress panel and **Cancel** (like **Find dirt
+  (shot)**). Detect's groups are saved with the project. If a pass must still
+  run inside a render and Resolve returns wrong frames, it stops and asks you
+  to run it from the Inspector instead of saving a wrong result. Auto recovery
+  mattes saved by earlier versions are calculated again once.
+- A 16 or 18 fps clip on a 24 fps timeline in DaVinci Resolve now renders
+  the right picture on every frame. Resolve gives the effect the clip's own
+  neighbouring frames, counted from the frame being rendered, so the shot's
+  running sequence drifted one film frame ahead and the last frame kept its
+  dirt. The effect now notices this and cleans each frame from the
+  neighbours fetched for it, which takes about four times longer (issue #10).
+- Windows: **Cancel** on the **Find dirt (shot)** progress panel now works. The
+  panel belonged to Resolve's window, so it shared Resolve's input while the
+  check kept Resolve busy, and the click waited until the check ended. The
+  panel now stays on top by itself. It also opens when another window has the
+  focus, and the log says why it closed.
 - When a frame cannot be loaded onto the GPU, the error now gives the reason.
   It could end after "auto recovery:" or "Advanced Dirt Removal upload:" with
   no explanation. Running out of GPU memory is now named, with what to do.
+- Repeated frames **Detect**: tightened automatic repeat detection so hard cuts
+  from quiet low-motion shots to bright moving shots never freeze the quiet
+  shot, mixed exact-zero and compressed H.264 copies split cleanly, and 6×–8×
+  optical holds are detected automatically.
+- Linux: **Previous stroke** and **Next stroke** now move the Resolve playhead
+  to the stroke's frame on the Color and Edit pages. The plugin looked for
+  Resolve's script interpreter in the wrong folder, so the stroke was selected
+  but the viewer stayed on the current frame.
 
 ## 2.1.1
 

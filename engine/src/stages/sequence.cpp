@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include "stages/detail_guard.h"
 #include "stages/refine.h"
 #include "stages/repair.h"
 
@@ -147,36 +148,66 @@ void Sequence::advance() {
     store_->checkpoints.emplace(frame, std::move(c));
   }
   Motion motion;
-  std::map<int, Tensor> means, errors;
+  std::map<int, Tensor> errors, scene_errors;
+  std::vector<int> batch_offsets;
+  std::vector<const Prepared*> batch_refs;
+  std::vector<Tensor> batch_seeds;
+  std::vector<int> batch_noise_src;
+  std::map<int, int> offset_to_idx;
+  device_.begin_concurrent();
   for (int offset : kOffsets) {
     const int reference = frame + offset;
     const bool valid = reference >= 0 && reference < count_ && (offset > 0 || shots_.at(reference) == shots_.at(frame));
     if (!valid) {
       history_[offset] = zeros(device_, DType::i16, history_[offset].shape);
-      continue;
+    } else {
+      int src = -1;
+      if (offset == -2 || offset == 2) {
+        auto it = offset_to_idx.find(offset == -2 ? -1 : 1);
+        if (it != offset_to_idx.end()) src = it->second;
+      }
+      offset_to_idx[offset] = int(batch_offsets.size());
+      batch_offsets.push_back(offset);
+      batch_refs.push_back(&frames_.at(reference).prepared);
+      batch_seeds.push_back(reduce_motion_vectors(device_, history_[offset]));
+      batch_noise_src.push_back(src);
     }
-    Tensor seed = reduce_motion_vectors(device_, history_[offset]);
-    const Tensor* noise = nullptr;
-    if (offset == -2 || offset == 2) {
-      auto it = means.find(offset == -2 ? -1 : 1);
-      if (it != means.end()) noise = &it->second;
+  }
+  device_.end_concurrent();
+  profile().mark(device_, "other");
+  if (!batch_offsets.empty()) {
+    std::vector<PairMotion> pairs =
+        estimate_pairs_batch(device_, frames_.at(frame).prepared, batch_refs, batch_seeds, batch_noise_src);
+    for (size_t i = 0; i < batch_offsets.size(); ++i) {
+      const int offset = batch_offsets[i];
+      history_[offset] = pairs[i].history;
+      scene_errors[offset] = pairs[i].scene_error;
+      motion.vectors[offset] = pairs[i].vectors;
+      motion.levels[offset] = pairs[i].levels;
     }
-    profile().mark(device_, "other");
-    PairMotion pair = estimate_pair(device_, frames_.at(frame).prepared, frames_.at(reference).prepared, seed, noise);
-    profile().mark(device_, "motion");
-    means[offset] = pair.motion_noise;
-    history_[offset] = pair.history;
-    errors[offset] = error_mean(device_, pair.scene_error);
-    motion.vectors[offset] = pair.vectors;
-    motion.levels[offset] = pair.levels;
+  }
+  profile().mark(device_, "motion");
+  if (!scene_errors.empty()) {
+    device_.begin_concurrent();
+    for (auto& entry : scene_errors) errors[entry.first] = error_mean(device_, entry.second);
+    device_.end_concurrent();
   }
   if (frame + 1 < count_) {
-    // The single host synchronisation per frame: scene-error means.
+    // Batch all scene-error means into one 4-float GPU buffer for a single host sync per frame.
     std::map<int, float> host;
-    for (auto& entry : errors) {
-      float value = 0;
-      device_.download(&value, entry.second.buf, sizeof(float));
-      host[entry.first] = value;
+    if (!errors.empty()) {
+      Tensor packed = empty(device_, DType::f32, {int64_t(errors.size())});
+      device_.begin_concurrent();
+      int slot = 0;
+      for (auto& entry : errors) {
+        device_.copy(packed.buf, entry.second.buf, sizeof(float), size_t(slot) * sizeof(float), 0);
+        ++slot;
+      }
+      device_.end_concurrent();
+      float values[4] = {};
+      device_.download(values, packed.buf, errors.size() * sizeof(float));
+      slot = 0;
+      for (auto& entry : errors) host[entry.first] = values[slot++];
     }
     shots_[frame + 1] = shots_.at(frame) + (next_shot_score(host) > .5f ? 1 : 0);
     const bool same_future = shots_[frame + 1] == shots_.at(frame);
@@ -239,10 +270,22 @@ Tensor Sequence::render(int frame) {
       reference_features.push_back(frames_.at(frame + k).features);
       refined_vectors.push_back(refined.at(k));
     }
+    const int finest_level = w_ >= 3000 ? 7 : 8;
     FloatRepair repair = repair_float_frame(device_, current.features, reference_features, refined_vectors, offsets,
-                                            detection, current.prepared, references, controls_);
+                                            detection, current.prepared, references, controls_,
+                                            &masks.classes[finest_level]);
     finish_rgb(device_, repair.output, current.original.buf, h_, w_, controls_, output.buf);
     profile().mark(device_, "repair");
+    if (controls_.detail_guard) {
+      const bool has_prev = frame > 0 && frames_.count(frame - 1) && frames_.at(frame - 1).original.buf &&
+                            shots_.at(frame - 1) == shots_.at(frame);
+      const bool has_next = frame + 1 < count_ && frames_.count(frame + 1) && shots_.at(frame + 1) == shots_.at(frame);
+      if (has_prev && has_next) {
+        apply_detail_guard(device_, frames_.at(frame - 1).original, true, current.original,
+                           frames_.at(frame + 1).original, true, output, h_, w_, controls_);
+      }
+      profile().mark(device_, "detail_guard");
+    }
   }
   return output;
 }
@@ -257,8 +300,10 @@ void Sequence::finish(int frame) {
   }
   const int keep = controls_.enabled ? std::max(0, frame - 1) : frame + 1;
   for (auto it = frames_.begin(); it != frames_.end();) it = it->first < keep ? frames_.erase(it) : std::next(it);
-  // Later frames use only its prepared images and features; free the float source now.
-  if (auto it = frames_.find(frame); it != frames_.end()) it->second.original = Tensor();
+  // Later frames use only its prepared images and features; free the float source now (the detail
+  // guard of the next frame still reads it, so then the previous frame's source is freed instead).
+  const int free_source = controls_.detail_guard ? frame - 1 : frame;
+  if (auto it = frames_.find(free_source); it != frames_.end()) it->second.original = Tensor();
   ++output_;
   device_.flush();
 }

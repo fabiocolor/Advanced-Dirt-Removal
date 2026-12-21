@@ -23,7 +23,26 @@ build/cli/adr version
 The engine is linked in statically, so `build/cli/adr` stands alone. The
 auto-recovery model (`recovery-model.bin`) and its licence are copied next to
 it. ZIP-compressed OpenEXR needs zlib at build time (`-DADR_BUILD_CLI=OFF`
-leaves the tool out of the build). The installers do not include the tool yet.
+leaves the tool out of the build).
+
+## Download
+
+Each release has a command-line tool archive per platform, next to the plugin
+installers: `adr-cli-<version>-linux-x86_64.tar.gz`,
+`adr-cli-<version>-macos-universal.tar.gz` and `adr-cli-<version>-win64.zip`.
+Each holds one folder with the program, both models (`recovery-model.bin`,
+`figue-model.bin`), the licences and this guide. Keep the models next to the
+program and put the folder on your `PATH`, or call the program by its path:
+
+```sh
+tar -xzf adr-cli-<version>-linux-x86_64.tar.gz
+adr-cli-<version>-linux-x86_64/adr version
+```
+
+On macOS the program is not notarised: after downloading with a browser, run
+`xattr -dr com.apple.quarantine adr-cli-<version>-macos-universal` once.
+The tool does not need the plugin to be installed. It uses the same GPU
+backends (CUDA, OpenCL, Metal) and falls back to the CPU.
 
 ## Quick start
 
@@ -31,9 +50,9 @@ leaves the tool out of the build). The installers do not include the tool yet.
 # Clean frames 1001-1100 of a shot with the plugin's defaults
 adr clean -i /scans/reel1 -o /out/reel1 --frames 1001-1100
 
-# Cineon log scan, more sensitive, with auto (neural-network) recovery
+# Cineon log scan, with live Detail guard and auto (neural-network) recovery
 adr clean -i '/scans/reel1/reel1.%08d.dpx' -o /out/reel1 \
-    --encoding cineon_log --sensitivity 0.85 --auto-recovery on --json run.json
+    --encoding cineon_log --sensitivity 0.85 --detail-guard on --auto-recovery on --json run.json
 
 # Check what would happen, write nothing
 adr clean -i /scans/reel1 -o /out/reel1 --frames 1001-1010 --dry-run
@@ -128,9 +147,10 @@ are refused (exit code 2).
 | Cleaning | `enabled` |
 | Detection | `analyse`, `remove_dark`, `remove_light`, `sensitivity`, `extra_sensitivity`, `analysis_detail`, `limit_spot_size`, `largest_spot`, `extended_range` |
 | Processing | `repair_amount`, `blend_repairs`, `blend_amount` |
-| Safeguards | `motion_guard`, `shot_changes`, `shot_guard`, `flash_guard` |
+| Safeguards | `motion_guard`, `shot_changes`, `shot_guard`, `flash_guard`, `detail_guard` |
 | Input | `encoding` (`video`, `cineon_log`) |
-| Recovery | `mask_mode` (`recovery`, `spanish_dirt_removal`), `auto_recovery`, `recovery_confidence` |
+| Repeated frames | `repeat_mode` (`off`, `every_n_frames`, `detect`), `repeat_count` (2–8), `repeat_phase` (0–7), `repeat_tolerance` (0–5 %) |
+| Recovery | `mask_mode` (`recovery`, `spanish_dirt_removal`), `auto_recovery`, `dirt_check`, `recovery_confidence` |
 | View | `view` (`restored`, `red_difference`, `true_difference`, `auto_recovery_matte`, `high_frequency`), `difference_threshold`, `red_intensity`, `red_opacity`, `gray_background`, `difference_gain`, `hf_sigma`, `hf_gain` |
 
 What each control does is described in the [user guide](USER_GUIDE.md).
@@ -139,9 +159,8 @@ What each control does is described in the [user guide](USER_GUIDE.md).
 ## High frequency view
 
 The **High frequency** view is the same picture as the plugin's High frequency
-view and the Experiment Review Hub's (Fabiocolor High frequency view spec v1;
-the plugin and the tool call the same engine function,
-`adr_high_frequency`). Per channel, on the frame's code values:
+view (Fabiocolor High frequency view spec v1; the plugin and the tool call the
+same engine function, `adr_high_frequency`). Per channel, on the frame's code values:
 
     out = 0.5 + (picture - Gaussian(picture, sigma)) * gain
 
@@ -191,16 +210,26 @@ to be real picture detail, as **Calculate recovery** does in the plugin, with
 saves each frame's probability map as an 8-bit PGM (0 = not repaired, else
 1 + p × 254), the same values as the plugin's matte folder.
 
+`--dirt-check on` adds the plugin's **Dirt check**: spots whose content is in
+neither neighbouring frame keep their repair (the neighbour test; the JSON
+summary reports `dirt_unmatched_spots` and `dirt_unmatched_pixels` per frame),
+and so do the spots the dirt detection model recognises. In Spanish dirt
+removal, `--find-dirt` finds dirt on the requested frames with both and adds
+each spot as an editable rectangle stroke, like **Find dirt** in the plugin.
+Both need the dirt detection model (`--dirt-model PATH`, `$ADR_FIGUE_MODEL`, or `figue-model.bin`
+next to the program).
+
 The model is found in this order: `--recovery-model PATH`,
 `$ADR_RECOVERY_MODEL`, `recovery-model.bin` next to the program,
 `../share/advanced-dirt-removal/recovery-model.bin`, then the source tree. The
 JSON summary records its path and SHA-256. The weights are under
 [WEIGHTS_LICENSE](../WEIGHTS_LICENSE) (non-commercial).
 
-The network is fast on a GPU and slow on a CPU. Its time grows with the number
-of repaired spots: on a 6-thread CPU, 960×640 crops with 73 and 299 spots took
-19 and 72 seconds, and a full 2368×1712 frame with 5878 spots took 28 minutes.
-Use a GPU backend for auto recovery on whole shots.
+The network is fast on a GPU (about 0.2 s per 2K frame on an NVIDIA RTX 4500 Ada
+and ~0.5 s on an Apple M5 Pro) and slow on a CPU: on a 6-thread CPU, 960×640 crops
+with 73 and 299 spots took 19 and 72 seconds, and a full 2368×1712 frame with 5878
+spots took 28 minutes. Use a GPU backend for auto recovery and `--find-dirt` on
+whole shots.
 
 ## Manual masks: Recovery and Spanish dirt removal
 
@@ -208,6 +237,14 @@ Use a GPU backend for auto recovery on whole shots.
 `--mask-mode spanish` repairs only inside the mask, frame by frame, and leaves
 every other pixel and every unmasked frame untouched. Spanish dirt removal
 cannot be combined with auto recovery.
+
+In the plugin, Spanish dirt removal starts with stronger cleaning settings.
+`--mask-mode spanish` changes no other control, so to start from the same
+settings as the plugin add:
+
+```sh
+--sensitivity 1 --extra-sensitivity on --analysis-detail 1 --repair-amount 1.5 --motion-guard 0
+```
 
 There are three ways to give a mask:
 
@@ -333,4 +370,4 @@ source tree.
   read but not written.
 - DPX: filled 10-bit (method A or B), orientation top-to-bottom left-to-right;
   packed 10-bit (packing 0) is not supported.
-- Built and tested on Linux. macOS and Windows builds have not been tested yet.
+- Built and packaged for macOS (universal `arm64`/`x86_64`), Windows x64 and Linux x86-64. Full pixel-parity checks against the plugin ran on Linux (CPU and CUDA); macOS and Windows builds pass the full engine and OFX contract checks.

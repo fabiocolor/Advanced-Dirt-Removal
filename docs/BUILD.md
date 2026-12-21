@@ -18,8 +18,8 @@ opened at run time.
 - `installers/{mac,win,linux}`: platform packages.
 - `tests/engine_hashes.json`: deterministic synthetic fixtures and hashes.
 - `tests/high_frequency/`: the High frequency view spec's reference
-  implementation and golden fixture, shared with the Experiment Review Hub.
-- `tools/check_release.py`: engine and contract checks, local sanitization.
+  implementation and golden fixture.
+- `tools/check_release.py`: engine and contract checks, local sanitisation.
 - `tools/stage_release.py`: hash-verified local download assembly.
 
 The 1.x Fusion macros (`*.setting`) are historical material, not the current
@@ -111,13 +111,13 @@ Auto Recovery matte folders include the weights SHA-256, so a checkpoint
 change keeps the earlier model's saved mattes in their original folders.
 Close the host before changing model files, then restart it.
 
-## Bundling the Figue model
+## Bundling the dirt detection model
 
-On-device Figue analysis loads a model resource from the OFX bundle.
-Pack the promoted detector and filter with `tools/convert_figue_models.py`
+On-device dirt detection loads a model resource from the OFX bundle.
+Pack the detector and filter with `tools/convert_figue_models.py`
 on the build machine, then point CMake at the result using
 `-DADR_FIGUE_MODEL_FILE=/path/to/figue-model.bin`. The build copies the
-packed resource into the bundle. Resolve runs the models through ADR's
+packed resource into the bundle. The plugin runs the model through ADR's
 existing compute backend. Python and PyTorch are only used for conversion.
 
 ## Bundling a newer recovery model
@@ -143,12 +143,11 @@ contract test classifies with the bundled model. Mattes made with another
 model stay in their own folders (see above). Conversion needs PyTorch; the
 plugin does not.
 
-`ofx/resources/ringo-r23m.json` records the Ringo recovery model
-`ringo-recovery-20261117-r23me1-97aa6c4e`: the SHA-256 of its source
-checkpoint and of the converted file, and its recommended threshold (0.50).
-Release staging (`tools/stage_release.py`) still ships
-`ofx/resources/recovery-model.bin`; publishing a release with another model
-means replacing that file and adding a row to `ofx/resources/README.md`.
+`ofx/resources/ringo-r23m.json` records the 2.2.0 recovery model (SHA-256
+`f1e0b7a6…`, default threshold 0.50). To assemble a release candidate with a
+model file stored outside `ofx/resources/recovery-model.bin`, pass
+`--recovery-model PATH` to `tools/stage_release.py` and keep
+`ofx/resources/README.md` and `WEIGHTS_LICENSE` up to date.
 
 ## Determinism
 

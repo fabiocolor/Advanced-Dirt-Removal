@@ -62,6 +62,7 @@ typedef struct adr_controls {
   int32_t flash_guard;        /* 0 */
   int32_t limit_spot_size;    /* 0 */
   int32_t largest_spot;       /* 1..256, 25 */
+  int32_t detail_guard;       /* 0; appended last so earlier fields keep their offsets */
 } adr_controls;
 
 ADR_API void adr_controls_default(adr_controls* controls);
@@ -98,6 +99,56 @@ ADR_API int adr_sequence_skip(adr_sequence* sequence, char* error, int error_byt
 /* Writes the next output frame; returns its index or -1 when unavailable. */
 ADR_API int adr_sequence_pull(adr_sequence* sequence, float* rgb, size_t row_bytes, char* error,
                             int error_bytes);
+
+/* ---- Zero-copy GPU host interop (CUDA / Metal shared-device fast path) ---- */
+typedef struct adr_gpu_frame adr_gpu_frame;
+ADR_API int adr_context_host_gpu_compatible(const adr_context* context, const char* transport, void* host_handle);
+ADR_API int adr_context_supports_fp64_cineon(const adr_context* context);
+ADR_API void adr_gpu_frame_destroy(adr_gpu_frame* frame);
+ADR_API size_t adr_gpu_frame_bytes(const adr_gpu_frame* frame);
+ADR_API int adr_gpu_frame_download(const adr_gpu_frame* frame, float* dst_rgb, char* error, int error_bytes);
+ADR_API adr_gpu_frame* adr_gpu_unpack_host_image(adr_context* context, void* host_ptr, size_t host_bytes,
+                                                 void* host_queue, int width, int height, int row_bytes, int channels,
+                                                 int check_cineon_10bit, uint64_t* out_hash, float* out_min,
+                                                 float* out_max, int* out_all_alpha_one, int* out_all_10bit,
+                                                 char* error, int error_bytes);
+ADR_API int adr_gpu_scan_host_image(adr_context* context, void* host_ptr, size_t host_bytes, void* host_queue,
+                                    int width, int height, int row_bytes, int channels, int check_cineon_10bit,
+                                    uint64_t* out_hash, float* out_min, float* out_max, int* out_all_alpha_one,
+                                    int* out_all_10bit, char* error, int error_bytes);
+ADR_API int adr_sequence_push_gpu(adr_sequence* sequence, const adr_gpu_frame* frame, int cineon_linear, char* error,
+                                  int error_bytes);
+ADR_API int adr_sequence_pull_gpu(adr_sequence* sequence, adr_gpu_frame** out_frame, char* error, int error_bytes);
+ADR_API int adr_gpu_pack_host_output(adr_context* context, const adr_gpu_frame* cleaned,
+                                     const adr_gpu_frame* source_log_opt, void* host_src_ptr_opt, size_t host_src_bytes,
+                                     void* host_dst_ptr, size_t host_dst_bytes, void* host_queue, int width, int height,
+                                     int src_row_bytes, int dst_row_bytes, int channels, int all_alpha_one,
+                                     int cineon_delta, char* error, int error_bytes);
+ADR_API int adr_gpu_copy_host_image(adr_context* context, void* host_src_ptr, size_t host_src_bytes,
+                                    void* host_dst_ptr, size_t host_dst_bytes, void* host_queue, int width, int height,
+                                    int src_row_bytes, int dst_row_bytes, int channels, char* error, int error_bytes);
+
+typedef struct adr_gpu_finish_params {
+  int32_t mask_mode;      /* 0: none, 1: recovery, 2: spanish */
+  int32_t view;           /* plugin internal view 0..7 */
+  int32_t frame_ok;       /* 0 or 1 */
+  int32_t prob_cut;       /* 0 if auto_on == 0, else 1..255 */
+  int32_t wipe_x;         /* x < wipe_x shows source for view == 2 */
+  float amount;
+  float thr;
+  float red_intensity;
+  float red_opacity;
+  float gray;
+  float gain;
+} adr_gpu_finish_params;
+
+ADR_API int adr_gpu_finish_host_output(adr_context* context, const adr_gpu_frame* cleaned,
+                                       const adr_gpu_frame* source, void* host_src_ptr_opt, size_t host_src_bytes,
+                                       void* host_dst_ptr, size_t host_dst_bytes, void* host_queue, int width,
+                                       int height, int src_row_bytes, int dst_row_bytes, int channels,
+                                       int all_alpha_one, int cineon_delta, const unsigned char* prob_u8_opt,
+                                       const float* paint_val_opt, const float* paint_touched_opt,
+                                       const adr_gpu_finish_params* params, char* error, int error_bytes);
 
 /* ---- Auto recovery ---- */
 /* A small classifier that estimates, for every spot the cleaning changed,
@@ -142,6 +193,19 @@ ADR_API void adr_recovery_neighbours(int f, int first, int last, int* previous, 
  * probability reaches confidence (clamped to 0.2..0.99; plugin default 0.5), else 0. */
 ADR_API void adr_recovery_matte(const unsigned char* probability, size_t count, double confidence,
                                 unsigned char* matte);
+/* Dirt check, neighbour test: dirt that lasts one frame is in neither neighbouring frame,
+ * while real picture the cleaning took away (usually something that moved) is still in one
+ * of them, a little way off. For each sizeable spot that the repair changed and that auto
+ * recovery would give back (probability above 1), the spot's content is searched for in
+ * prev and next around the frames' overall shift; when neither has it while the spot's
+ * surroundings line up, the spot keeps its repair (its probability becomes 1).
+ * prev/current/next: source frames; cleaned: the repair of current in the same encoding.
+ * Tightly packed float32 RGB, top-down. probability: from adr_recovery_frame, changed in
+ * place. Returns the number of spots kept repaired (kept_pixels: their pixels, may be NULL),
+ * or -1 on error. */
+ADR_API int adr_dirt_unmatched(const float* prev, const float* current, const float* next, const float* cleaned,
+                               int width, int height, unsigned char* probability, int* kept_pixels, char* error,
+                               int error_bytes);
 
 /* Mask modes: Recovery keeps the repair except where the mask (or the auto-recovery
  * matte) gives the original back; Spanish dirt removal applies the repair only
@@ -155,7 +219,7 @@ enum {
   ADR_VIEW_HIGH_FREQUENCY = 4
 };
 /* Initialise with adr_finish_settings_default, then set fields. hf_sigma and hf_gain
- * were appended in 2.2: a host compiled against an older header passes a smaller
+ * were appended after 2.3.0: a host compiled against an older header passes a smaller
  * struct, so rebuild hosts that use the shared library (the plugin and the adr
  * tool link the engine statically and always match). */
 typedef struct adr_finish_settings {
@@ -241,6 +305,18 @@ ADR_API adr_figue* adr_figue_create(adr_context* context, const char* model_path
 ADR_API void adr_figue_destroy(adr_figue* model);
 ADR_API int adr_figue_frame(adr_figue* model, const float* prev, const float* current, const float* next,
                            int width, int height, adr_figue_box* boxes, char* error, int error_bytes);
+/* Find dirt, neighbour test: spots that stand out from both neighbouring frames (darker or
+ * lighter than both, aligned at the frames' overall shift) and whose content is in neither
+ * of them nearby: dirt that lasts one frame. Same frames as adr_figue_frame. Writes at most
+ * capacity boxes, largest spots first; returns the count, or -1 on error. */
+ADR_API int adr_dirt_find(const float* prev, const float* current, const float* next, int width, int height,
+                          adr_figue_box* boxes, int capacity, char* error, int error_bytes);
+/* Find dirt: the dirt detection model's boxes (model may be NULL), then the neighbour test's
+ * boxes that overlap none of them. capacity: at least ADR_FIGUE_MAX_BOXES (ADR_FIND_DIRT_MAX_BOXES
+ * holds every box). Returns the count, or -1 on error. */
+#define ADR_FIND_DIRT_MAX_BOXES 32
+ADR_API int adr_find_dirt(adr_figue* model, const float* prev, const float* current, const float* next, int width,
+                          int height, adr_figue_box* boxes, int capacity, char* error, int error_bytes);
 
 #ifdef __cplusplus
 }

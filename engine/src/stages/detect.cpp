@@ -63,7 +63,7 @@ Tensor gauss_v(Device& device, const Tensor& src, int h, int w, int nchan, int w
   Tensor tmp = empty(device, DType::u8, src.shape);
   DetectGaussParams p{h, w, window, nchan, 0, 0, 0, 0, 0, 0, 0.f, rcpss_table().rcp8192};
   Tensor weights = gauss_weights(device, window);
-  device.launch("detect_gauss_v", Dim3{w, h, nchan}, kGroup2, {src.b(), weights.b(), tmp.b()}, p);
+  device.launch("detect_gauss_v", Dim3{w, (h + 3) / 4, nchan}, kGroup2, {src.b(), weights.b(), tmp.b()}, p);
   return tmp;
 }
 
@@ -72,7 +72,7 @@ void gauss_h(Device& device, const Tensor& tmp, const Tensor* aux, Tensor& out, 
   DetectGaussParams p{h, w, window, nchan, mode, r.in_low, r.span, r.out_low, r.coarse, r.fractional, scale,
                       rcpss_table().rcp8192};
   Tensor weights = gauss_weights(device, window);
-  device.launch("detect_gauss_h", Dim3{w, h, mode <= 1 ? nchan : 1}, kGroup2,
+  device.launch("detect_gauss_h", Dim3{(w + 3) / 4, h, mode <= 1 ? nchan : 1}, Dim3{32, 8, 1},
                 {tmp.b(), weights.b(), aux ? aux->b() : tmp.b(), out.b(), out2 ? out2->b() : out.b()}, p);
 }
 
@@ -80,7 +80,7 @@ void weighted(Device& device, const Tensor& src, const Tensor& lut, const Tensor
               const Tensor* aux, Tensor& out, Tensor* out2, int h, int w, int nchan, int window, int mode, int lo,
               int hi) {
   DetectWeightedParams p{h, w, window, 128, nchan, lo, hi, mode};
-  device.launch("detect_weighted", Dim3{w, h, nchan}, kGroup2,
+  device.launch("detect_weighted", Dim3{w, (h + 3) / 4, nchan}, Dim3{32, 8, 1},
                 {src.b(), lut.b(), divisor.b(), rounding.b(), aux ? aux->b() : src.b(), out.b(),
                  out2 ? out2->b() : out.b()},
                 p);
@@ -323,19 +323,31 @@ FrameDetection detect_frame(Device& device, const Prepared& current, const std::
   const Tensor& image = rgb ? current.rgb_planes : current.planes;
   require(image.buf && image.dtype == DType::u8 && image.shape.size() == 3 && image.dim(2) == 3,
           rgb ? "detect_frame: RGB mode requires rgb_planes" : "detect_frame: planes (H,W,3) required");
-  const int h = image.dim(0), w = image.dim(1), nchan = rgb ? 3 : 1, n = h * w;
+  const int h = image.dim(0), w = image.dim(1), nchan = rgb ? 3 : 1;
   const std::vector<int64_t> shape = rgb ? std::vector<int64_t>{3, h, w} : std::vector<int64_t>{h, w};
   FrameDetection out;
   out.offsets = offsets;
-  std::vector<Tensor> refs;
-  for (size_t k = 0; k < references.size(); ++k) {
+  const int count = int(references.size());
+  const auto weights = controls.spread_weights(count);
+  out.combined.base = empty(device, DType::u8, shape);
+  out.combined.centered_residual = empty(device, DType::u8, shape);
+  out.combined.temporal_spread = empty(device, DType::u8, shape);
+  const Buffer* rbufs[4] = {image.b(), image.b(), image.b(), image.b()};
+  const Buffer* vbufs[4] = {image.b(), image.b(), image.b(), image.b()};
+  int bsz[4] = {2, 2, 2, 2};
+  for (int k = 0; k < count; ++k) {
     const Tensor& ref = rgb ? references[k]->rgb_planes : references[k]->planes;
     require(ref.buf && ref.shape == image.shape, "detect_frame: reference planes must match current");
-    refs.push_back(compensate_planes(device, ref, 3, 0, nchan, vectors[k], h, w));
+    rbufs[k] = ref.b();
+    vbufs[k] = vectors[k].b();
+    bsz[k] = vector_block(h, w, vectors[k]);
   }
-  const int count = int(refs.size());
-  const auto weights = controls.spread_weights(count);
-  out.combined = combine_planes(device, image, 3, 0, nchan, n, refs, weights.first, weights.second, shape);
+  DetectCombineSparseParams sp{h, w, count, nchan, 3, 0, 0, 0,
+                               bsz[0], bsz[1], bsz[2], bsz[3], weights.first, weights.second};
+  device.launch("detect_combine_compensated", Dim3{w, h, nchan}, kGroup2,
+                {image.b(), rbufs[0], rbufs[1], rbufs[2], rbufs[3], vbufs[0], vbufs[1], vbufs[2], vbufs[3],
+                 out.combined.base.b(), out.combined.centered_residual.b(), out.combined.temporal_spread.b()},
+                sp);
   out.noise = noise_planes(device, out.combined.base, image, 3, 0, nchan, h, w, count, controls);
   out.detection = refine_planes(device, out.combined.centered_residual, out.noise, h, w, nchan, controls);
   return out;
@@ -379,6 +391,51 @@ Tensor build_repair_mask(Device& device, const Tensor& centered_residual, const 
                       ? repair_residual(device, centered_residual, noise, valid_references, repair_weight, controls)
                       : mask;
   return components(device, mask, controls.largest_spot_area(), &target);
+}
+
+void condition_spread_and_repair_mask(Device& device, const Tensor& spread, const Tensor* noise_mean,
+                                      const Tensor& centered_residual, const Tensor& noise, int valid_references,
+                                      const Controls& controls, Tensor& conditioned_spread, Tensor& repair_mask) {
+  if (controls.limit_spot_size || !noise_mean) {
+    conditioned_spread = condition_repair_spread(device, spread, noise_mean, valid_references);
+    repair_mask = build_repair_mask(device, centered_residual, noise, valid_references, controls);
+    return;
+  }
+  require(spread.dtype == DType::u8 && spread.shape.size() == 2 && spread.numel(), "condition: (H,W) byte plane");
+  require(centered_residual.dtype == DType::u8 && centered_residual.shape == spread.shape,
+          "repair mask: (H,W) byte residual");
+  require(noise_mean->dtype == DType::f32 && noise_mean->numel() == 1, "condition: float32 noise scalar");
+  require(noise.dtype == DType::f32 && noise.numel() == 1, "repair mask: float32 noise scalar");
+  require(valid_references >= 0 && valid_references <= 4, "repair mask: zero to four references");
+  const int h = spread.dim(0), w = spread.dim(1), n = h * w;
+  const float repair_weight = controls.repair_weight();
+  // Pre-fetch cached Gaussian weights outside concurrent scope.
+  (void)gauss_weights(device, 13);
+  (void)gauss_weights(device, 31);
+  Tensor mapped = empty(device, DType::u8, {h, w});
+  Tensor lut, divisor, rounding;
+  device.begin_concurrent();
+  {
+    const float div = valid_references <= 2 ? 1.75f : valid_references == 3 ? 1.25f : 1.f;
+    DetectConditionParams p{n, div};
+    device.launch("detect_condition_map", grid1(n), kGroup1, {spread.b(), noise_mean->b(), mapped.b()}, p);
+  }
+  repair_weights(device, noise, valid_references, repair_weight, controls, lut, divisor, rounding);
+  device.barrier();
+  Tensor tmp = gauss_v(device, mapped, h, w, 1, 13);
+  Tensor first = empty(device, DType::u8, {h, w});
+  weighted(device, centered_residual, lut, divisor, rounding, nullptr, first, nullptr, h, w, 1, 3, 0, 0, 255);
+  device.barrier();
+  Tensor averaged = empty(device, DType::u8, {h, w});
+  gauss_h(device, tmp, &spread, averaged, nullptr, h, w, 1, 13, 1, 0.f, Remap{});
+  repair_mask = empty(device, DType::u8, {h, w});
+  weighted(device, first, lut, divisor, rounding, &centered_residual, repair_mask, nullptr, h, w, 1, 3, 2,
+           controls.remove_dark ? 0 : 128, controls.remove_light ? 255 : 128);
+  device.end_concurrent();
+  Tensor maximum = empty(device, DType::u8, {h, w});
+  DetectPlaneParams pp{h, w};
+  device.launch("detect_max3", grid2(w, h), kGroup2, {averaged.b(), maximum.b()}, pp);
+  conditioned_spread = gaussian_bytes(device, maximum, 31);
 }
 
 Tensor excluded_regions(Device& device, const Tensor& mask, int maximum_area) {

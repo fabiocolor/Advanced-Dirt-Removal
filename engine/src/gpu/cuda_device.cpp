@@ -1,9 +1,13 @@
 // CUDA backend using the driver API on the device's primary context, so OFX
 // hosts that render with CUDA share our context. The driver library is opened
 // at runtime; kernels come from the embedded nvcc fatbin (-fmad=false).
+#include <algorithm>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "gpu/device.h"
@@ -34,7 +38,10 @@ typedef struct CUctx_st* CUcontext;
 typedef struct CUmod_st* CUmodule;
 typedef struct CUfunc_st* CUfunction;
 typedef struct CUstream_st* CUstream;
+typedef struct CUevent_st* CUevent;
 constexpr unsigned CU_STREAM_NON_BLOCKING = 1;
+constexpr unsigned CU_MEMHOSTALLOC_PORTABLE = 1;
+constexpr unsigned CU_EVENT_DISABLE_TIMING = 2;
 
 struct Api {
   CUresult(ADR_CU_API* Init)(unsigned);
@@ -49,6 +56,13 @@ struct Api {
   CUresult(ADR_CU_API* StreamSynchronize)(CUstream);
   CUresult(ADR_CU_API* MemAlloc)(CUdeviceptr*, size_t);
   CUresult(ADR_CU_API* MemFree)(CUdeviceptr);
+  CUresult(ADR_CU_API* MemHostAlloc)(void**, size_t, unsigned);
+  CUresult(ADR_CU_API* MemFreeHost)(void*);
+  CUresult(ADR_CU_API* EventCreate)(CUevent*, unsigned);
+  CUresult(ADR_CU_API* EventDestroy)(CUevent);
+  CUresult(ADR_CU_API* EventRecord)(CUevent, CUstream);
+  CUresult(ADR_CU_API* EventSynchronize)(CUevent);
+  CUresult(ADR_CU_API* StreamWaitEvent)(CUstream, CUevent, unsigned);
   CUresult(ADR_CU_API* MemcpyHtoDAsync)(CUdeviceptr, const void*, size_t, CUstream);
   CUresult(ADR_CU_API* MemcpyDtoHAsync)(void*, CUdeviceptr, size_t, CUstream);
   CUresult(ADR_CU_API* MemcpyDtoDAsync)(CUdeviceptr, CUdeviceptr, size_t, CUstream);
@@ -96,6 +110,18 @@ const Api& api() {
   bind(table.StreamSynchronize, "cuStreamSynchronize");
   bind(table.MemAlloc, "cuMemAlloc_v2");
   bind(table.MemFree, "cuMemFree_v2");
+  // Optional pinned-memory staging for faster PCIe DMA transfers.
+  auto opt = [&](auto& fn, const char* name) {
+    void* address = symbol(name);
+    if (address) std::memcpy(&fn, &address, sizeof(void*));
+  };
+  opt(table.MemHostAlloc, "cuMemHostAlloc");
+  opt(table.MemFreeHost, "cuMemFreeHost");
+  opt(table.EventCreate, "cuEventCreate");
+  opt(table.EventDestroy, "cuEventDestroy_v2");
+  opt(table.EventRecord, "cuEventRecord");
+  opt(table.EventSynchronize, "cuEventSynchronize");
+  opt(table.StreamWaitEvent, "cuStreamWaitEvent");
   bind(table.MemcpyHtoDAsync, "cuMemcpyHtoDAsync_v2");
   bind(table.MemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2");
   bind(table.MemcpyDtoDAsync, "cuMemcpyDtoDAsync_v2");
@@ -124,6 +150,84 @@ void check(CUresult status, const char* what) {
   throw Error(std::string("CUDA ") + what + " failed: " + (text ? text : std::to_string(status)));
 }
 
+// Persistent 4-thread memcpy helper for large (>= 4 MiB) pinned staging copies.
+struct CopyPool {
+  std::mutex lock;
+  std::condition_variable cv, done_cv;
+  std::vector<std::thread> workers;
+  char* dst = nullptr;
+  const char* src = nullptr;
+  size_t bytes = 0;
+  int threads = 1, generation = 0, remaining = 0;
+  bool stop = false;
+  CopyPool() {
+    threads = std::max(1, std::min<int>(6, int(std::thread::hardware_concurrency())));
+    workers.reserve(size_t(threads - 1));
+    for (int id = 1; id < threads; ++id) {
+      workers.emplace_back([this, id] {
+        int seen = 0;
+        for (;;) {
+          char* d = nullptr;
+          const char* s = nullptr;
+          size_t n = 0;
+          int t = 1;
+          {
+            std::unique_lock<std::mutex> ul(lock);
+            cv.wait(ul, [&] { return stop || generation != seen; });
+            if (stop) return;
+            seen = generation;
+            d = dst;
+            s = src;
+            n = bytes;
+            t = threads;
+          }
+          const size_t a = (n * size_t(id)) / size_t(t);
+          const size_t b = (n * size_t(id + 1)) / size_t(t);
+          if (b > a) std::memcpy(d + a, s + a, b - a);
+          std::lock_guard<std::mutex> g(lock);
+          if (--remaining == 0) done_cv.notify_one();
+        }
+      });
+    }
+  }
+  ~CopyPool() {
+    {
+      std::lock_guard<std::mutex> g(lock);
+      stop = true;
+    }
+    cv.notify_all();
+    for (auto& w : workers)
+      if (w.joinable()) w.join();
+  }
+  void copy(void* d, const void* s, size_t n) {
+    if (threads <= 1 || n < 4u * 1024u * 1024u) {
+      std::memcpy(d, s, n);
+      return;
+    }
+    std::unique_lock<std::mutex> ul(lock);
+    if (remaining > 0) {
+      ul.unlock();
+      std::memcpy(d, s, n);
+      return;
+    }
+    dst = static_cast<char*>(d);
+    src = static_cast<const char*>(s);
+    bytes = n;
+    remaining = threads - 1;
+    ++generation;
+    ul.unlock();
+    cv.notify_all();
+    const size_t b = n / size_t(threads);
+    if (b > 0) std::memcpy(d, s, b);
+    ul.lock();
+    done_cv.wait(ul, [&] { return remaining == 0; });
+  }
+};
+CopyPool& copy_pool() {
+  static CopyPool p;
+  return p;
+}
+
 class CudaDevice final : public Device {
  public:
   explicit CudaDevice(int index) {
@@ -138,6 +242,12 @@ class CudaDevice final : public Device {
     check(cu.DevicePrimaryCtxRetain(&context_, device_), "context");
     current();
     check(cu.StreamCreate(&stream_, CU_STREAM_NON_BLOCKING), "stream creation");
+    if (cu.EventCreate && cu.EventDestroy && cu.EventRecord && cu.EventSynchronize && cu.MemHostAlloc && cu.MemFreeHost) {
+      if (cu.EventCreate(&upload_event_, CU_EVENT_DISABLE_TIMING) != 0) upload_event_ = nullptr;
+    }
+    if (cu.EventCreate && cu.EventDestroy && cu.EventRecord && cu.StreamWaitEvent) {
+      if (cu.EventCreate(&interop_event_, CU_EVENT_DISABLE_TIMING) != 0) interop_event_ = nullptr;
+    }
     check(cu.ModuleLoadData(&module_, cuda_fatbin()), "kernel module load");
   }
 
@@ -149,6 +259,10 @@ class CudaDevice final : public Device {
     current();
     release_resources();
     const Api& cu = api();
+    if (upload_pinned_ && cu.MemFreeHost) cu.MemFreeHost(upload_pinned_);
+    if (download_pinned_ && cu.MemFreeHost) cu.MemFreeHost(download_pinned_);
+    if (upload_event_ && cu.EventDestroy) cu.EventDestroy(upload_event_);
+    if (interop_event_ && cu.EventDestroy) cu.EventDestroy(interop_event_);
     if (module_) cu.ModuleUnload(module_);
     if (stream_) cu.StreamDestroy(stream_);
     cu.DevicePrimaryCtxRelease(device_);
@@ -157,20 +271,67 @@ class CudaDevice final : public Device {
   std::string name() const override { return name_; }
   std::string backend() const override { return "cuda"; }
   void* native_queue() const override { return stream_; }
+  bool host_gpu_compatible(const char* transport, void* host_handle) const override {
+    return transport && std::strcmp(transport, "cuda") == 0 && host_handle != nullptr && host_handle == context_;
+  }
+  bool supports_fp64_cineon() const override { return true; }
+  void wait_host_queue(void* host_queue) override {
+    current();
+    auto host_stream = static_cast<CUstream>(host_queue);
+    if (host_stream == stream_) return;
+    if (host_stream && interop_event_ && api().EventRecord && api().StreamWaitEvent) {
+      check(api().EventRecord(interop_event_, host_stream), "host stream record");
+      check(api().StreamWaitEvent(stream_, interop_event_, 0), "engine stream wait");
+    } else {
+      check(api().StreamSynchronize(host_stream), "wait host stream");
+    }
+  }
+  void signal_host_queue(void* host_queue) override {
+    current();
+    auto host_stream = static_cast<CUstream>(host_queue);
+    if (host_stream && host_stream != stream_ && interop_event_ && api().EventRecord && api().StreamWaitEvent) {
+      check(api().EventRecord(interop_event_, stream_), "engine stream record");
+      check(api().StreamWaitEvent(host_stream, interop_event_, 0), "host stream wait");
+    }
+    check(api().StreamSynchronize(stream_), "signal host synchronize");
+    upload_pending_ = false;
+  }
 
   void upload(const Buffer& dst, const void* src, size_t bytes, size_t offset) override {
     if (!bytes) return;
     current();
-    // Pageable source: the driver stages the copy before returning, and the
-    // stream orders it after earlier readers of a recycled destination.
+    // Large uploads stage through reusable pinned host memory so PCIe DMA runs
+    // asynchronously at full speed without stalling the stream.
+    if (bytes >= 65536 && upload_event_) {
+      if (upload_pending_) {
+        check(api().EventSynchronize(upload_event_), "upload stage sync");
+        upload_pending_ = false;
+      }
+      if (ensure_pinned(upload_pinned_, upload_pinned_bytes_, bytes)) {
+        copy_pool().copy(upload_pinned_, src, bytes);
+        check(api().MemcpyHtoDAsync(ptr(dst) + offset, upload_pinned_, bytes, stream_), "upload");
+        check(api().EventRecord(upload_event_, stream_), "upload event");
+        upload_pending_ = true;
+        return;
+      }
+    }
     check(api().MemcpyHtoDAsync(ptr(dst) + offset, src, bytes, stream_), "upload");
   }
 
   void download(void* dst, const Buffer& src, size_t bytes, size_t offset) override {
     if (!bytes) return;
     current();
+    if (bytes >= 65536 && api().MemHostAlloc && api().MemFreeHost &&
+        ensure_pinned(download_pinned_, download_pinned_bytes_, bytes)) {
+      check(api().MemcpyDtoHAsync(download_pinned_, ptr(src) + offset, bytes, stream_), "download");
+      check(api().StreamSynchronize(stream_), "download");
+      upload_pending_ = false;
+      copy_pool().copy(dst, download_pinned_, bytes);
+      return;
+    }
     check(api().MemcpyDtoHAsync(dst, ptr(src) + offset, bytes, stream_), "download");
     check(api().StreamSynchronize(stream_), "download");
+    upload_pending_ = false;
   }
 
   void fill(const Buffer& dst, uint8_t value, size_t bytes, size_t offset) override {
@@ -209,6 +370,7 @@ class CudaDevice final : public Device {
   void synchronize() override {
     current();
     check(api().StreamSynchronize(stream_), "synchronize");
+    upload_pending_ = false;
   }
 
  protected:
@@ -237,11 +399,36 @@ class CudaDevice final : public Device {
  private:
   static CUdeviceptr ptr(const Buffer& b) { return static_cast<CUdeviceptr>(reinterpret_cast<uintptr_t>(b.native())); }
   void current() { api().CtxSetCurrent(context_); }
+  bool ensure_pinned(void*& ptr_ref, size_t& cap, size_t bytes) {
+    if (cap >= bytes && ptr_ref) return true;
+    const Api& cu = api();
+    if (!cu.MemHostAlloc || !cu.MemFreeHost) return false;
+    if (ptr_ref) {
+      cu.MemFreeHost(ptr_ref);
+      ptr_ref = nullptr;
+      cap = 0;
+    }
+    const size_t alloc_bytes = (bytes + 65535u) & ~size_t(65535u);
+    if (cu.MemHostAlloc(&ptr_ref, alloc_bytes, CU_MEMHOSTALLOC_PORTABLE) != 0) {
+      ptr_ref = nullptr;
+      cap = 0;
+      return false;
+    }
+    cap = alloc_bytes;
+    return true;
+  }
 
   CUdevice device_ = 0;
   CUcontext context_ = nullptr;
   CUstream stream_ = nullptr;
   CUmodule module_ = nullptr;
+  CUevent upload_event_ = nullptr;
+  CUevent interop_event_ = nullptr;
+  void* upload_pinned_ = nullptr;
+  size_t upload_pinned_bytes_ = 0;
+  void* download_pinned_ = nullptr;
+  size_t download_pinned_bytes_ = 0;
+  bool upload_pending_ = false;
   std::string name_;
 };
 

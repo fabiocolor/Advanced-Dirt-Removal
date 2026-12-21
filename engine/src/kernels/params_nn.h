@@ -19,7 +19,19 @@ typedef struct {
 } NnHeadParams;
 
 typedef struct {
-  int hi, wi, low_channels, skip_channels;
+  int batch, hi, wi, low_channels, skip_channels;
 } NnUpParams;
+
+typedef struct {
+  int batch, w, h, tile;
+} FigueTileParams;
+
+typedef struct {
+  int w, h, row_floats, W, H;
+} NnRecEnlargeParams;
+
+typedef struct {
+  int batch, W, H, crop;
+} NnRecCropParams;
 
 #endif

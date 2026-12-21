@@ -43,9 +43,8 @@ KERNEL void prepare_float(GLOBAL const float* rgb, GLOBAL float* features, GLOBA
   for (int c = 0; c < 3; ++c) {
     features[c * n + i] = adr_feature(r, g, b, c);
     planes[i * 3 + c] = q[c];
-    packed[i * 4 + c] = q[c];
   }
-  packed[i * 4 + 3] = q[0];
+  ((GLOBAL uint*)packed)[i] = (uint)q[0] | ((uint)q[1] << 8) | ((uint)q[2] << 16) | ((uint)q[0] << 24);
   if (p.rgb_mode && p.hdr) {
     rgb_planes[i * 3 + 0] = hdr_bytes[adr_hdr_index(r)];
     rgb_planes[i * 3 + 1] = hdr_bytes[adr_hdr_index(g)];
@@ -54,6 +53,78 @@ KERNEL void prepare_float(GLOBAL const float* rgb, GLOBAL float* features, GLOBA
     rgb_planes[i * 3 + 0] = adr_quantize(r, 0);
     rgb_planes[i * 3 + 1] = adr_quantize(g, 0);
     rgb_planes[i * 3 + 2] = adr_quantize(b, 0);
+  }
+}
+
+/* Coalesced 16x16 LOCAL-tiled prepare_float: 1 pixel/thread, unit-stride
+ * coalesced reads of interleaved RGB and coalesced writes of features, packed,
+ * and byte planes (32-bit packed uint stores when w % 4 == 0). */
+KERNEL void prepare_float_4(GLOBAL const float* rgb, GLOBAL float* features, GLOBAL uchar* planes,
+                            GLOBAL uchar* packed, GLOBAL uchar* rgb_planes, GLOBAL const int* hdr_table,
+                            GLOBAL const uchar* hdr_bytes, PARAMS(PrepareParams) KARGS) {
+  LOCAL float s_rgb[16 * 48];
+  LOCAL uchar s_q[16 * 48];
+  LOCAL uchar s_rq[16 * 48];
+  const int lx = LID_X, ly = LID_Y;
+  const int gx0 = GROUP_X * 16, gy0 = GROUP_Y * 16;
+  const int x = gx0 + lx, y = gy0 + ly;
+  const int cols = adr_mini(16, p.w - gx0);
+  const int nb = cols * 3;
+  if (y < p.h) {
+    const int sy = p.flip ? p.h - 1 - y : y;
+    GLOBAL const float* row = rgb + sy * p.in_stride + gx0 * 3;
+    const int base = ly * 48;
+    for (int j = lx; j < nb; j += 16) s_rgb[base + j] = row[j];
+  }
+  BARRIER;
+  if (x < p.w && y < p.h) {
+    const int bo = ly * 48 + lx * 3;
+    const float r = s_rgb[bo + 0], g = s_rgb[bo + 1], b = s_rgb[bo + 2];
+    const float cr = adr_clampf(r, 0.0f, 1.0f), cg = adr_clampf(g, 0.0f, 1.0f), cb = adr_clampf(b, 0.0f, 1.0f);
+    uchar q0, q1, q2;
+    if (p.hdr) {
+      const int mr = hdr_table[adr_hdr_index(r)], mg = hdr_table[adr_hdr_index(g)], mb = hdr_table[adr_hdr_index(b)];
+      q0 = (uchar)adr_clampi((mr * 2449 + mg * 4809 + mb * 934 + 16384) >> 15, 0, 255);
+      q1 = (uchar)adr_clampi((mr * -1384 + mg * -2712 + mb * 4096 + 16384 + 4194304) >> 15, 0, 255);
+      q2 = (uchar)adr_clampi((mr * 4096 + mg * -3432 + mb * -664 + 16384 + 4194304) >> 15, 0, 255);
+    } else {
+      q0 = adr_quantize(adr_feature(cr, cg, cb, 0), 0);
+      q1 = adr_quantize(adr_feature(cr, cg, cb, 1), 1);
+      q2 = adr_quantize(adr_feature(cr, cg, cb, 2), 1);
+    }
+    const int i = y * p.w + x, n = p.h * p.w;
+    features[i] = adr_feature(r, g, b, 0);
+    features[n + i] = adr_feature(r, g, b, 1);
+    features[2 * n + i] = adr_feature(r, g, b, 2);
+    ((GLOBAL uint*)packed)[i] = (uint)q0 | ((uint)q1 << 8) | ((uint)q2 << 16) | ((uint)q0 << 24);
+    s_q[bo + 0] = q0;
+    s_q[bo + 1] = q1;
+    s_q[bo + 2] = q2;
+    if (p.rgb_mode) {
+      if (p.hdr) {
+        s_rq[bo + 0] = hdr_bytes[adr_hdr_index(r)];
+        s_rq[bo + 1] = hdr_bytes[adr_hdr_index(g)];
+        s_rq[bo + 2] = hdr_bytes[adr_hdr_index(b)];
+      } else {
+        s_rq[bo + 0] = adr_quantize(r, 0);
+        s_rq[bo + 1] = adr_quantize(g, 0);
+        s_rq[bo + 2] = adr_quantize(b, 0);
+      }
+    }
+  }
+  BARRIER;
+  if (y < p.h) {
+    const int byte_off = (y * p.w + gx0) * 3;
+    const int nw = nb >> 2;
+    if (lx < nw) {
+      const int bo = ly * 48 + lx * 4;
+      ((GLOBAL uint*)(planes + byte_off))[lx] =
+          (uint)s_q[bo] | ((uint)s_q[bo + 1] << 8) | ((uint)s_q[bo + 2] << 16) | ((uint)s_q[bo + 3] << 24);
+      if (p.rgb_mode) {
+        ((GLOBAL uint*)(rgb_planes + byte_off))[lx] =
+            (uint)s_rq[bo] | ((uint)s_rq[bo + 1] << 8) | ((uint)s_rq[bo + 2] << 16) | ((uint)s_rq[bo + 3] << 24);
+      }
+    }
   }
 }
 
@@ -69,16 +140,41 @@ DEVICE_FN int adr_reduce_weight(int mode, int k) {
 }
 
 /* Horizontal half of reduce_analysis_plane on packed (H,W,4) input: output
- * (H,OW,3) bytes, one thread per output sample and channel. */
-KERNEL void reduce_packed_h(GLOBAL const uchar* src, GLOBAL uchar* dst, PARAMS(ReduceParams) KARGS) {
-  const int x = GID_X, y = GID_Y, c = GID_Z;
-  if (x >= p.ow || y >= p.h || c >= 3) return;
-  int total = 0;
-  for (int k = 0; k < 8; ++k) {
-    const int wgt = adr_reduce_weight(p.mode, k);
-    if (wgt) total += (int)src[(y * p.w + adr_clampi(2 * x + k - 3, 0, p.w - 1)) * 4 + c] * wgt;
+ * (H,OW,3) bytes, one thread per output pixel reading each packed uint once. */
+KERNEL void reduce_packed_h(GLOBAL const uint* src, GLOBAL uchar* dst, PARAMS(ReduceParams) KARGS) {
+  const int x = GID_X, y = GID_Y;
+  if (x >= p.ow || y >= p.h) return;
+  GLOBAL const uint* row = src + y * p.w;
+  int t0 = 0, t1 = 0, t2 = 0;
+  if (p.mode == 0) {
+    const uint a = row[adr_clampi(2 * x, 0, p.w - 1)];
+    const uint b = row[adr_clampi(2 * x + 1, 0, p.w - 1)];
+    t0 = ((int)(a & 255u) + (int)(b & 255u)) * 64;
+    t1 = ((int)((a >> 8) & 255u) + (int)((b >> 8) & 255u)) * 64;
+    t2 = ((int)((a >> 16) & 255u) + (int)((b >> 16) & 255u)) * 64;
+  } else if (p.mode == 1) {
+    const int w1[6] = {2, 17, 45, 45, 17, 2};
+    for (int k = 0; k < 6; ++k) {
+      const uint px = row[adr_clampi(2 * x + k - 2, 0, p.w - 1)];
+      const int wgt = w1[k];
+      t0 += (int)(px & 255u) * wgt;
+      t1 += (int)((px >> 8) & 255u) * wgt;
+      t2 += (int)((px >> 16) & 255u) * wgt;
+    }
+  } else {
+    const int w2[8] = {6, 12, 20, 26, 26, 20, 12, 6};
+    for (int k = 0; k < 8; ++k) {
+      const uint px = row[adr_clampi(2 * x + k - 3, 0, p.w - 1)];
+      const int wgt = w2[k];
+      t0 += (int)(px & 255u) * wgt;
+      t1 += (int)((px >> 8) & 255u) * wgt;
+      t2 += (int)((px >> 16) & 255u) * wgt;
+    }
   }
-  dst[(y * p.ow + x) * 3 + c] = (uchar)((total + 64) >> 7);
+  const int o = (y * p.ow + x) * 3;
+  dst[o + 0] = (uchar)((t0 + 64) >> 7);
+  dst[o + 1] = (uchar)((t1 + 64) >> 7);
+  dst[o + 2] = (uchar)((t2 + 64) >> 7);
 }
 
 /* Vertical half: (H,OW,3) -> packed (OH,OW,4) with Y duplicated last. */
@@ -118,10 +214,501 @@ KERNEL void double_v(GLOBAL const uchar* src, GLOBAL uchar* dst, PARAMS(DoublePa
   dst[(2 * y + 1) * p.w + x] = (uchar)adr_clampi((p.side * (a + d) + p.center * (b + c) + 8) >> 4, 0, 255);
 }
 
-/* Device-side fill used by the OpenCL backend (some runtimes ignore
- * clEnqueueFillBuffer). n counts 32-bit words starting at word offset. */
+/* Fused 2D packed 2x reduction: (H,W,4) -> (OH,OW,4) via LOCAL shared memory.
+ * 16x8 workgroup covers 16x8 output pixels (38x22 source tile, 22x16 horizontal
+ * intermediate). Exact match to reduce_packed_h + reduce_packed_v. */
+KERNEL void reduce_packed_2x(GLOBAL const uint* src, GLOBAL uint* dst, PARAMS(ReduceParams) KARGS) {
+  LOCAL uint s_in[22 * 38];
+  LOCAL uchar s_h[22 * 16 * 3];
+  const int lx = LID_X, ly = LID_Y, lid = ly * 16 + lx;
+  const int ox0 = GROUP_X * 16, oy0 = GROUP_Y * 8;
+  const int sx_base = 2 * ox0 - 3, sy_base = 2 * oy0 - 3;
+  for (int k = lid; k < 22 * 38; k += 128) {
+    const int r = k / 38, col = k - r * 38;
+    const int sy = adr_clampi(sy_base + r, 0, p.h - 1);
+    const int sx = adr_clampi(sx_base + col, 0, p.w - 1);
+    s_in[k] = src[sy * p.w + sx];
+  }
+  BARRIER;
+  for (int k = lid; k < 22 * 16; k += 128) {
+    const int r = k / 16, ox = k - r * 16;
+    const int row = r * 38;
+    int t0 = 0, t1 = 0, t2 = 0;
+    if (p.mode == 0) {
+      const uint a = s_in[row + 2 * ox + 3];
+      const uint b = s_in[row + 2 * ox + 4];
+      t0 = ((int)(a & 255u) + (int)(b & 255u)) * 64;
+      t1 = ((int)((a >> 8) & 255u) + (int)((b >> 8) & 255u)) * 64;
+      t2 = ((int)((a >> 16) & 255u) + (int)((b >> 16) & 255u)) * 64;
+    } else if (p.mode == 1) {
+      const int w1[6] = {2, 17, 45, 45, 17, 2};
+      for (int j = 0; j < 6; ++j) {
+        const uint px = s_in[row + 2 * ox + j + 1];
+        const int wgt = w1[j];
+        t0 += (int)(px & 255u) * wgt;
+        t1 += (int)((px >> 8) & 255u) * wgt;
+        t2 += (int)((px >> 16) & 255u) * wgt;
+      }
+    } else {
+      const int w2[8] = {6, 12, 20, 26, 26, 20, 12, 6};
+      for (int j = 0; j < 8; ++j) {
+        const uint px = s_in[row + 2 * ox + j];
+        const int wgt = w2[j];
+        t0 += (int)(px & 255u) * wgt;
+        t1 += (int)((px >> 8) & 255u) * wgt;
+        t2 += (int)((px >> 16) & 255u) * wgt;
+      }
+    }
+    const int o = k * 3;
+    s_h[o + 0] = (uchar)((t0 + 64) >> 7);
+    s_h[o + 1] = (uchar)((t1 + 64) >> 7);
+    s_h[o + 2] = (uchar)((t2 + 64) >> 7);
+  }
+  BARRIER;
+  const int ox = ox0 + lx, oy = oy0 + ly;
+  if (ox >= p.ow || oy >= p.oh) return;
+  int v0 = 0, v1 = 0, v2 = 0;
+  if (p.mode == 0) {
+    const int o0 = ((2 * ly + 3) * 16 + lx) * 3;
+    const int o1 = ((2 * ly + 4) * 16 + lx) * 3;
+    v0 = ((int)s_h[o0 + 0] + (int)s_h[o1 + 0]) * 64;
+    v1 = ((int)s_h[o0 + 1] + (int)s_h[o1 + 1]) * 64;
+    v2 = ((int)s_h[o0 + 2] + (int)s_h[o1 + 2]) * 64;
+  } else if (p.mode == 1) {
+    const int w1[6] = {2, 17, 45, 45, 17, 2};
+    for (int j = 0; j < 6; ++j) {
+      const int o = ((2 * ly + j + 1) * 16 + lx) * 3;
+      const int wgt = w1[j];
+      v0 += (int)s_h[o + 0] * wgt;
+      v1 += (int)s_h[o + 1] * wgt;
+      v2 += (int)s_h[o + 2] * wgt;
+    }
+  } else {
+    const int w2[8] = {6, 12, 20, 26, 26, 20, 12, 6};
+    for (int j = 0; j < 8; ++j) {
+      const int o = ((2 * ly + j) * 16 + lx) * 3;
+      const int wgt = w2[j];
+      v0 += (int)s_h[o + 0] * wgt;
+      v1 += (int)s_h[o + 1] * wgt;
+      v2 += (int)s_h[o + 2] * wgt;
+    }
+  }
+  const uint c0 = (uint)((v0 + 64) >> 7);
+  const uint c1 = (uint)((v1 + 64) >> 7);
+  const uint c2 = (uint)((v2 + 64) >> 7);
+  dst[oy * p.ow + ox] = c0 | (c1 << 8) | (c2 << 16) | (c0 << 24);
+}
+
+/* Fused 2D luma 2x upsample: packed (H,W,4) -> half_luma (2H,2W) via LOCAL tile.
+ * 16x16 workgroup covers 16x16 source pixels -> 32x32 output pixels.
+ * Exact match to double_h + double_v without the 4 MB intermediate buffer. */
+KERNEL void double_2x(GLOBAL const uint* packed, GLOBAL uchar* dst, PARAMS(DoubleParams) KARGS) {
+  LOCAL uchar s_in[19 * 19];
+  LOCAL uchar s_mid[19 * 32];
+  const int lx = LID_X, ly = LID_Y, lid = ly * 16 + lx;
+  const int gx0 = GROUP_X * 16, gy0 = GROUP_Y * 16;
+  for (int k = lid; k < 19 * 19; k += 256) {
+    const int r = k / 19, col = k - r * 19;
+    const int sy = adr_clampi(gy0 + r - 1, 0, p.h - 1);
+    const int sx = adr_clampi(gx0 + col - 1, 0, p.w - 1);
+    s_in[k] = (uchar)(packed[sy * p.w + sx] & 255u);
+  }
+  BARRIER;
+  for (int k = lid; k < 19 * 16; k += 256) {
+    const int r = k / 16, col = k - r * 16;
+    const int base = r * 19 + col;
+    const int a = (int)s_in[base], b = (int)s_in[base + 1], c = (int)s_in[base + 2], d = (int)s_in[base + 3];
+    s_mid[r * 32 + 2 * col] = (uchar)b;
+    s_mid[r * 32 + 2 * col + 1] = (uchar)adr_clampi((p.side * (a + d) + p.center * (b + c) + 8) >> 4, 0, 255);
+  }
+  BARRIER;
+  const int x = gx0 + lx, y = gy0 + ly;
+  if (x >= p.w || y >= p.h) return;
+  const int dw = 2 * p.w;
+  const int r0 = 2 * y * dw + 2 * x;
+  const int r1 = (2 * y + 1) * dw + 2 * x;
+  for (int sub = 0; sub < 2; ++sub) {
+    const int col = 2 * lx + sub;
+    const int a = (int)s_mid[ly * 32 + col];
+    const int b = (int)s_mid[(ly + 1) * 32 + col];
+    const int c = (int)s_mid[(ly + 2) * 32 + col];
+    const int d = (int)s_mid[(ly + 3) * 32 + col];
+    dst[r0 + sub] = (uchar)b;
+    dst[r1 + sub] = (uchar)adr_clampi((p.side * (a + d) + p.center * (b + c) + 8) >> 4, 0, 255);
+  }
+}
+
+/* Device-side fill used by OpenCL and Metal (keeps compute encoder unbroken). */
 KERNEL void adr_fill_words(GLOBAL uint* dst, PARAMS(FillParams) KARGS) {
   const int i = GID_X;
   if (i >= p.n) return;
   dst[p.offset + i] = p.value;
+}
+
+/* Device-side word copy (keeps Metal compute encoder unbroken across copies). */
+KERNEL void adr_copy_words(GLOBAL uint* dst, GLOBAL const uint* src, PARAMS(CopyParams) KARGS) {
+  const int i = GID_X;
+  if (i >= p.n) return;
+  dst[p.dst_offset + i] = src[p.src_offset + i];
+}
+
+DEVICE_FN uint adr_host_fmix32(uint h) {
+  h ^= h >> 16;
+  h *= 0x85ebca6bu;
+  h ^= h >> 13;
+  h *= 0xc2b2ae35u;
+  h ^= h >> 16;
+  return h;
+}
+
+/* Grid-stride (256 groups x 256 threads) host bottom-up float RGB/RGBA ->
+ * top-down packed float RGB unpack + finite/min/max/alphaOne/10-bit Cineon
+ * check + order-independent 64-bit dual-sum fingerprint matching CPU.
+ * Writes 6 uints per workgroup (6 KB total) to stats[]. */
+KERNEL void host_unpack_f32(GLOBAL const float* src, GLOBAL float* dst, GLOBAL const uint* cineon_in_bits,
+                            GLOBAL uint* stats, PARAMS(HostUnpackParams) KARGS) {
+  LOCAL uint s_lo[256];
+  LOCAL uint s_hi[256];
+  LOCAL uint s_fl[256];
+  LOCAL float s_mn[256];
+  LOCAL float s_mx[256];
+  LOCAL uint s_hp[256];
+  const int lid = LID_X;
+  const int total = p.h * p.w;
+  uint sum_lo = 0u, sum_hi = 0u;
+  uint ok = 1u;
+  uint alpha_one = (p.channels == 4) ? 1u : 0u;
+  uint all_10bit = p.check_cineon ? 1u : 0u;
+  uint has_px = 0u;
+  float mn = 3.402823466e+38f;
+  float mx = -3.402823466e+38f;
+  for (int idx = GID_X; idx < total; idx += 65536) {
+    const int y = idx / p.w;
+    const int x = idx - y * p.w;
+    const int sy = p.h - 1 - y;
+    const int so = sy * p.src_stride_floats + x * p.channels;
+    const float r = src[so + 0];
+    const float g = src[so + 1];
+    const float b = src[so + 2];
+    if (p.write_dst) {
+      const int doff = idx * 3;
+      dst[doff + 0] = r;
+      dst[doff + 1] = g;
+      dst[doff + 2] = b;
+    }
+    const uint rb = (uint)adr_as_int(r);
+    const uint gb = (uint)adr_as_int(g);
+    const uint bb = (uint)adr_as_int(b);
+    ok &= ((rb & 0x7f800000u) != 0x7f800000u) ? 1u : 0u;
+    ok &= ((gb & 0x7f800000u) != 0x7f800000u) ? 1u : 0u;
+    ok &= ((bb & 0x7f800000u) != 0x7f800000u) ? 1u : 0u;
+    if (alpha_one) {
+      const uint ab = (uint)adr_as_int(src[so + 3]);
+      if (ab != 0x3f800000u) alpha_one = 0u;
+    }
+    if (all_10bit) {
+      if (r >= 0.0f && r <= 1.0f && g >= 0.0f && g <= 1.0f && b >= 0.0f && b <= 1.0f) {
+        const int ir = (int)(r * 1023.0f + 0.5f);
+        const int ig = (int)(g * 1023.0f + 0.5f);
+        const int ib = (int)(b * 1023.0f + 0.5f);
+        if (rb != cineon_in_bits[ir] || gb != cineon_in_bits[ig] || bb != cineon_in_bits[ib]) all_10bit = 0u;
+      } else {
+        all_10bit = 0u;
+      }
+    }
+    if (r < mn) mn = r;
+    if (g < mn) mn = g;
+    if (b < mn) mn = b;
+    if (r > mx) mx = r;
+    if (g > mx) mx = g;
+    if (b > mx) mx = b;
+    const uint up = (uint)idx;
+    sum_lo += adr_host_fmix32(rb ^ (gb * 0x9e3779b1u) ^ (up * 0x85ebca77u));
+    sum_hi += adr_host_fmix32(bb ^ (rb * 0xc2b2ae3du) ^ ((up + 1u) * 0x27d4eb2fu));
+    has_px = 1u;
+  }
+  s_lo[lid] = sum_lo;
+  s_hi[lid] = sum_hi;
+  s_fl[lid] = ok | (alpha_one << 1) | (all_10bit << 2);
+  s_mn[lid] = mn;
+  s_mx[lid] = mx;
+  s_hp[lid] = has_px;
+  BARRIER;
+  for (int stride = 128; stride > 0; stride >>= 1) {
+    if (lid < stride) {
+      s_lo[lid] += s_lo[lid + stride];
+      s_hi[lid] += s_hi[lid + stride];
+      s_fl[lid] &= s_fl[lid + stride];
+      if (s_hp[lid + stride]) {
+        if (!s_hp[lid] || s_mn[lid + stride] < s_mn[lid]) s_mn[lid] = s_mn[lid + stride];
+        if (!s_hp[lid] || s_mx[lid + stride] > s_mx[lid]) s_mx[lid] = s_mx[lid + stride];
+        s_hp[lid] = 1u;
+      }
+    }
+    BARRIER;
+  }
+  if (lid == 0) {
+    const int base = GROUP_X * 6;
+    stats[base + 0] = s_lo[0];
+    stats[base + 1] = s_hi[0];
+    stats[base + 2] = s_fl[0];
+    stats[base + 3] = (uint)adr_as_int(s_mn[0]);
+    stats[base + 4] = (uint)adr_as_int(s_mx[0]);
+    stats[base + 5] = s_hp[0];
+  }
+}
+
+/* Exact Cineon log -> linear on GPU: 10-bit LUT when all_10bit == 1, or
+ * exact IEEE 754 FP64 pow(10.0, ...) for arbitrary float inputs on CUDA. */
+KERNEL void host_cineon_lut_f32(GLOBAL const float* src, GLOBAL float* dst, GLOBAL const float* lut_lin,
+                                PARAMS(HostCineonParams) KARGS) {
+  const int i = GID_X;
+  if (i >= p.n) return;
+  const float v = src[i];
+  if (p.all_10bit) {
+    const int idx = (int)(v * 1023.0f + 0.5f);
+    dst[i] = lut_lin[idx];
+  } else {
+#if defined(ADR_CUDA)
+    const double c_off = 0.0107977516232771;  /* pow(10.0, (95.0 - 685.0) * 0.002 / 0.6) */
+    const double c_gain = 1.0 / (1.0 - c_off);
+    dst[i] = (float)(c_gain * pow(10.0, ((double)v * 1023.0 - 685.0) * 0.002 / 0.6) - (c_gain - 1.0));
+#else
+    const int idx = adr_clampi((int)(v * 1023.0f + 0.5f), 0, 1023);
+    dst[i] = lut_lin[idx];
+#endif
+  }
+}
+
+/* Grid-stride (256 groups x 256 threads) finite validation on repaired float RGB
+ * before writing any output pixels to the host buffer (1 KB summary). */
+KERNEL void host_validate_f32(GLOBAL const float* src, GLOBAL uint* ok_out, PARAMS(HostValidateParams) KARGS) {
+  LOCAL uint s_ok[256];
+  const int lid = LID_X;
+  uint ok = 1u;
+  for (int i = GID_X; i < p.n; i += 65536) {
+    const uint bits = (uint)adr_as_int(src[i]);
+    if ((bits & 0x7f800000u) == 0x7f800000u) ok = 0u;
+  }
+  s_ok[lid] = ok;
+  BARRIER;
+  for (int stride = 128; stride > 0; stride >>= 1) {
+    if (lid < stride) s_ok[lid] &= s_ok[lid + stride];
+    BARRIER;
+  }
+  if (lid == 0) ok_out[GROUP_X] = s_ok[0];
+}
+
+/* Coalesced 2D top-down packed float RGB -> host bottom-up float RGB/RGBA output. */
+KERNEL void host_pack_f32(GLOBAL const float* rgb, GLOBAL const float* host_src, GLOBAL float* host_dst,
+                          PARAMS(HostPackParams) KARGS) {
+  const int x = GID_X, y = GID_Y;
+  if (x >= p.w || y >= p.h) return;
+  const int in_off = (y * p.w + x) * 3;
+  const int dy = p.h - 1 - y;
+  const int out_off = dy * p.dst_stride_floats + x * p.channels;
+  host_dst[out_off + 0] = rgb[in_off + 0];
+  host_dst[out_off + 1] = rgb[in_off + 1];
+  host_dst[out_off + 2] = rgb[in_off + 2];
+  if (p.channels == 4) {
+    host_dst[out_off + 3] = p.all_alpha_one ? 1.0f : host_src[dy * p.src_stride_floats + x * 4 + 3];
+  }
+}
+
+/* CUDA-exact FP64 Cineon delta + bottom-up host RGBA/RGB pack (10-bit LUT or arbitrary float).
+ * Untouched samples keep exact source_log bits; repaired samples apply exact FP64 linearToCineon. */
+KERNEL void host_cineon_delta_pack_f32(GLOBAL const float* cleaned_lin, GLOBAL const float* src_log,
+                                       GLOBAL const float* host_src, GLOBAL const float* lut_lin,
+                                       GLOBAL const float* lut_log, GLOBAL float* host_dst,
+                                       PARAMS(HostPackParams) KARGS) {
+  const int x = GID_X, y = GID_Y;
+  if (x >= p.w || y >= p.h) return;
+  const int in_off = (y * p.w + x) * 3;
+  const int dy = p.h - 1 - y;
+  const int out_off = dy * p.dst_stride_floats + x * p.channels;
+#if defined(ADR_CUDA)
+  const double c_off = 0.0107977516232771;  /* pow(10.0, (95.0 - 685.0) * 0.002 / 0.6) */
+  const double c_gain = 1.0 / (1.0 - c_off);
+#endif
+  for (int c = 0; c < 3; ++c) {
+    const float sv = src_log[in_off + c];
+    const float cl = cleaned_lin[in_off + c];
+    float ref;
+    int hit = -1;
+    if (p.all_10bit) {
+      hit = (int)(sv * 1023.0f + 0.5f);
+      ref = lut_lin[hit];
+    } else {
+#if defined(ADR_CUDA)
+      ref = (float)(c_gain * pow(10.0, ((double)sv * 1023.0 - 685.0) * 0.002 / 0.6) - (c_gain - 1.0));
+#else
+      ref = sv;
+#endif
+    }
+    float out_v = sv;
+    if (cl != ref) {
+#if defined(ADR_CUDA)
+      double lin_norm = ((double)cl + c_gain - 1.0) / c_gain;
+      if (lin_norm < 1e-10) lin_norm = 1e-10;
+      const float log_c = (float)((685.0 + log10(lin_norm) * 0.6 / 0.002) / 1023.0);
+      float log_ref;
+      if (hit >= 0) {
+        log_ref = lut_log[hit];
+      } else {
+        double ref_norm = ((double)ref + c_gain - 1.0) / c_gain;
+        if (ref_norm < 1e-10) ref_norm = 1e-10;
+        log_ref = (float)((685.0 + log10(ref_norm) * 0.6 / 0.002) / 1023.0);
+      }
+      out_v = sv + (log_c - log_ref);
+#else
+      out_v = sv;
+#endif
+    }
+    host_dst[out_off + c] = out_v;
+  }
+  if (p.channels == 4) {
+    host_dst[out_off + 3] = p.all_alpha_one ? 1.0f : host_src[dy * p.src_stride_floats + x * 4 + 3];
+  }
+}
+
+/* Coalesced 2D GPU-to-GPU host image passthrough copy (for untouched Spanish frames). */
+KERNEL void host_copy_f32(GLOBAL const float* host_src, GLOBAL float* host_dst, PARAMS(HostPackParams) KARGS) {
+  const int x = GID_X, y = GID_Y;
+  if (x >= p.w || y >= p.h) return;
+  const int so = y * p.src_stride_floats + x * p.channels;
+  const int doff = y * p.dst_stride_floats + x * p.channels;
+  for (int c = 0; c < p.channels; ++c) host_dst[doff + c] = host_src[so + c];
+}
+
+/* Coalesced 2D GPU finishing + bottom-up host RGBA/RGB pack:
+ * Optional Cineon delta, auto-recovery matte thresholding, paint compositing,
+ * and checking views (0..7) directly into host GPU output with zero PCIe image transfers. */
+KERNEL void host_finish_pack_f32(GLOBAL const float* cleaned_lin, GLOBAL const float* src_rgb,
+                                 GLOBAL const float* host_src, GLOBAL const float* lut_lin,
+                                 GLOBAL const float* lut_log, GLOBAL const uchar* prob_u8,
+                                 GLOBAL const float* paint_val, GLOBAL const float* paint_touched,
+                                 GLOBAL float* host_dst, PARAMS(HostFinishParams) KARGS) {
+  const int x = GID_X, y = GID_Y;
+  if (x >= p.w || y >= p.h) return;
+  const int pix = y * p.w + x;
+  const int in_off = pix * 3;
+  const int dy = p.h - 1 - y;
+  const int out_off = dy * p.dst_stride_floats + x * p.channels;
+  float sv[3];
+  float rep[3];
+#if defined(ADR_CUDA)
+  const double c_off = 0.0107977516232771;
+  const double c_gain = 1.0 / (1.0 - c_off);
+#endif
+  for (int c = 0; c < 3; ++c) {
+    sv[c] = src_rgb[in_off + c];
+    const float cl = cleaned_lin[in_off + c];
+    if (!p.cineon_delta) {
+      rep[c] = cl;
+    } else {
+      float ref;
+      int hit = -1;
+      if (p.all_10bit) {
+        hit = (int)(sv[c] * 1023.0f + 0.5f);
+        ref = lut_lin[hit];
+      } else {
+#if defined(ADR_CUDA)
+        ref = (float)(c_gain * pow(10.0, ((double)sv[c] * 1023.0 - 685.0) * 0.002 / 0.6) - (c_gain - 1.0));
+#else
+        ref = sv[c];
+#endif
+      }
+      float out_v = sv[c];
+      if (cl != ref) {
+#if defined(ADR_CUDA)
+        double lin_norm = ((double)cl + c_gain - 1.0) / c_gain;
+        if (lin_norm < 1e-10) lin_norm = 1e-10;
+        const float log_c = (float)((685.0 + log10(lin_norm) * 0.6 / 0.002) / 1023.0);
+        float log_ref;
+        if (hit >= 0) {
+          log_ref = lut_log[hit];
+        } else {
+          double ref_norm = ((double)ref + c_gain - 1.0) / c_gain;
+          if (ref_norm < 1e-10) ref_norm = 1e-10;
+          log_ref = (float)((685.0 + log10(ref_norm) * 0.6 / 0.002) / 1023.0);
+        }
+        out_v = sv[c] + (log_c - log_ref);
+#else
+        out_v = sv[c];
+#endif
+      }
+      rep[c] = out_v;
+    }
+  }
+  const float A = (p.auto_on && (int)prob_u8[pix] >= p.prob_cut) ? 1.0f : 0.0f;
+  const float P = p.painted ? paint_val[pix] : 0.0f;
+  const float T = p.painted ? paint_touched[pix] : 0.0f;
+  float gate;
+  if (p.mask_mode == 0) gate = 1.0f - A;
+  else if (p.mask_mode == 1) gate = 1.0f - (p.auto_on ? A * (1.0f - T) + P : P);
+  else gate = P;
+  if (!p.frame_ok) gate = 0.0f;
+  const float g = adr_clampf(gate * p.amount, 0.0f, 1.0f);
+  float res[3];
+  for (int c = 0; c < 3; ++c) {
+    res[c] = g <= 0.0f ? sv[c] : (g >= 1.0f ? rep[c] : sv[c] + (rep[c] - sv[c]) * g);
+  }
+  float o0, o1, o2;
+  if (p.view == 0) {
+    o0 = res[0];
+    o1 = res[1];
+    o2 = res[2];
+  } else if (p.view == 1) {
+    o0 = sv[0];
+    o1 = sv[1];
+    o2 = sv[2];
+  } else if (p.view == 2) {
+    const int left = x < p.wipe_x;
+    o0 = left ? sv[0] : res[0];
+    o1 = left ? sv[1] : res[1];
+    o2 = left ? sv[2] : res[2];
+  } else if (p.view == 3) {
+    o0 = adr_fabs(res[0] - sv[0]) * p.gain;
+    o1 = adr_fabs(res[1] - sv[1]) * p.gain;
+    o2 = adr_fabs(res[2] - sv[2]) * p.gain;
+  } else if (p.view == 4) {
+    const float d0 = adr_fabs(res[0] - sv[0]);
+    const float d1 = adr_fabs(res[1] - sv[1]);
+    const float d2 = adr_fabs(res[2] - sv[2]);
+    const float d01 = d0 > d1 ? d0 : d1;
+    const float d = d01 > d2 ? d01 : d2;
+    const float sc = d * p.red_intensity;
+    const float changed = sc < 1.0f ? sc : 1.0f;
+    const float red = d > p.thr ? changed : 0.0f;
+    const float op = red * p.red_opacity;
+    const float lum = (0.2126f * sv[0] + 0.7152f * sv[1] + 0.0722f * sv[2]) * p.gray;
+    o0 = lum * (1.0f - op) + op;
+    o1 = lum * (1.0f - op);
+    o2 = lum * (1.0f - op);
+  } else if (p.view == 5) {
+    o0 = g;
+    o1 = g;
+    o2 = g;
+  } else if (p.view == 6) {
+    const float d0 = adr_fabs(res[0] - sv[0]);
+    const float d1 = adr_fabs(res[1] - sv[1]);
+    const float d2 = adr_fabs(res[2] - sv[2]);
+    const float d01 = d0 > d1 ? d0 : d1;
+    const float d = d01 > d2 ? d01 : d2;
+    const float sc = d * p.red_intensity;
+    const float chg = sc < 1.0f ? sc : 1.0f;
+    o0 = chg;
+    o1 = chg;
+    o2 = chg;
+  } else {
+    o0 = A;
+    o1 = A;
+    o2 = A;
+  }
+  host_dst[out_off + 0] = o0;
+  host_dst[out_off + 1] = o1;
+  host_dst[out_off + 2] = o2;
+  if (p.channels == 4) {
+    host_dst[out_off + 3] = p.all_alpha_one ? 1.0f : host_src[dy * p.src_stride_floats + x * 4 + 3];
+  }
 }

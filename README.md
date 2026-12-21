@@ -1,6 +1,6 @@
 # Advanced Dirt Removal
 
-[![Version](https://img.shields.io/badge/version-2.1.1-blue?style=flat-square)](https://github.com/fabiocolor/Advanced-Dirt-Removal/releases)
+[![Version](https://img.shields.io/badge/version-2.3.0-blue?style=flat-square)](https://github.com/fabiocolor/Advanced-Dirt-Removal/releases)
 [![Code licence](https://img.shields.io/badge/code-MIT-green?style=flat-square)](LICENSE)
 [![Weights licence](https://img.shields.io/badge/model%20weights-CC%20BY--NC%204.0-orange?style=flat-square)](WEIGHTS_LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey?style=flat-square)](#install)
@@ -9,9 +9,11 @@ Free, open-source OFX plugin that removes dust and dirt from film scans, for
 DaVinci Resolve, Nuke and other OFX hosts. Built for archives, educators and
 small restoration projects.
 
-![Advanced Dirt Removal 2.1 in DaVinci Resolve](assets/documentation/demo-2.1.gif)
+![Advanced Dirt Removal showcase](assets/documentation/demo-2.3.gif)
 
-[Full-quality MP4 (1080p60, 48 s)](assets/documentation/demo-2.1.mp4)
+[Full-quality MP4 (1080p60, 39 s)](assets/documentation/demo-2.3.mp4). The
+pictures are real engine output; the Resolve control panels and the terminal are
+redrawn so they stay readable.
 
 It looks for dirt, dust and sparkle that appear in a single frame and fills
 those spots from the neighbouring frames with motion compensation. It masks
@@ -32,15 +34,25 @@ One effect does everything:
 - **Paint in the viewer (Resolve):** paint where you want the original back,
   or where you want dust removed, directly in the effect's viewer. Other hosts
   use the Mask input.
-- **Auto recovery:** a small built-in model looks at every repaired spot and
-  gives back the ones that look like real picture detail. You can paint on top
+- **Detail guard (high frequency):** fast, opt-in GPU protection that checks
+  repaired spots against neighbouring frames and puts back real moving detail
+  (grain, edges, highlights) live during playback with no pre-calculation.
+- **Auto recovery (AI) & Dirt check:** a built-in recovery model gives back repaired
+  spots that look like real picture detail, while **Dirt check** keeps the
+  repair on one-frame dirt (blobs, hairs, fibres, specks). You can paint on top
   of its matte to add or remove areas.
-- **Spanish dirt removal:** manual frame-by-frame dust cleaning. Paint over a
-  speck and only that spot is repaired.
+- **Spanish dirt removal & Find dirt:** manual frame-by-frame dust cleaning,
+  plus **Find dirt** to propose editable soft-edged brushes for one frame or the
+  whole shot in Resolve.
+- **Repeated frames:** clean 16 or 18 fps film on a 24 fps timeline (or optical
+  holds) in one pass with byte-identical copies.
 - **Additional source:** paint a clip that was cleaned elsewhere back to its
   original.
 - **Views:** Restored, Red difference (every repair in red on a grey picture),
-  True difference and the auto-recovery matte.
+  True difference, Auto recovery matte, and **High frequency** for inspecting
+  fine detail and residual dirt.
+- **Command-line tool (`adr`):** standalone headless binary for macOS, Windows
+  and Linux with full plugin parity.
 
 ## What it does
 
@@ -74,11 +86,13 @@ repaired.
 
 Sources: [SOURCES.md](assets/documentation/SOURCES.md).
 
-> **New in 2.1.** Paint the original back or clean individual spots directly
-> in the viewer on the DaVinci Resolve Color and Edit pages. Use **Additional
-> source** to paint detail back into an already cleaned clip. 2.1.1 makes
-> stacked nodes and mid-shot scrubbing much faster and fixes **Cancel
-> calculation** when a node is bypassed or cached.
+> **What's new in 2.3.** **Detail guard (high frequency)** is a new option in
+> **Cleaning** that puts back real moving detail the cleaning removed, live on
+> the GPU with no calculation step. The Inspector is simpler, with four everyday
+> **Cleaning** controls and the expert options in **Advanced cleaning**.
+> Playback of a 2K Cineon log scan in DaVinci Resolve holds 24 fps on CUDA,
+> with Auto recovery on. **Calculate recovery** is up to 5 times faster and
+> **Find dirt (shot)** up to 3.6 times faster, with the same output.
 > [Changelog](CHANGELOG.md) · [What was tested](docs/TESTED.md)
 
 ## Install
@@ -147,13 +161,11 @@ on the left and the plugin controls on the right
 | Control group | Controls |
 | --- | --- |
 | Top | Input encoding, View |
+| Cleaning | Sensitivity, Motion guard, Detail guard (high frequency), Analyse |
+| Auto recovery (AI) | Method (Mode in other hosts), Auto recovery (AI), Dirt check, Confidence, Calculate recovery, Calculation, Matte folder |
+| Paint (Resolve) | Method (Recovery / Spanish dirt removal), Paint in viewer, Show strokes, Tool, Brush, Size, Softness, Undo paint, Redo paint, Strokes, Dirt brushes, Brush options, Source setup |
+| Advanced cleaning | Remove dark spots, Remove light spots, Repair amount, Blend repairs, Blend amount, Extra sensitivity, Analysis detail, Limit spot size, Largest spot, Shot changes, Shot-change guard, Flash guard, Extended-range input, Cleaning defaults (Resolve) |
 | Repeated frames | Repeated frames (Off / Every N frames / Detect), Copies per frame, First new frame, Copy tolerance |
-| Detection | Analyse, Remove dark spots, Remove light spots, Sensitivity, Extra sensitivity, Analysis detail, Limit spot size, Largest spot, Extended-range input |
-| Processing | Repair amount, Blend repairs, Blend amount |
-| Safeguards | Motion guard, Shot changes, Shot-change guard, Flash guard |
-| Paint (Resolve) | Method (Recovery / Spanish dirt removal), Paint in viewer, Show strokes, Tool, Brush, Size, Softness, Undo paint, Redo paint, Strokes, Figue brushes, Brush options, Source setup |
-| Recovery | Method (Mode in other hosts), Calculate recovery, Ringo auto recovery, Confidence, Matte folder |
-| Cleaning defaults (Resolve) | Save as my default, Load my default, Use factory settings |
 | View options | Difference threshold, Red difference intensity, Red highlight opacity, Grayscale background, Difference gain, High frequency sigma, High frequency gain |
 
 ### Held frames and optical effects
@@ -190,7 +202,8 @@ adr clean -i /scans/reel1 -o /out/reel1 --frames 1004-1006 \
     --mask-mode spanish --boxes boxes.json
 ```
 
-It is built with the plugin (`build/cli/adr`). See [docs/CLI.md](docs/CLI.md)
+Each release has a download of the tool for macOS, Windows and Linux, and it
+is built with the plugin (`build/cli/adr`). See [docs/CLI.md](docs/CLI.md)
 for every option, the JSON summary and the exit codes.
 
 ## Limits
@@ -220,7 +233,7 @@ There is no CI service. Releases are built and checked locally.
 
 ## Support
 
-ADR is free and open source, and I make it in my own time. If it saves you work, you can support it on [Ko-fi](https://ko-fi.com/fabiocolor). Contributions, bug reports and test footage are welcome too.
+ADR is free and open source. Developing it is not free, though: inference, AI subscriptions and compute all cost money. If it is useful to you, you can support the work on [Ko-fi](https://ko-fi.com/fabiocolor) or [PayPal](https://paypal.me/fabiocolor). Any help is welcome, and thank you. Contributions, bug reports and test footage are welcome too.
 
 - Issues: [GitHub Issues](https://github.com/fabiocolor/Advanced-Dirt-Removal/issues)
 - Discussions: [GitHub Discussions](https://github.com/fabiocolor/Advanced-Dirt-Removal/discussions)
@@ -232,10 +245,11 @@ Results from hosts, systems and GPUs I haven't tested are very welcome.
 The code and the model weights have different licences.
 
 - **Source code:** MIT. See [LICENSE](LICENSE).
-- **Auto-recovery model weights** (`ofx/resources/recovery-model.bin`, also
-  installed inside the plugin): CC BY-NC 4.0, for non-commercial use only. See
-  [WEIGHTS_LICENSE](WEIGHTS_LICENSE). The weights are versioned per release and
-  each release also attaches them as a separate file.
+- **Model weights** (`recovery-model.bin` and `figue-model.bin`, installed
+  inside the plugin and command-line tool archives): CC BY-NC 4.0, for
+  non-commercial use only. See [WEIGHTS_LICENSE](WEIGHTS_LICENSE). The weights
+  are versioned per release and each release also attaches the auto-recovery
+  weights as a separate file.
 - **OpenFX headers** in `ofx/vendor/openfx`: BSD 3-Clause, see
   [ofx/vendor/openfx/LICENSE.md](ofx/vendor/openfx/LICENSE.md).
 

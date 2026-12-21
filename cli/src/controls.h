@@ -53,6 +53,8 @@ inline const std::vector<Control>& controls() {
        "cautiously. Skip: leave frames next to a shot change unrepaired.", true},
       {"shot_guard", "Shot-change guard", Kind::Double, .75, 0, 1, {}, "safeguards", "How cautious Guard is next to a shot change.", true},
       {"flash_guard", "Flash guard", Kind::Bool, 0, 0, 1, {}, "safeguards", "Leave frames detected as single-frame flashes unrepaired.", true},
+      {"detail_guard", "Detail guard (high frequency)", Kind::Bool, 0, 0, 1, {}, "cleaning",
+       "Fast automatic detail protection: checks repaired spots in high frequency against neighbouring frames and puts back real grain, edges and highlights. Leave off on stain-damaged colour negative.", true},
       // Input encoding (part of the cleaning: Cineon is cleaned in linear).
       {"encoding", "Input encoding", Kind::Choice, 0, 0, 1, {"Video", "Cineon log"}, "input",
        "Video / already converted: values as delivered. Cineon log: Cineon-encoded film scans; cleaning works on linear values "
@@ -61,10 +63,10 @@ inline const std::vector<Control>& controls() {
       // Recovery.
       {"mask_mode", "Mode", Kind::Choice, 0, 0, 1, {"Recovery", "Spanish dirt removal"}, "recovery",
        "Recovery keeps original detail inside the mask. Spanish dirt removal repairs only inside the mask (manual, frame by frame).", false},
-      {"auto_recovery", "Auto recovery", Kind::Choice, 0, 0, 1, {"Off", "On"}, "recovery",
-       "On: give back repaired spots the model judges to be real picture detail (neural-network recovery).", false},
-      {"figue_check", "Figue check", Kind::Choice, 0, 0, 1, {"Off", "On"}, "recovery",
-       "On: after Ringo has given detail back, Figue (the dirt detection model) looks at the result with its neighbouring frames and keeps the repair on the spots it recognises as dirt.",
+      {"auto_recovery", "Auto recovery (AI)", Kind::Choice, 0, 0, 1, {"Off", "On"}, "recovery",
+       "Model-based detail protection: a trained neural network inspects repaired spots and puts back real picture detail.", false},
+      {"figue_check", "Dirt check", Kind::Choice, 0, 0, 1, {"Off", "On"}, "recovery",
+       "On: after auto recovery has given detail back, a second model that recognises dirt looks at the result with its neighbouring frames and keeps the repair on the spots it recognises as dirt.",
        false},
       {"recovery_confidence", "Confidence", Kind::Double, .5, .2, .99, {}, "recovery",
        "Give back only spots the model is at least this sure were real picture detail. Higher gives back less. Lower it if real picture is being removed; raise it if dirt comes back.", false},
@@ -102,8 +104,10 @@ inline const std::vector<Control>& controls() {
 }
 
 inline const Control* find_control(const std::string& name) {
+  // Plain-language name for the plugin's figue_check control.
+  const std::string key = name == "dirt_check" ? std::string("figue_check") : name;
   for (auto& c : controls())
-    if (name == c.name) return &c;
+    if (key == c.name) return &c;
   return nullptr;
 }
 

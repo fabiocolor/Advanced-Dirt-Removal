@@ -27,6 +27,10 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/../ofx/resources/recovery-model.bin
   ${CMAKE_CURRENT_BINARY_DIR}/recovery-model.bin COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/../WEIGHTS_LICENSE
   ${CMAKE_CURRENT_BINARY_DIR}/WEIGHTS_LICENSE.txt COPYONLY)
+# So is the dirt detection model, when the build packs one (Dirt check, Find dirt).
+if(ADR_FIGUE_MODEL_FILE)
+  configure_file("${ADR_FIGUE_MODEL_FILE}" ${CMAKE_CURRENT_BINARY_DIR}/figue-model.bin COPYONLY)
+endif()
 
 # The parity host uses dlopen; it is built on macOS and Linux.
 if(WIN32)

@@ -8,10 +8,126 @@ Anything not listed has not been tried. Please report results from other hosts,
 systems and GPUs in [GitHub Issues](https://github.com/fabiocolor/Advanced-Dirt-Removal/issues),
 with the diagnostic log.
 
-## Unreleased: Repeated frames
+## Version 2.3.0
+
+December 2026. Checked across macOS (Apple M5 Pro), Windows 11 (NVIDIA RTX 4500
+Ada and NVIDIA RTX 5090), and Linux x86-64 (AMD Radeon 680M). Every backend
+matches all 58 reference engine hashes byte for byte and passes the OFX contract
+test and unit tests.
+
+| System | Checks | Result |
+| --- | --- | --- |
+| macOS 27, Apple M5 Pro | `tools/check_release.py build --backends metal,opencl,cpu` (58 engine cases + OFX contract on Metal, OpenCL and CPU); `ctest` 4/4 (including `adr_host_metal_transport`); 3-way **Detail guard** parity (Metal == OpenCL == CPU) on 2K 35mm film footage; 14-case Metal plugin-vs-CLI parity (`cli/tests/parity.py`, including Cineon log, views, Spanish/Recovery boxes, mask sequence and Auto recovery); 10-frame 2K Cineon log Auto recovery and Find dirt CLI checks | Passed (`build: passed`, `14/14` plugin parity, `10/10` exact DPX SHA-256 matching CUDA) |
+| Windows 11, NVIDIA RTX 4500 Ada & RTX 5090 | Multi-arch CUDA (`sm_75`–`sm_120`), OpenCL and CPU: 58 engine cases + OFX contract on CUDA, OpenCL and CPU; `ctest` 4/4 (including `adr_host_gpu_transport`); 10-frame and 48-frame 2K Cineon log Auto recovery, Dirt check and Find dirt CLI checks (`10/10` and `48/48` bit-exact DPX SHA-256); live DaVinci Resolve Studio 21.2.2 Color-page 2-node reel workflow (48 frames, 2072×1584 Cineon log) | Passed (`build: passed`, `10/10` and `48/48` exact DPX SHA-256 across RTX 4500 Ada & RTX 5090) |
+| Linux x86-64, AMD Radeon 680M | `tools/check_release.py build --backends opencl` and `--backends cpu` (58 engine cases + OFX contract on OpenCL and CPU); `ctest` 4/4; `ofx/tests/repeated_frames.py` through built OFX plugin on OpenCL (`passed: true`, all one-pass frames byte-identical to two-pass); `tests/test_release_tools.py` (4/4 OK) | Passed |
+
+### Live DaVinci Resolve Studio 21.2.2 reel workflow (Windows 11, NVIDIA RTX 4500 Ada, CUDA)
+
+48-frame 2072×1584 10-bit Cineon log 35mm film scan on a 24 fps timeline, two
+serial Color-page nodes (Node 01: Recovery + Auto recovery; Node 02: Spanish
+dirt removal + Find dirt):
+
+| Step | Before | After | Speedup |
+| --- | ---: | ---: | ---: |
+| Node 01 **Calculate recovery** (48 frames, cold) | 53 s (1.11 s/f) | 10.1 s (0.22 s/f) | 5.2× |
+| Node 02 stacked Spanish **Find dirt (shot)** (48 frames) | 54.0 s (1.13 s/f) | 14.9 s (0.31 s/f) | 3.6× |
+| Node 01 playback with **Auto recovery** on (zero-copy GPU finishing) | 24 fps (35.9 ms/f) | 24 fps (25.4 ms/f median) | Real-time |
+| Node 02 untouched Spanish frames (zero-copy GPU passthrough) | ~35 ms/f | ~1.3 ms/f | ~25× |
+
+### Multi-machine 2K Cineon log CLI timings (10 frames, 2072×1584, 10-bit DPX)
+
+All runs verified `10/10` byte-identical output DPX SHA-256 and `29/29`
+identical Find dirt brush proposals across RTX 4500 Ada, RTX 5090 and Apple M5
+Pro:
+
+| Hardware / backend | Auto recovery | Find dirt (Spanish) | Auto recovery + Dirt check |
+| --- | ---: | ---: | ---: |
+| NVIDIA RTX 4500 Ada (CUDA) | 2.12 s (4.73 fps) | 4.90 s (2.04 fps) | 4.39 s (2.28 fps) |
+| NVIDIA RTX 5090 (CUDA) | 1.44 s (6.96 fps) | 2.73 s (3.66 fps) | 2.59 s (3.87 fps) |
+| Apple M5 Pro (Metal) | 4.92 s (2.03 fps) | 11.04 s (0.91 fps) | 14.71 s (0.68 fps) |
+
+### Release packages (2.3.0)
+
+Built from commit `e09f370` on 20 and 21 December 2026, with the same model
+weights as 2.2.0 (`f1e0b7a6…` and `a9ff7c3d…`). The hashes are in
+[`release/2.3.0.json`](../release/2.3.0.json).
+
+| Package | Built on | Checks | Result |
+| --- | --- | --- | --- |
+| macOS `.pkg` and `adr-cli-2.3.0-macos-universal.tar.gz` | macOS 27.2, Apple M5 Pro, Xcode 27.3 | `tools/check_release.py build --backends metal,opencl,cpu`; `ctest` 4/4; package contents, universal `arm64`/`x86_64` binaries, version and both model hashes; `adr version`; 8-frame Metal clean with Detail guard on | Passed. Installed and run in Resolve, see below. Not run in Nuke |
+| Windows `.exe` installer and `adr-cli-2.3.0-win64.zip` | Windows 11, NVIDIA RTX 4500 Ada, MSVC 2022, CUDA 13.1, Inno Setup 6.7.3 | `tools/check_release.py build --backends cuda,opencl,cpu`; `ctest` 4/4; OFX contract test on the packaged build on CUDA, OpenCL and CPU; bundle contents, version and both model hashes; `adr version`; 8-frame CUDA clean | Passed. Installed and run in Resolve, see below. Not run in Nuke |
+| Linux portable `.tar.gz` and `adr-cli-2.3.0-linux-x86_64.tar.gz` | `manylinux_2_28` container with CUDA 13 and OpenCL | `tools/check_release.py build --backends opencl,cpu` on the same source (AMD Radeon 680M); archive contents, version and both model hashes; `adr version`; 8-frame OpenCL clean of a DPX film scan with Detail guard on and off | Passed. Installed and run in Resolve on CUDA, see below. Not run in Nuke |
+
+### Installed packages in DaVinci Resolve (2.3.0)
+
+21 December 2026. Each package was installed with its own installer over the
+version already on the machine and run in Resolve on a 24-frame 1280×720
+10-bit DPX test clip with 240 one-frame dirt specks. Each Resolve render was
+compared with the packaged `adr` tool on the same machine.
+
+| System | Resolve | Backend | Upgraded from |
+| --- | --- | --- | --- |
+| macOS 27.2, Apple M5 Pro | Studio 21.2.2 | Metal | 2.1.1 |
+| Windows 11, NVIDIA RTX 4500 Ada | Studio 21.2.2 | CUDA | 2.1.1 |
+| Ubuntu 24.04, NVIDIA RTX 3090 | Studio 21.2.0 | CUDA | 2.0.0 |
+
+The results were the same on all three systems unless noted.
+
+| Check | Result |
+| --- | --- |
+| Install | The installer completed and Resolve loaded 2.3.0 from the installed bundle, with both model files. On Windows the uninstall entry shows 2.3.0 |
+| Plugin switched off | Identical to the source clip |
+| Default settings | 240 of 240 specks removed. 24 of 22.1 million pixels differ from `adr`, by one 10-bit code |
+| Detail guard on | 239 of 240 specks removed. 26 pixels differ from `adr`, by one code. Detail guard changes 43,981 pixels in Resolve and in `adr` |
+| Red difference view | 1,495 pixels differ from `adr`, by one code |
+| Auto recovery | 21 pixels differ from `adr`, by one code. **Calculate recovery** completed from the Inspector with the bundled model (24 frames in about 2 s on CUDA, 8 s on Metal) |
+| Find dirt (shot) | 274 brushes on macOS and Linux, the same as `adr`. Not pressed in Resolve on Windows |
+| Logs | No plugin errors and no crash in normal use. See the two notes below |
+
+The one-code differences come from how Resolve converts the 10-bit file to
+float: its picture differs from the file by one float step on a few percent of
+the samples, so some repaired values round the other way. On Linux, `adr` given
+Resolve's own float picture matches the plugin bit for bit in float OpenEXR for
+the default, Detail guard, Red difference and Auto recovery renders.
+
+- Pressing **Calculate recovery** by script on the plugin inside a Fusion
+  composition froze Resolve on Windows and Linux. It worked on macOS. The same
+  button pressed in the Edit page Inspector worked on all three. A mouse press on
+  the Fusion page was not tested.
+- On Windows the plugin logged one failed frame request while Fusion reported
+  25 frames for the 24-frame clip. The next render used the correct range and
+  matched `adr`.
+
+The plugin was applied as a clip effect on the Edit page and in the clip's
+Fusion composition. Not tested in this check: the plugin on a Color page node,
+painting in the viewer, **Find dirt (frame)**, the **Dirt check** button and
+Nuke.
+
+## Version 2.2.0
+
+December 2026. Built from commit `b1d625d` across macOS (universal
+`arm64`/`x86_64`), Windows (MSVC 2022 + CUDA + OpenCL, Inno Setup 6) and Linux
+(`manylinux_2_28` glibc 2.28 container with CUDA + OpenCL), bundling the 2.2.0
+auto-recovery weights (`f1e0b7a6…`) and dirt-detection weights (`a9ff7c3d…`)
+in both the OFX plugin packages and the matching `adr` command-line archives.
+
+| System | Checks | Result |
+| --- | --- | --- |
+| macOS 27, Apple M5 Pro | Universal `arm64`/`x86_64` `.pkg` and `adr-cli-2.2.0-macos-universal.tar.gz`; `tools/check_release.py build --backends metal,opencl,cpu` (58 engine cases + OFX contract on Metal, OpenCL and CPU) | Passed (`build: passed`). Not run in Resolve on macOS |
+| Windows 11, NVIDIA RTX GPU | MSVC 2022 + CUDA + OpenCL `.exe` installer and `adr-cli-2.2.0-win64.zip`; `tools/check_release.py build --backends cuda,opencl,cpu` (58 engine cases + OFX contract on CUDA, OpenCL and CPU) | Passed (`build: passed`). Not run in Resolve on Windows |
+| Linux (`manylinux_2_28` glibc 2.28 + Ubuntu 24.04, NVIDIA RTX 3090) | Portable `.tar.gz` and `adr-cli-2.2.0-linux-x86_64.tar.gz`; `tools/check_release.py build --backends cpu` (58 engine cases + OFX contract); live Resolve Studio 21 verification of Auto recovery, Dirt check, Find dirt and Repeated frames; CUDA CLI verification of Auto recovery, Dirt check, Find dirt and Repeated frames (16 fps on 24 fps, 21/21 duplicate pairs byte-identical) | Passed |
+
+The live Resolve test on Linux used the build from `bd89867`. The only plugin
+code changed after it is how **Detect** decides which frames are copies; that
+change was checked with `adr_cadence_test` and the codec suite below, not again
+in Resolve.
+
+### Repeated frames (2.2.0)
 
 Linux x86-64 (Ubuntu 24.04, CPU backend), the built plugin driven by the OFX
-parity host (`adr_plugin_parity`) with `ofx/tests/repeated_frames.py`.
+parity host (`adr_plugin_parity`) with `ofx/tests/repeated_frames.py`, plus
+CUDA CLI verification on 16 fps on 24 fps (`2,1,2,1`) real 35mm Technicolor
+footage (`21/21` duplicate pairs byte-identical on `Detect`, vs `8/21` on `Off`).
 Synthetic 640×360 film clips: a moving picture with fresh grain on every film
 frame and 28 dust specks per film frame, repeated as on a 24 fps timeline.
 **Two-pass** cleans the distinct film frames and then repeats the cleaned
@@ -33,13 +149,20 @@ untouched); "flicker" is its mean change from one frame to the next.
 | 12 fps on 24, shot starts on a copy | Detect | 48/48 | yes | 0.11 / 0.19 | 0 | 0.017 |
 
 `adr_cadence_test` (ctest) checks the groupings: Every N with each phase;
-Detect on exact and re-encoded copies of 16, 18, 12 and 8 fps on 24; no false
-copies on a shot with a cut and a flash; a still; an explicit tolerance.
-Not yet tested in a host application (Resolve, Nuke) or on GPU backends.
+Detect on exact and re-encoded copies of 16, 18, 12 and 8 fps on 24 plus 6×
+and 8× optical holds; mixed exact-zero skip frames alongside compressed copies;
+no false copies on a shot with a cut and a flash or on a hard cut from a quiet
+low-motion shot to a bright moving shot; a still; and an explicit tolerance.
+A 47-case real-footage codec stress suite (ProRes 422 HQ and H.264 CRF
+18/23/28 across live-action 35mm, Kodachrome, dark indoor scenes, fades to
+black, hard cuts, 16/18-on-24 cadences, isolated 4-frame holds, and 3×/6×/8×
+optical holds) passed 46/47 with 0 false freeze-frames (the single remaining
+case — low-grain 1941 animation `18-on-24` at H.264 CRF 23 — safely fell back
+to Off).
 
 ## Command-line tool
 
-December 2026, not yet in a release. The [`adr` command-line tool](CLI.md) was
+December 2026, shipped in 2.2.0. The [`adr` command-line tool](CLI.md) was
 checked against the plugin built from the same source: for every case below,
 the frames were rendered by `adr` and by the plugin binary loaded into a
 minimal OFX host (`cli/tests/plugin_parity_host.cpp`, as Nuke or, for the
@@ -98,10 +221,12 @@ Also checked:
   conversion, masks, recovery matte, views) for the tool; the plugin binary
   does not link it and keeps its own.
 
-The release check (`tools/check_release.py build --backends cpu`: 58 engine
-cases and the OFX contract test) passes with the tool in the build. Not tested
-yet: the tool on GPU backends (Metal, CUDA, OpenCL), and macOS and Windows
-builds of the tool.
+The release check (`tools/check_release.py build`: 58 engine cases and the OFX
+contract test) passes with the tool in the build on macOS (`metal,opencl,cpu`),
+Windows (`cuda,opencl,cpu`) and Linux (`cpu`), and CUDA CLI runs were verified
+on Linux (RTX 3090) for Auto recovery, Dirt check, Find dirt and Repeated
+frames. Interactive parity tests on macOS and Windows CLI builds remain to be
+run.
 
 ## Version 2.1.1
 

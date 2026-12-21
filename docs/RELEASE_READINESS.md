@@ -1,3 +1,71 @@
+# 2.3.0 release readiness: 21 December 2026
+
+The 2.3.0 installers and `adr` command-line tool archives are built from commit
+`e09f370` on macOS (universal `arm64`/`x86_64`), Windows (MSVC 2022, CUDA 13.1
+and OpenCL, Inno Setup 6.7.3) and Linux (`manylinux_2_28` glibc 2.28 container
+with CUDA 13 and OpenCL). They bundle the same auto-recovery weights
+(`f1e0b7a6…`) and dirt-detection weights (`a9ff7c3d…`) as 2.2.0. Their SHA-256
+hashes are pinned in [`release/2.3.0.json`](../release/2.3.0.json) and the
+local candidate was assembled with `tools/stage_release.py`, with a verified
+`SHA256SUMS`.
+
+- Passed `tools/check_release.py build` on macOS (Metal, OpenCL, CPU), Windows
+  (CUDA, OpenCL, CPU) and Linux (OpenCL, CPU), `ctest` 4/4 on macOS and
+  Windows, and `tests/test_release_tools.py`.
+- Each package was opened and checked for the version, both model files and
+  the licence files. The packaged `adr` tool reports 2.3.0 and cleaned an
+  8-frame test on Metal, CUDA and OpenCL ([TESTED.md](TESTED.md)).
+- Passed `tools/check_release.py scan` on the history since `main`, the six
+  release files and their expanded contents, with no findings.
+- Added the 2.3.0 winget manifest under
+  [`installers/win/winget/2.3.0`](../installers/win/winget/2.3.0). Its release
+  date is set to 21 December 2026 and should match the day of publication.
+- Installed each package with its own installer and ran it in DaVinci Resolve
+  Studio on macOS (Metal), Windows (CUDA) and Linux (CUDA). Renders match the
+  packaged `adr` tool to within one 10-bit code on a few pixels, which comes
+  from Resolve's own conversion of the file. **Calculate recovery** works from
+  the Inspector on all three ([TESTED.md](TESTED.md)).
+- Pressing **Calculate recovery** by script on the plugin inside a Fusion
+  composition froze Resolve on Windows and Linux. A mouse press on the Fusion
+  page was not tested.
+- Not tested for 2.3.0: Nuke, the plugin on a Color page node with the
+  installed packages, painting in the viewer and **Find dirt (frame)**.
+- The macOS files were built twice from the same commit. The second build, from
+  a neutral folder, is the one released. The build check ran on the first.
+- The Linux plugin gives its source revision as `unknown` in the diagnostic
+  log. The `adr` tools keep the build folder path as a second place to look for
+  the recovery model, after their own folder.
+
+Fabio approved publication (merge to `main`, `v2.3.0` tag, GitHub release and
+winget) on 21 December 2026.
+
+# 2.2.0 release readiness — 15 December 2026
+
+The 2.2.0 installers and `adr` command-line tool archives are built from commit
+`b1d625d` across macOS (universal `arm64`/`x86_64`), Windows (MSVC 2022 +
+CUDA + OpenCL, Inno Setup 6) and Linux (`manylinux_2_28` glibc 2.28 container
+with CUDA + OpenCL), bundling the 2.2.0 auto-recovery weights (`f1e0b7a6…`)
+and dirt-detection weights (`a9ff7c3d…`). Their exact SHA-256 hashes are pinned
+in [`release/2.2.0.json`](../release/2.2.0.json) and the staged local candidate
+is assembled via `tools/stage_release.py` (with verified `SHA256SUMS` and
+`release-manifest.json`).
+
+- Passed `tools/check_release.py build` on macOS (Metal, OpenCL, CPU), Windows
+  (CUDA, OpenCL, CPU) and Linux (CPU), plus `unittest` release-tool checks
+  (9/9 OK), `adr_cadence_test` (including 6×/8× optical holds, mixed H.264
+  skip-frame copies, and quiet-to-bright hard-cut regression checks), a
+  47-case real-footage ProRes/H.264 `Detect` stress suite (46/47 exact pass,
+  1 safe fallback to Off, 0 false freeze-frames), and CUDA `adr` CLI
+  end-to-end runs (Auto recovery, Dirt check, Find dirt and Repeated frames
+  `Detect` with 21/21 byte-identical duplicate pairs on 16-on-24 footage).
+- Verified live in DaVinci Resolve Studio 21 on Linux (RTX 3090) for Auto
+  recovery, Dirt check, Find dirt brushes and Repeated frames. The 2.2.0
+  packages have not been run in Resolve on macOS or Windows.
+- Added the 2.2.0 winget manifest under
+  [`installers/win/winget/2.2.0`](../installers/win/winget/2.2.0).
+- Fabio approved publication (tag, GitHub release with weights, winget) on
+  15 December 2026.
+
 # 2.1.1 release readiness — 3 December 2026
 
 The 2.1.1 installers are built from commit `4379716` across macOS (universal
@@ -34,7 +102,7 @@ The local candidate is assembled. Public publication remains held for Fabio's
 explicit approval. The latest public GitHub release and winget manifest were
 checked on 2 November and still provide 1.1.3.
 
-## Completed in the finalization pass
+## Completed in the finalisation pass
 
 - Verified all three raw installer hashes against
   [`release/2.0.0.json`](../release/2.0.0.json). Earlier Linux tarballs with the
@@ -110,7 +178,7 @@ Do not replace tested downloads with an unchecked rebuild from the final tag.
 
 The macOS package remains unsigned and its bundle is ad hoc signed. No
 Developer ID identity is installed on the build Mac. Developer ID signing and
-notarization are an optional additional distribution path and would require
+notarisation are an optional additional distribution path and would require
 their own candidate checks. The unsigned route is documented; interactive
 Gatekeeper approval and macOS uninstall were not exercised in this pass.
 

@@ -2,6 +2,8 @@
 #include <atomic>
 #include <cstring>
 #include <exception>
+#include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -44,8 +46,12 @@ struct CudaApi {
  int(ADR_GPU_CALL* waitStream)(void*)=nullptr;
  int(ADR_GPU_CALL* download)(void*,uint64_t,size_t)=nullptr;
  int(ADR_GPU_CALL* upload)(uint64_t,const void*,size_t)=nullptr;
+ int(ADR_GPU_CALL* downloadAsync)(void*,uint64_t,size_t,void*)=nullptr;
+ int(ADR_GPU_CALL* uploadAsync)(uint64_t,const void*,size_t,void*)=nullptr;
+ int(ADR_GPU_CALL* hostAlloc)(void**,size_t,unsigned)=nullptr;
+ int(ADR_GPU_CALL* hostFree)(void*)=nullptr;
  bool valid;
- CudaApi(){valid=library.bind(getContext,"cuCtxGetCurrent");valid=library.bind(setContext,"cuCtxSetCurrent")&&valid;valid=library.bind(waitStream,"cuStreamSynchronize")&&valid;valid=library.bind(download,"cuMemcpyDtoH_v2")&&valid;valid=library.bind(upload,"cuMemcpyHtoD_v2")&&valid;}
+ CudaApi(){valid=library.bind(getContext,"cuCtxGetCurrent");valid=library.bind(setContext,"cuCtxSetCurrent")&&valid;valid=library.bind(waitStream,"cuStreamSynchronize")&&valid;valid=library.bind(download,"cuMemcpyDtoH_v2")&&valid;valid=library.bind(upload,"cuMemcpyHtoD_v2")&&valid;library.bind(downloadAsync,"cuMemcpyDtoHAsync_v2");library.bind(uploadAsync,"cuMemcpyHtoDAsync_v2");library.bind(hostAlloc,"cuMemHostAlloc");library.bind(hostFree,"cuMemFreeHost");}
 };
 CudaApi& cuda(){static CudaApi api;return api;}
 struct OpenCLApi {
@@ -115,16 +121,83 @@ HostContextScope::~HostContextScope() noexcept {
 }
 bool gpuTransportActive() noexcept{return current&&current->backend!=GpuBackend::Cpu;}
 const char* gpuTransportName() noexcept{return !current||current->backend==GpuBackend::Cpu?"CPU":current->backend==GpuBackend::Cuda?"CUDA":"OpenCL";}
+GpuBackend gpuTransportBackend() noexcept{return current?current->backend:GpuBackend::Cpu;}
+void* gpuHostContext() noexcept{return current?current->hostContext:nullptr;}
+void* gpuHostQueue() noexcept{return current?current->queue:nullptr;}
 void gpuHostReleaseStatus(int status) noexcept{if(current&&status)current->releaseError=status;}
 GpuStagingMemory gpuStagingMemory() noexcept{return {liveBytes.load(),peakBytes.load()};}
 namespace {
+struct StagingBuffer {
+ char* ptr=nullptr;
+ size_t capacity=0;
+ bool pinned=false;
+};
+struct StagingPool {
+ std::mutex lock;
+ std::vector<StagingBuffer> entries;
+ size_t totalBytes=0;
+ static constexpr size_t kMaxPoolBytes=768u*1024u*1024u;
+ ~StagingPool() {
+  for(auto& e:entries)freeBuf(e);
+ }
+ static void freeBuf(StagingBuffer& e) {
+  if(!e.ptr)return;
+  if(e.pinned){auto& cu=cuda();if(cu.hostFree)cu.hostFree(e.ptr);}
+  else delete[] e.ptr;
+  e.ptr=nullptr;e.capacity=0;e.pinned=false;
+ }
+ StagingBuffer acquire(size_t bytes,bool wantPinned) {
+  {
+   std::lock_guard<std::mutex> guard(lock);
+   size_t bestIdx=entries.size(),bestCap=std::numeric_limits<size_t>::max();
+   for(size_t i=0;i<entries.size();++i) {
+    if(entries[i].pinned!=wantPinned)continue;
+    if(entries[i].capacity>=bytes&&entries[i].capacity<=bytes*2+65536&&entries[i].capacity<bestCap) {
+     bestCap=entries[i].capacity;bestIdx=i;
+    }
+   }
+   if(bestIdx<entries.size()) {
+    StagingBuffer b=entries[bestIdx];
+    totalBytes-=b.capacity;
+    entries.erase(entries.begin()+ptrdiff_t(bestIdx));
+    return b;
+   }
+  }
+  StagingBuffer b;
+  const size_t cap=(bytes>=65536)?((bytes+65535u)&~size_t(65535u)):bytes;
+  if(wantPinned&&bytes>=65536) {
+   auto& cu=cuda();
+   void* p=nullptr;
+   if(cu.hostAlloc&&cu.hostFree&&cu.hostAlloc(&p,cap,1)==0&&p) {
+    b.ptr=static_cast<char*>(p);b.capacity=cap;b.pinned=true;return b;
+   }
+  }
+  b.ptr=new char[cap];b.capacity=cap;b.pinned=false;
+  return b;
+ }
+ void release(StagingBuffer b) {
+  if(!b.ptr)return;
+  if(b.capacity>kMaxPoolBytes){freeBuf(b);return;}
+  std::lock_guard<std::mutex> guard(lock);
+  while((totalBytes+b.capacity>kMaxPoolBytes||entries.size()>=4)&&!entries.empty()) {
+   totalBytes-=entries.front().capacity;
+   freeBuf(entries.front());
+   entries.erase(entries.begin());
+  }
+  totalBytes+=b.capacity;
+  entries.push_back(b);
+ }
+};
+StagingPool& stagingPool(){static StagingPool p;return p;}
+
 class StagedImage final:public GpuImage {
  GpuBackend backend_;
  void* queue_;
  void* image_;
  size_t bytes_;
- std::vector<char> pixels_;
+ StagingBuffer pixels_;
  TrackBytes tracked_;
+ bool openclInOrder_=false;
 public:
  StagedImage(void* image,size_t bytes,bool download):backend_(current->backend),queue_(current->queue),image_(image),bytes_(bytes) {
   HostContextScope context;
@@ -135,32 +208,57 @@ public:
    checked(api.memoryInfo(image_,0x1106,sizeof(memoryContext),&memoryContext,nullptr),"OpenCL memory context");
    checked(api.queueInfo(queue_,0x1090,sizeof(queueContext),&queueContext,nullptr),"OpenCL queue context");
    if(type!=0x10f0||bytes>size||memoryContext!=queueContext)throw std::runtime_error("OpenCL host transport: invalid buffer size/type/context");
+   uint64_t qprops=0;
+   if(api.queueInfo(queue_,0x1093,sizeof(qprops),&qprops,nullptr)==0&&(qprops&1ull)==0)openclInOrder_=true;
   }
-  pixels_.resize(bytes);tracked_.assign(bytes);
-  if(download){
-   if(backend_==GpuBackend::Cuda){checked(cuda().waitStream(queue_),"wait host CUDA producer");checked(cuda().download(pixels_.data(),uint64_t(reinterpret_cast<uintptr_t>(image_)),bytes_),"CUDA image download");}
-   else {auto& api=opencl();checked(api.finish(queue_),"wait host OpenCL producer");checked(api.read(queue_,image_,1,0,bytes_,pixels_.data(),0,nullptr,nullptr),"OpenCL image download");}
-  }
+  pixels_=stagingPool().acquire(bytes,backend_==GpuBackend::Cuda);tracked_.assign(bytes);
+  try{
+   if(download){
+    if(backend_==GpuBackend::Cuda){
+     auto& api=cuda();
+     if(queue_&&api.downloadAsync){
+      checked(api.downloadAsync(pixels_.ptr,uint64_t(reinterpret_cast<uintptr_t>(image_)),bytes_,queue_),"CUDA image download");
+      checked(api.waitStream(queue_),"complete CUDA image download");
+     }else{
+      checked(api.waitStream(queue_),"wait host CUDA producer");
+      checked(api.download(pixels_.ptr,uint64_t(reinterpret_cast<uintptr_t>(image_)),bytes_),"CUDA image download");
+     }
+    }
+    else {auto& api=opencl();if(!openclInOrder_)checked(api.finish(queue_),"wait host OpenCL producer");checked(api.read(queue_,image_,1,0,bytes_,pixels_.ptr,0,nullptr,nullptr),"OpenCL image download");}
+   }
+  }catch(...){stagingPool().release(pixels_);pixels_={};throw;}
  }
- char* data() noexcept override{return pixels_.data();}
+ ~StagedImage() override {
+  stagingPool().release(pixels_);
+ }
+ char* data() noexcept override{return pixels_.ptr;}
  void uploadRows(size_t start,size_t stride,size_t rowBytes,size_t rows) override {
   if(!rows||!rowBytes)return;
   if(start>bytes_||rowBytes>bytes_-start||(rows>1&&(stride<rowBytes||stride>(bytes_-start-rowBytes)/(rows-1))))throw std::runtime_error("GPU host transport: output window exceeds staging buffer");
   HostContextScope context;
-  if(backend_==GpuBackend::Cuda){auto& api=cuda();checked(api.waitStream(queue_),"wait host CUDA output");
+  if(backend_==GpuBackend::Cuda){auto& api=cuda();
    const auto base=uint64_t(reinterpret_cast<uintptr_t>(image_));
    // Full, unpadded frames use one copy. Partial windows never overwrite the
-   // surrounding host pixels or padding. Synchronous pageable-host copies
-   // use the default stream; complete it before returning to the host stream.
+   // surrounding host pixels or padding. Stream-scoped async copies avoid
+   // stalling unrelated host streams while staying ordered on queue_.
+   if(queue_&&api.uploadAsync){
+    try{
+     if(stride==rowBytes)checked(api.uploadAsync(base+start,pixels_.ptr+start,rowBytes*rows,queue_),"CUDA image upload");
+     else for(size_t y=0;y<rows;++y){const size_t offset=start+y*stride;checked(api.uploadAsync(base+offset,pixels_.ptr+offset,rowBytes,queue_),"CUDA image row upload");}
+     checked(api.waitStream(queue_),"complete CUDA image upload");
+    }catch(...){api.waitStream(queue_);throw;}
+   }else{
+    checked(api.waitStream(queue_),"wait host CUDA output");
+    try{
+     if(stride==rowBytes)checked(api.upload(base+start,pixels_.ptr+start,rowBytes*rows),"CUDA image upload");
+     else for(size_t y=0;y<rows;++y){const size_t offset=start+y*stride;checked(api.upload(base+offset,pixels_.ptr+offset,rowBytes),"CUDA image row upload");}
+     checked(api.waitStream(nullptr),"complete CUDA image upload");
+    }catch(...){api.waitStream(nullptr);throw;}
+   }
+  }else{auto& api=opencl();if(!openclInOrder_)checked(api.finish(queue_),"wait host OpenCL output");
    try{
-    if(stride==rowBytes)checked(api.upload(base+start,pixels_.data()+start,rowBytes*rows),"CUDA image upload");
-    else for(size_t y=0;y<rows;++y){const size_t offset=start+y*stride;checked(api.upload(base+offset,pixels_.data()+offset,rowBytes),"CUDA image row upload");}
-    checked(api.waitStream(nullptr),"complete CUDA image upload");
-   }catch(...){api.waitStream(nullptr);throw;}
-  }else{auto& api=opencl();checked(api.finish(queue_),"wait host OpenCL output");
-   try{
-    if(stride==rowBytes)checked(api.write(queue_,image_,0,start,rowBytes*rows,pixels_.data()+start,0,nullptr,nullptr),"OpenCL image upload");
-    else for(size_t y=0;y<rows;++y){const size_t offset=start+y*stride;checked(api.write(queue_,image_,0,offset,rowBytes,pixels_.data()+offset,0,nullptr,nullptr),"OpenCL image row upload");}
+    if(stride==rowBytes)checked(api.write(queue_,image_,0,start,rowBytes*rows,pixels_.ptr+start,0,nullptr,nullptr),"OpenCL image upload");
+    else for(size_t y=0;y<rows;++y){const size_t offset=start+y*stride;checked(api.write(queue_,image_,0,offset,rowBytes,pixels_.ptr+offset,0,nullptr,nullptr),"OpenCL image row upload");}
     checked(api.finish(queue_),"complete OpenCL image upload");
    }catch(...){api.finish(queue_);throw;} // Queued reads of pixels_ must finish before unwinding.
   }

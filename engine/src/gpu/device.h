@@ -89,6 +89,9 @@ class Device {
                     size_t src_offset = 0) = 0;
 
   KernelHandle* kernel(const std::string& name);
+  void profile_launch(KernelHandle* kernel, Dim3 threads, Dim3 group,
+                      std::initializer_list<const Buffer*> buffers, const void* params,
+                      size_t params_bytes);
   // threads: total work items (rounded up to whole groups); group: work-group size.
   virtual void launch(KernelHandle* kernel, Dim3 threads, Dim3 group,
                       std::initializer_list<const Buffer*> buffers, const void* params,
@@ -96,19 +99,49 @@ class Device {
   template <class P>
   void launch(const std::string& name, Dim3 threads, Dim3 group,
               std::initializer_list<const Buffer*> buffers, const P& params) {
-    launch(kernel(name), threads, group, buffers, &params, sizeof(P));
+    profile_launch(kernel(name), threads, group, buffers, &params, sizeof(P));
   }
   // Submits queued work without waiting.
   virtual void flush() = 0;
   virtual void synchronize() = 0;
 
+  // Optional concurrent dispatch scope for independent kernels (Metal concurrent encoder).
+  // Inside begin_concurrent()..end_concurrent(), launches may overlap until barrier().
+  // Buffers released while in a concurrent scope are held until the next barrier/end
+  // so no concurrent kernel can reuse a buffer still in flight.
+  void begin_concurrent();
+  void barrier();
+  void end_concurrent();
+
   // Native queue/stream handles for host interoperability (may be null).
   virtual void* native_queue() const { return nullptr; }
+  // True when a host GPU transport ("cuda" + CUcontext, or "metal" + id<MTLCommandQueue>)
+  // shares this engine device and can bind host buffers directly with zero PCIe copy.
+  virtual bool host_gpu_compatible(const char* transport, void* host_handle) const {
+    (void)transport;
+    (void)host_handle;
+    return false;
+  }
+  virtual bool supports_fp64_cineon() const { return false; }
+  // Orders engine work after prior work submitted on host_queue (GPU-side wait where possible).
+  virtual void wait_host_queue(void* host_queue) { (void)host_queue; }
+  // Ensures engine work affecting host buffers is visible to host_queue before returning.
+  virtual void signal_host_queue(void* host_queue) {
+    (void)host_queue;
+    synchronize();
+  }
+  // Wraps an external host GPU buffer without taking ownership.
+  static Buffer wrap_external(void* native_handle, size_t bytes) {
+    return Buffer(nullptr, BufferHandle{native_handle, bytes});
+  }
 
  protected:
   virtual BufferHandle allocate_native(size_t bytes) = 0;
   virtual void release_native(BufferHandle handle) = 0;
   virtual void* load_kernel(const std::string& name) = 0;
+  virtual void on_begin_concurrent() {}
+  virtual void on_barrier() {}
+  virtual void on_end_concurrent() {}
   void release_to_pool(BufferHandle handle);
   // Backends call this first in their destructor: drops cached tables and
   // releases every pooled buffer while the native device is still alive.
@@ -118,6 +151,9 @@ class Device {
  private:
   std::mutex pool_mutex_;
   std::multimap<size_t, BufferHandle> pool_;
+  std::vector<BufferHandle> deferred_pool_;
+  bool in_concurrent_ = false;
+  void flush_deferred_pool();
   std::atomic<size_t> native_bytes_{0}, peak_bytes_{0};
   std::map<std::string, std::unique_ptr<KernelHandle>> kernels_;
   std::mutex cache_mutex_;

@@ -11,24 +11,46 @@ DEVICE_FN int refine_reduce_weight(int k) {
 }
 
 /* One twofold mode-1 reduction of the binary and confidence planes, plus the
- * byte-narrowed threshold of the reduced binary plane (0/255). */
+ * byte-narrowed threshold of the reduced binary plane (0/255).
+ * 16x8 work-group tiles 36x20 input -> 20x16 horizontal -> 16x8 output in LOCAL memory. */
 KERNEL void refine_mask_reduce(GLOBAL const uchar* a, GLOBAL const uchar* b, GLOBAL uchar* a_out,
                                GLOBAL uchar* b_out, GLOBAL uchar* binary, PARAMS(RefineReduceParams) KARGS) {
-  const int x = GID_X, y = GID_Y;
-  if (x >= p.ow || y >= p.oh) return;
-  int ta = 0, tb = 0;
-  for (int k = 1; k < 7; ++k) {
-    const int row = adr_clampi(2 * y + k - 3, 0, p.h - 1) * p.w;
-    int ha = 0, hb = 0;
-    for (int q = 1; q < 7; ++q) {
-      const int i = row + adr_clampi(2 * x + q - 3, 0, p.w - 1), wq = refine_reduce_weight(q);
-      ha += (int)a[i] * wq;
-      hb += (int)b[i] * wq;
-    }
-    const int wk = refine_reduce_weight(k);
-    ta += ((ha + 64) >> 7) * wk;
-    tb += ((hb + 64) >> 7) * wk;
+  LOCAL uchar s_a[20 * 36];
+  LOCAL uchar s_b[20 * 36];
+  LOCAL uchar s_ha[20 * 16];
+  LOCAL uchar s_hb[20 * 16];
+  const int lx = LID_X, ly = LID_Y, lid = ly * 16 + lx;
+  const int ox0 = GROUP_X * 16, oy0 = GROUP_Y * 8;
+  const int sx0 = 2 * ox0 - 2, sy0 = 2 * oy0 - 2;
+  for (int k = lid; k < 20 * 36; k += 128) {
+    const int r = k / 36, c = k - r * 36;
+    const int sy = adr_clampi(sy0 + r, 0, p.h - 1);
+    const int sx = adr_clampi(sx0 + c, 0, p.w - 1);
+    const int i = sy * p.w + sx;
+    s_a[k] = a[i];
+    s_b[k] = b[i];
   }
+  BARRIER;
+  for (int k = lid; k < 20 * 16; k += 128) {
+    const int r = k >> 4, col = k & 15;
+    const int base = r * 36 + col * 2;
+    const int ha = ((int)s_a[base] + (int)s_a[base + 5]) * 2 + ((int)s_a[base + 1] + (int)s_a[base + 4]) * 17 +
+                   ((int)s_a[base + 2] + (int)s_a[base + 3]) * 45;
+    const int hb = ((int)s_b[base] + (int)s_b[base + 5]) * 2 + ((int)s_b[base + 1] + (int)s_b[base + 4]) * 17 +
+                   ((int)s_b[base + 2] + (int)s_b[base + 3]) * 45;
+    s_ha[k] = (uchar)((ha + 64) >> 7);
+    s_hb[k] = (uchar)((hb + 64) >> 7);
+  }
+  BARRIER;
+  const int x = ox0 + lx, y = oy0 + ly;
+  if (x >= p.ow || y >= p.oh) return;
+  const int r0 = ly * 2;
+  const int ta = ((int)s_ha[(r0 + 0) * 16 + lx] + (int)s_ha[(r0 + 5) * 16 + lx]) * 2 +
+                 ((int)s_ha[(r0 + 1) * 16 + lx] + (int)s_ha[(r0 + 4) * 16 + lx]) * 17 +
+                 ((int)s_ha[(r0 + 2) * 16 + lx] + (int)s_ha[(r0 + 3) * 16 + lx]) * 45;
+  const int tb = ((int)s_hb[(r0 + 0) * 16 + lx] + (int)s_hb[(r0 + 5) * 16 + lx]) * 2 +
+                 ((int)s_hb[(r0 + 1) * 16 + lx] + (int)s_hb[(r0 + 4) * 16 + lx]) * 17 +
+                 ((int)s_hb[(r0 + 2) * 16 + lx] + (int)s_hb[(r0 + 3) * 16 + lx]) * 45;
   const int va = (ta + 64) >> 7, o = y * p.ow + x;
   a_out[o] = (uchar)va;
   b_out[o] = (uchar)((tb + 64) >> 7);
@@ -36,11 +58,27 @@ KERNEL void refine_mask_reduce(GLOBAL const uchar* a, GLOBAL const uchar* b, GLO
 }
 
 /* classify_mask_blocks: 0 empty, 1 partial, 2 full, gated by a nonzero 2x2
- * group of the finer (still unmarked) class grid. */
+ * group of the finer (still unmarked) class grid.
+ * has_finer == 2: source is identical to the finer level's source, so 0/1/2
+ * and the gate follow directly from the 2x2 children in finer (exact). */
 KERNEL void refine_mask_classify(GLOBAL const uchar* source, GLOBAL const uchar* finer, GLOBAL uchar* classes,
                                  PARAMS(RefineClassifyParams) KARGS) {
   const int bx = GID_X, by = GID_Y;
   if (bx >= p.gw || by >= p.gh) return;
+  if (p.has_finer == 2) {
+    int any_nz = 0, all_full = 1;
+    for (int dy = 0; dy < 2; ++dy)
+      for (int dx = 0; dx < 2; ++dx) {
+        const int fx = 2 * bx + dx, fy = 2 * by + dy;
+        if (fx < p.fw && fy < p.fh) {
+          const int v = (int)finer[fy * p.fw + fx];
+          if (v != 0) any_nz = 1;
+          if (v != 2) all_full = 0;
+        }
+      }
+    classes[by * p.gw + bx] = (uchar)(!any_nz ? 0 : (all_full ? 2 : 1));
+    return;
+  }
   const int x0 = bx * p.block, y0 = by * p.block;
   const int ew = adr_mini(p.block, p.sw - x0), eh = adr_mini(p.block, p.sh - y0);
   int count = 0;
@@ -59,24 +97,43 @@ KERNEL void refine_mask_classify(GLOBAL const uchar* source, GLOBAL const uchar*
   classes[by * p.gw + bx] = (uchar)c;
 }
 
-/* Final classes (bit 4 when the coarser parent block is active) and
- * block_confidence (rounded block mean, sentinel 255 for inactive blocks). */
+/* Final classes (bit 4 when the coarser parent block is active),
+ * block_confidence (rounded block mean, sentinel 255 for inactive blocks),
+ * and workgroup-batched active-block compaction (eliminates refine_compact). */
 KERNEL void refine_mask_finalize(GLOBAL const uchar* gated, GLOBAL const uchar* parent, GLOBAL const uchar* confidence,
                                  GLOBAL uchar* classes, GLOBAL uchar* block_confidence,
+                                 GLOBAL ATOMIC_INT* active_counter, GLOBAL int* active_list,
                                  PARAMS(RefineFinalizeParams) KARGS) {
+  LOCAL int s_idx[256];
+  LOCAL ATOMIC_INT s_n[1];
+  LOCAL int s_base[1];
+  const int lx = LID_X, ly = LID_Y, lid = ly * 16 + lx;
+  if (lid == 0) ATOMIC_ADD(&s_n[0], -ATOMIC_ADD(&s_n[0], 0));
+  BARRIER;
   const int bx = GID_X, by = GID_Y;
-  if (bx >= p.gw || by >= p.gh) return;
-  const int i = by * p.gw + bx;
-  int c = gated[i];
-  if (p.has_parent && parent[(by / 2) * p.qw + bx / 2] != 0) c |= 4;
-  classes[i] = (uchar)c;
-  const int x0 = bx * p.block, y0 = by * p.block;
-  const int ew = adr_mini(p.block, p.pw - x0), eh = adr_mini(p.block, p.ph - y0);
-  int total = 0;
-  for (int yy = 0; yy < eh; ++yy)
-    for (int xx = 0; xx < ew; ++xx) total += confidence[(y0 + yy) * p.pw + x0 + xx];
-  const int count = ew * eh;
-  block_confidence[i] = (uchar)(c != 0 ? (total + count / 2) / count : 255);
+  if (bx < p.gw && by < p.gh) {
+    const int i = by * p.gw + bx;
+    int c = gated[i];
+    if (p.has_parent && parent[(by / 2) * p.qw + bx / 2] != 0) c |= 4;
+    classes[i] = (uchar)c;
+    if (c != 0) {
+      const int x0 = bx * p.block, y0 = by * p.block;
+      const int ew = adr_mini(p.block, p.pw - x0), eh = adr_mini(p.block, p.ph - y0);
+      int total = 0;
+      for (int yy = 0; yy < eh; ++yy)
+        for (int xx = 0; xx < ew; ++xx) total += confidence[(y0 + yy) * p.pw + x0 + xx];
+      const int count = ew * eh;
+      block_confidence[i] = (uchar)((total + count / 2) / count);
+      s_idx[ATOMIC_ADD(&s_n[0], 1)] = i;
+    } else {
+      block_confidence[i] = 255;
+    }
+  }
+  BARRIER;
+  const int n = ATOMIC_ADD(&s_n[0], 0);
+  if (lid == 0 && n > 0) s_base[0] = ATOMIC_ADD(active_counter, n);
+  BARRIER;
+  if (lid < n) active_list[s_base[0] + lid] = s_idx[lid];
 }
 
 /* ---------------------------------------------------------------------------
@@ -117,11 +174,7 @@ DEVICE_FN int refine_ray(GLOBAL const uchar* plane, int x, int y, int gw, int gh
 }
 
 /* Sum of absolute differences of four packed bytes. */
-DEVICE_FN int refine_sad4(uint a, uint b) {
-  int s = 0;
-  for (int c = 0; c < 32; c += 8) s += adr_absi((int)((a >> c) & 255u) - (int)((b >> c) & 255u));
-  return s;
-}
+DEVICE_FN int refine_sad4(uint a, uint b) { return adr_sad4(a, b); }
 
 /* Summary of values v[base + i*stride], i < count (dup: [v0,v0,v1,v2,v3]).
  * Writes the rounded mean and the span-adaptive mean/median blend. */
@@ -170,6 +223,14 @@ KERNEL void refine_blocks(GLOBAL const uint* current, GLOBAL const uint* referen
   LOCAL float s_factor[22];
   LOCAL int s_work[640];
   LOCAL int s_cost[44];
+  LOCAL int s_dup[44];
+  LOCAL int s_dx[44];
+  LOCAL int s_dy[44];
+  LOCAL int s_uk[44];
+  LOCAL int s_uc[44];
+  LOCAL int s_nu[3];
+  LOCAL uint s_cur[144];
+  LOCAL uchar s_pix[144];
   const int t = LID_X, threads = LSIZE_X;
   const int count = counter[0];
   const int w = p.w, h = p.h, gw = p.gw, gh = p.gh, block = p.block, units = p.units;
@@ -181,7 +242,7 @@ KERNEL void refine_blocks(GLOBAL const uint* current, GLOBAL const uint* referen
     const int lo0 = -px * units, lo1 = -py * units;
     const int hi0 = (w - ew - px) * units, hi1 = (h - eh - py) * units;
 
-    /* Phase 1: neighbours and rays, one task per 16-thread slice. */
+    /* Phase 1a: 3x3 neighbours decide main_branch before casting only the needed rays. */
     if (t < 9) {
       const int j = t, dx = j % 3 - 1, dy = j / 3 - 1;
       int nx = cx + dx, ny = cy + dy;
@@ -204,13 +265,6 @@ KERNEL void refine_blocks(GLOBAL const uint* current, GLOBAL const uint* referen
       s_inside[j] = in;
       s_weight[j] = (nx == cx && ny == cy ? 10 : 9) * ((int)confidence[ny * gw + nx] / 10);
       s_good[j] = good | (good2 << 1);
-    } else if (t >= 16 && t < 25) {
-      s_ray[t - 16] = refine_ray(confidence, cx, cy, gw, gh, t - 16, 235);
-    } else if (t >= 32 && t < 41) {
-      /* No coarse level: rays stop at the level threshold. */
-      if (!p.has_coarse) s_ray2[t - 32] = refine_ray(confidence, cx, cy, gw, gh, t - 32, p.threshold);
-    } else if (t >= 48 && t < 57) {
-      if (p.level >= 5 && both) s_clean[t - 48] = refine_ray(classes, cx, cy, gw, gh, t - 48, -1);
     }
     BARRIER;
 
@@ -222,6 +276,15 @@ KERNEL void refine_blocks(GLOBAL const uint* current, GLOBAL const uint* referen
     const int main_branch = good_count - (p.mode == 2 && any_good == 0 ? 1 : 0) > 0;
     const int fallback_count = (p.level < 5 || !both) ? 0 : (p.has_coarse ? 16 : 10);
     const int candidates = main_branch ? (p.has_coarse ? 22 : 11) : fallback_count;
+
+    /* Phase 1b: cast only the rays required by the taken branch. */
+    if (main_branch) {
+      if (t < 9) s_ray[t] = refine_ray(confidence, cx, cy, gw, gh, t, 235);
+    } else {
+      if (t < 9 && !p.has_coarse) s_ray2[t] = refine_ray(confidence, cx, cy, gw, gh, t, p.threshold);
+      else if (t >= 16 && t < 25 && p.level >= 5 && both) s_clean[t - 16] = refine_ray(classes, cx, cy, gw, gh, t - 16, -1);
+    }
+    BARRIER;
 
     /* Phase 2: candidates per (reference k, axis). */
     if (t < 4) {
@@ -307,28 +370,125 @@ KERNEL void refine_blocks(GLOBAL const uint* current, GLOBAL const uint* referen
       s_factor[fallback_count - 1] = (float)(-1 - logscale / 4) / 5.0f + 1.0f;
     }
     BARRIER;
+    if (main_branch && t < 2 * candidates) {
+      const int k = t / candidates, c = t % candidates;
+      const int dx = adr_round_div(s_cand[(k * 22 + c) * 2], units);
+      const int dy = adr_round_div(s_cand[(k * 22 + c) * 2 + 1], units);
+      s_dx[k * 22 + c] = dx;
+      s_dy[k * 22 + c] = dy;
+    }
+    BARRIER;
+    if (main_branch && t < 2 * candidates) {
+      const int k = t / candidates, c = t % candidates;
+      const int dx = s_dx[k * 22 + c], dy = s_dy[k * 22 + c];
+      int dup = -1;
+      for (int j = 0; j < c; ++j) {
+        if (s_dx[k * 22 + j] == dx && s_dy[k * 22 + j] == dy) {
+          dup = j;
+          break;
+        }
+      }
+      s_dup[k * 22 + c] = dup;
+    }
+    BARRIER;
+    if (main_branch && t == 0) {
+      int nu = 0;
+      for (int k = 0; k < 2; ++k) {
+        int nk = 0;
+        if (k ? p.valid1 : p.valid0) {
+          for (int c = 0; c < candidates; ++c)
+            if (s_dup[k * 22 + c] < 0) ++nk;
+          if (nk > 1) {
+            for (int c = 0; c < candidates; ++c) {
+              if (s_dup[k * 22 + c] < 0) {
+                s_uk[nu] = k;
+                s_uc[nu] = c;
+                ++nu;
+              }
+            }
+          }
+        }
+        s_nu[1 + k] = nk;
+      }
+      s_nu[0] = nu;
+    }
+    BARRIER;
+    if (main_branch && s_nu[0] == 0) {
+      /* Fast path: every valid reference has at most 1 unique candidate (c = 0). */
+      if (t < 2 && (t ? p.valid1 : p.valid0)) {
+        const int k = t;
+        GLOBAL short* output = k ? output1 : output0;
+        const int dx = s_dx[k * 22], dy = s_dy[k * 22];
+        int any_ok = 0;
+        for (int j = 0; j < 9; ++j) {
+          const int sx = s_nb[j * 2], sy = s_nb[j * 2 + 1], tx = sx + dx, ty = sy + dy;
+          const int nw = adr_mini(block, w - sx), nh = adr_mini(block, h - sy);
+          if (s_inside[j] && tx >= 0 && ty >= 0 && tx + nw <= w && ty + nh <= h) {
+            any_ok = 1;
+            break;
+          }
+        }
+        if (any_ok) {
+          output[cell * 2] = (short)s_cand[(k * 22) * 2];
+          output[cell * 2 + 1] = (short)s_cand[(k * 22) * 2 + 1];
+        } else {
+          GLOBAL const short* initial = k ? initial1 : initial0;
+          output[cell * 2] = initial[cell * 2];
+          output[cell * 2 + 1] = initial[cell * 2 + 1];
+        }
+      }
+      BARRIER;
+      continue;
+    }
+    if (main_branch && block <= 4 && s_nu[0] > 0) {
+      const int b2 = block * block;
+      const int total_p = 9 * b2;
+      for (int i = t; i < total_p; i += threads) {
+        const int j = i / b2, q = i - j * b2;
+        if (!s_inside[j] || s_weight[j] == 0) continue;
+        const int yy = q / block, xx = q - yy * block;
+        const int sx = s_nb[j * 2] + xx, sy = s_nb[j * 2 + 1] + yy;
+        if (sx < w && sy < h) {
+          const int pi = sy * w + sx;
+          s_cur[i] = current[pi];
+          s_pix[i] = pixel[pi];
+        }
+      }
+      BARRIER;
+    }
 
-    /* Phase 3: candidate costs. */
+    /* Phase 3: candidate costs (compacted over unique valid candidates with >1 choice). */
     if (main_branch) {
-      const int items = 2 * candidates * 9;
+      const int items = s_nu[0] * 9;
+      const int b2 = block * block;
       for (int i = t; i < items; i += threads) {
-        const int k = i / (candidates * 9), r = i % (candidates * 9), c = r / 9, j = r % 9;
-        if (!(k ? p.valid1 : p.valid0)) continue;
+        const int u = i / 9, j = i - u * 9;
+        const int k = s_uk[u], c = s_uc[u];
         GLOBAL const uint* reference = k ? reference1 : reference0;
-        const int dx = adr_round_div(s_cand[(k * 22 + c) * 2], units);
-        const int dy = adr_round_div(s_cand[(k * 22 + c) * 2 + 1], units);
+        const int dx = s_dx[k * 22 + c];
+        const int dy = s_dy[k * 22 + c];
         const int sx = s_nb[j * 2], sy = s_nb[j * 2 + 1], tx = sx + dx, ty = sy + dy;
         const int nw = adr_mini(block, w - sx), nh = adr_mini(block, h - sy);
         const int good = s_inside[j] && tx >= 0 && ty >= 0 && tx + nw <= w && ty + nh <= h;
         int sad = 0;
-        if (good) {
-          for (int yy = 0; yy < nh; ++yy) {
-            const int srow = (sy + yy) * w + sx, trow = (ty + yy) * w + tx;
-            for (int xx = 0; xx < nw; ++xx)
-              sad += refine_sad4(current[srow + xx], reference[trow + xx]) * (int)pixel[srow + xx];
+        if (good && s_weight[j] != 0) {
+          if (block <= 4) {
+            const int base_p = j * b2;
+            for (int yy = 0; yy < nh; ++yy) {
+              const int trow = (ty + yy) * w + tx;
+              const int lrow = base_p + yy * block;
+              for (int xx = 0; xx < nw; ++xx)
+                sad += refine_sad4(s_cur[lrow + xx], reference[trow + xx]) * (int)s_pix[lrow + xx];
+            }
+          } else {
+            for (int yy = 0; yy < nh; ++yy) {
+              const int srow = (sy + yy) * w + sx, trow = (ty + yy) * w + tx;
+              for (int xx = 0; xx < nw; ++xx)
+                sad += refine_sad4(current[srow + xx], reference[trow + xx]) * (int)pixel[srow + xx];
+            }
           }
         }
-        s_work[i] = good ? (sad >> 8) * s_weight[j] : -1;
+        s_work[(k * candidates + c) * 9 + j] = good ? (sad >> 8) * s_weight[j] : -1;
       }
     } else if (candidates) {
       const int items = candidates * block;
@@ -370,15 +530,31 @@ KERNEL void refine_blocks(GLOBAL const uint* current, GLOBAL const uint* referen
       if (t < 2 * candidates) {
         const int k = t / candidates, c = t % candidates;
         if (k ? p.valid1 : p.valid0) {
-          int total = 0, n = 0;
-          for (int j = 0; j < 9; ++j) {
-            const int v = s_work[(k * candidates + c) * 9 + j];
-            if (v >= 0) {
-              total += v;
-              ++n;
+          if (s_dup[k * 22 + c] >= 0) {
+            s_cost[k * 22 + c] = REFINE_INT_MAX;
+          } else if (s_nu[1 + k] == 1) {
+            const int dx = s_dx[k * 22 + c], dy = s_dy[k * 22 + c];
+            int any_ok = 0;
+            for (int j = 0; j < 9; ++j) {
+              const int sx = s_nb[j * 2], sy = s_nb[j * 2 + 1], tx = sx + dx, ty = sy + dy;
+              const int nw = adr_mini(block, w - sx), nh = adr_mini(block, h - sy);
+              if (s_inside[j] && tx >= 0 && ty >= 0 && tx + nw <= w && ty + nh <= h) {
+                any_ok = 1;
+                break;
+              }
             }
+            s_cost[k * 22 + c] = any_ok ? 0 : REFINE_INT_MAX;
+          } else {
+            int total = 0, n = 0;
+            for (int j = 0; j < 9; ++j) {
+              const int v = s_work[(k * candidates + c) * 9 + j];
+              if (v >= 0) {
+                total += v;
+                ++n;
+              }
+            }
+            s_cost[k * 22 + c] = n > 0 ? (total + n / 2) / n : REFINE_INT_MAX;
           }
-          s_cost[k * 22 + c] = n > 0 ? (total + n / 2) / n : REFINE_INT_MAX;
         }
       }
     } else if (t < candidates) {

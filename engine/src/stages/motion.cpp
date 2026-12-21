@@ -103,29 +103,63 @@ Tensor byte_texture(Device& device, const Tensor& current, int block) {
 }
 
 // coarse_motion_search. gate: blocks whose gate is zero keep the prior. list:
-// only blocks list[0..count) are searched and written into *into.
+// only blocks list[0..count) are searched and written into *into (and *err_into if given).
 Search packed_search(Device& device, const Tensor& current, const Tensor& reference, const Tensor& prior,
                      const Tensor& penalty, const Tensor& texture, const Tensor* gate, int scale, int blend_amount,
-                     const Tensor* list = nullptr, const Tensor* count = nullptr, Tensor* into = nullptr) {
+                     const Tensor* list = nullptr, const Tensor* count = nullptr, Tensor* into = nullptr,
+                     const Tensor* up_error = nullptr, Tensor* err_into = nullptr) {
   MotionSearchParams p = search_params(current, penalty, 8);
   require(p.h >= 8 && p.w >= 8, "motion: packed search requires complete 8x8 blocks");
   require(prior.dim(0) == p.gh && prior.dim(1) == p.gw, "motion: prior does not match the 8x8 block grid");
   require(p.ph / 2 <= p.h - 8 && p.pw / 2 <= p.w - 8, "motion: search window too large for the analysis image");
   require(p.ph * p.pw <= 1024, "motion: search window too large");
-  p.scale = scale, p.blend_amount = blend_amount, p.gated = list ? 2 : gate ? 1 : 0, p.threshold = -1;
-  // Strip width 4 (motion_packed_search_4); 5 for 13/25-wide windows measured
-  // equal overall (Metal slightly faster, OpenCL slightly slower).
+  p.scale = scale, p.blend_amount = blend_amount, p.gated = list ? 2 : gate ? 1 : 0;
+  p.threshold = (!gate && up_error) ? 1 : -1;
+  // Strip width 4 (motion_packed_search_4).
   const int strip = 4;
   strip_layout(p, strip);
   Search out;
   out.vectors = into ? *into : empty(device, DType::i16, {p.gh, p.gw, 2});
-  out.error = empty(device, DType::u8, {p.gh, p.gw});
+  out.error = err_into ? *err_into : empty(device, DType::u8, {p.gh, p.gw});
   out.texture = texture;
-  device.launch("motion_packed_search_" + std::to_string(strip), grid1(size_t(grid_size(p.gh * p.gw, p.bpg)) * p.tpb * p.bpg),
+  const Buffer* gate_buf = gate ? gate->b() : up_error ? up_error->b() : prior.b();
+  const int full_groups = grid_size(p.gh * p.gw, p.bpg);
+  const int groups = list ? std::min(full_groups, 512) : full_groups;
+  if (list) p.block = groups;
+  device.launch("motion_packed_search_" + std::to_string(strip), grid1(size_t(groups) * p.tpb * p.bpg),
           Dim3{p.tpb * p.bpg, 1, 1},
-          {current.b(), reference.b(), prior.b(), penalty.b(), gate ? gate->b() : prior.b(), texture.b(),
+          {current.b(), reference.b(), prior.b(), penalty.b(), gate_buf, texture.b(),
            list ? list->b() : prior.b(), count ? count->b() : prior.b(), out.vectors.b(), out.error.b()},
           p);
+  return out;
+}
+
+// Self-checking 3x3 packed search at fine levels (L1/L0): clean interior blocks
+// with smooth 3x3 priors and verified strict local minima finish in 3x3; hard blocks
+// (motion boundaries, dirt/stains, borders, high residual, or descending +-2 neighbors)
+// escalate automatically to exact motion_packed_search_4.
+Search packed_search_adaptive_3x3(Device& device, const Tensor& current, const Tensor& reference, const Tensor& prior,
+                                  const Tensor& penalty, const Tensor& texture, const Tensor& up_error, int scale,
+                                  int blend_amount, Tensor& hard_list, const Tensor& hard_count) {
+  MotionSearchParams p = search_params(current, penalty, 8);
+  require(p.h >= 8 && p.w >= 8, "motion: packed search requires complete 8x8 blocks");
+  require(prior.dim(0) == p.gh && prior.dim(1) == p.gw, "motion: prior does not match the 8x8 block grid");
+  require(p.ph / 2 <= p.h - 8 && p.pw / 2 <= p.w - 8, "motion: search window too large for the analysis image");
+  p.scale = scale, p.blend_amount = blend_amount;
+  p.gated = 24;      // max up_error to attempt 3x3
+  p.threshold = 16;  // max texture-normalized error to accept
+  p.nsx = 1;         // verify +-2 outer neighbors when winner != (0,0)
+  p.bpg = 4;         // 3x3 prior smoothness tolerance (4 * units)
+  p.tpb = 384;       // max raw best_sad to accept
+  Search out;
+  out.vectors = empty(device, DType::i16, {p.gh, p.gw, 2});
+  out.error = empty(device, DType::u8, {p.gh, p.gw});
+  out.texture = texture;
+  hard_list = empty(device, DType::i32, {std::max(p.gh * p.gw, 1)});
+  device.launch("motion_packed_search_3x3_escalate", grid1(size_t(p.gh) * p.gw), Dim3{64, 1, 1},
+                {current.b(), reference.b(), prior.b(), penalty.b(), up_error.b(), texture.b(), out.vectors.b(),
+                 out.error.b(), hard_list.b(), hard_count.b()},
+                p);
   return out;
 }
 
@@ -153,6 +187,11 @@ Search byte_search(Device& device, const Tensor& current, const Tensor& referenc
   Search out;
   out.vectors = empty(device, DType::i16, {p.gh, p.gw, 2});
   out.error = empty(device, DType::u8, {p.gh, p.gw});
+  if (block == 16 && strip == 3 && !want_texture && !gate && p.pw == 3 && p.ph == 3) {
+    device.launch("motion_byte_search_16_3_fused", grid1(size_t(p.gh) * p.gw), Dim3{64, 1, 1},
+                  {current.b(), reference.b(), prior.b(), penalty.b(), out.vectors.b(), out.error.b()}, p);
+    return out;
+  }
   // Only the 16-pixel search uses texture (penalty factor); the others compute it on request.
   const bool texture_needed = block == 16 || want_texture;
   out.texture = texture_needed ? byte_texture(device, current, block) : empty(device, DType::u8, {p.gh, p.gw});
@@ -172,7 +211,8 @@ int upsample_tpb(int block, int channels) { return channels == 4 ? 4 : block == 
 // upsample_motion_candidates (channels 4) or upsample_byte_motion (channels 1).
 // texture: packed only; also returns the level's block texture (fused kernel).
 Search upsample(Device& device, const Tensor& current, const Tensor& reference, const Tensor& coarse, int block,
-                int channels, int units, int agreement, int early, Tensor* texture = nullptr) {
+                int channels, int units, int agreement, int early, Tensor* texture = nullptr,
+                bool compute_texture = true) {
   const int h = current.dim(0), w = current.dim(1), gh = (h + block - 1) / block, gw = (w + block - 1) / block;
   require(h >= block && w >= block, "motion: upsampling requires complete blocks");
   require(coarse.dim(0) == (h + 2 * block - 1) / (2 * block) && coarse.dim(1) == (w + 2 * block - 1) / (2 * block),
@@ -185,11 +225,13 @@ Search upsample(Device& device, const Tensor& current, const Tensor& reference, 
   Search out;
   out.vectors = empty(device, DType::i16, {gh, gw, 2});
   out.error = empty(device, DType::u8, {gh, gw});
-  if (texture) {
+  if (texture || channels == 4) {
     require(channels == 4 && block == 8, "motion: fused texture is for packed upsampling");
-    *texture = empty(device, DType::u8, {gh, gw});
+    if (texture && compute_texture) *texture = empty(device, DType::u8, {gh, gw});
+    p.tpb = (texture && compute_texture) ? 4 : 0;
+    const Buffer* tex_buf = (texture && compute_texture) ? texture->b() : out.error.b();
     device.launch("motion_upsample_packed", grid1(size_t(grid_size(gh * gw, 32)) * kGroupThreads), kGroup1,
-            {current.b(), reference.b(), coarse.b(), out.vectors.b(), out.error.b(), texture->b()}, p);
+                  {current.b(), reference.b(), coarse.b(), out.vectors.b(), out.error.b(), tex_buf}, p);
     return out;
   }
   require(channels == 1, "motion: packed upsampling requires the fused texture output");
@@ -211,12 +253,20 @@ Tensor global_mode(Device& device, const Tensor& vectors, int qx, int qy, Tensor
   MotionGlobalParams p{int(vectors.numel() / 2), qx, qy, 0, 0};
   require(int64_t(p.n) * 5 < (int64_t(1) << 31), "motion: global mode field too large");
   if (rows) {
-    p.gh = vectors.dim(0), p.gw = vectors.dim(1);
-    *rows = empty(device, DType::i16, {p.gh, 2});
+    const int gh = vectors.dim(0), gw = vectors.dim(1);
+    *rows = empty(device, DType::i16, {gh, 2});
     *count = empty(device, DType::i32, {1});
+    if (gh > 20) {
+      MotionGridParams rp{gh, gw};
+      device.launch("motion_row_candidates", grid1(size_t(gh) * 64), Dim3{64, 1, 1}, {vectors.b(), rows->b()}, rp);
+      p.gh = 1;  // reset retest_count[0] = 0; p.gw == 0 skips inline row loop
+    } else {
+      p.gh = gh;
+      p.gw = gw;
+    }
   }
   device.launch("motion_global_mode", grid1(kGroupThreads), kGroup1,
-          {vectors.b(), out.b(), rows ? rows->b() : out.b(), count ? count->b() : out.b()}, p);
+                {vectors.b(), out.b(), rows ? rows->b() : out.b(), count ? count->b() : out.b()}, p);
   return out;
 }
 
@@ -229,7 +279,7 @@ struct Regularized {
 Regularized regularize(Device& device, const Tensor& current, const Tensor& reference, const Tensor& prior,
                        const Tensor& block_error, const Tensor& global_vector, const Tensor& rows,
                        const Tensor& count, const Tensor& penalty, const Tensor& texture, int scale, float repair_amount,
-                       int blend_amount) {
+                       int blend_amount, bool exact_error_bound = true) {
   const int h = current.dim(0), w = current.dim(1), gh = (h + 7) / 8, gw = (w + 7) / 8;
   require(prior.dim(0) == gh && prior.dim(1) == gw, "motion: regularization grid mismatch");
   Regularized out;
@@ -237,17 +287,16 @@ Regularized regularize(Device& device, const Tensor& current, const Tensor& refe
   out.retested = empty(device, DType::u8, {gh, gw});
   out.vectors = empty(device, DType::i16, {gh, gw, 2});
   Tensor list = empty(device, DType::i32, {gh * gw});
-  MotionRegularizeParams p{h, w, gh, gw, scale, 40, 20, 2, penalty.dim(0) + penalty.dim(1), repair_amount, 2, 128};
-  p.bpg = kGroupThreads / p.tpb;
-  require(p.bpg <= 128 && 64 % p.tpb == 0, "motion: regularize segment size");
-  device.launch("motion_regularize", grid1(size_t(grid_size(gh * gw, p.bpg)) * kGroupThreads), kGroup1,
+  MotionRegularizeParams p{h, w, gh, gw, scale, 40, 20, 2, penalty.dim(0) + penalty.dim(1), repair_amount,
+                           exact_error_bound ? 1 : 0, 32};
+  device.launch("motion_regularize", grid1(size_t(gh) * gw), Dim3{64, 1, 1},
           {current.b(), reference.b(), prior.b(), block_error.b(), global_vector.b(), rows.b(), texture.b(),
            out.selected.b(), out.retested.b(), out.vectors.b(), list.b(), count.b()},
           p);
   profile_step(device, "  regularize kernel");
   // Retest search of the listed blocks, written in place into out.vectors.
   packed_search(device, current, reference, out.selected, penalty, texture, nullptr, scale, blend_amount, &list, &count,
-                &out.vectors);
+                &out.vectors, exact_error_bound ? &out.retested : nullptr);
   return out;
 }
 
@@ -319,13 +368,29 @@ PairMotion estimate_pair(Device& device, const Prepared& current, const Prepared
     const int scale = 1 << level;
     const std::string tag = "L" + std::to_string(level) + " ";
     profile_step(device, "start");
-    Tensor texture;
-    if (index) flow = upsample(device, a, b, flow, 8, 4, 2 * scale, 16, 40, &texture).vectors;
-    else texture = packed_texture(device, a);
+    Tensor texture, up_err;
+    if (index) {
+      Search up = upsample(device, a, b, flow, 8, 4, 2 * scale, 16, 40, &texture);
+      flow = std::move(up.vectors);
+      up_err = std::move(up.error);
+    } else {
+      texture = packed_texture(device, a);
+    }
     profile_step(device, tag + "upsample");
     Tensor table = penalty_table(device, config.windows[index].first, config.windows[index].second,
                                  config.penalties[index]);
-    Search search = packed_search(device, a, b, flow, table, texture, nullptr, scale, 4);
+    const bool use_adaptive = index > 0 && level <= 1 && table.dim(0) >= 5 && table.dim(1) >= 5;
+    Search search;
+    if (use_adaptive) {
+      Tensor hard_list;
+      Tensor hard_count = zeros(device, DType::i32, {1});
+      search = packed_search_adaptive_3x3(device, a, b, flow, table, texture, up_err, scale, 4, hard_list, hard_count);
+      packed_search(device, a, b, flow, table, texture, nullptr, scale, 4, &hard_list, &hard_count, &search.vectors,
+                    &up_err, &search.error);
+    } else {
+      search = packed_search(device, a, b, flow, table, texture, nullptr, scale, 4, nullptr, nullptr, nullptr,
+                             index ? &up_err : nullptr);
+    }
     profile_step(device, tag + "search");
     Tensor rows, count;
     Tensor global_vector = global_mode(device, search.vectors, 2 * scale, 2 * scale, &rows, &count);
@@ -358,8 +423,44 @@ PairMotion estimate_pair(Device& device, const Prepared& current, const Prepared
       const std::string tag = "B" + std::to_string(block) + " ";
       Search up = upsample(device, a, b, flow, block, 1, 1, 8, 52);
       profile_step(device, tag + "upsample");
-      Tensor gate = filter_error(device, up.error);
-      search = byte_search(device, a, b, up.vectors, table, block, 4, &up.error, &gate, &thresholds, index - 1, false);
+      if ((a.dim(1) & 3) == 0 && ((block == 8 && ((table.dim(0) == 9 && table.dim(1) == 9) ||
+                                                  (table.dim(0) == 5 && table.dim(1) == 5))) ||
+                                  (block == 4 && table.dim(0) == 5 && table.dim(1) == 5))) {
+        MotionSearchParams p = search_params(a, table, block);
+        p.scale = 1, p.blend_amount = 4, p.gated = 2, p.threshold = index - 1;
+        search.vectors = empty(device, DType::i16, {p.gh, p.gw, 2});
+        search.error = empty(device, DType::u8, {p.gh, p.gw});
+        Tensor active_list = empty(device, DType::i32, {std::max(p.gh * p.gw, 1)});
+        Tensor active_count = zeros(device, DType::i32, {1});
+        MotionFilterCompactParams fp{p.gh, p.gw, index - 1};
+        device.launch("motion_filter_compact", grid2(p.gw, p.gh), kGroup2,
+                      {up.error.b(), up.vectors.b(), thresholds.b(), search.vectors.b(), search.error.b(),
+                       active_list.b(), active_count.b()},
+                      fp);
+        if (block == 4) {
+          const int full_groups = grid_size(p.gh * p.gw, 64);
+          const int groups = std::min(full_groups, 512);
+          p.block = groups * 64;
+          device.launch("motion_byte_search_4_5_list", grid1(size_t(groups) * 64), Dim3{64, 1, 1},
+                        {a.b(), b.b(), up.vectors.b(), table.b(), active_list.b(), active_count.b(),
+                         search.vectors.b(), search.error.b()},
+                        p);
+        } else {
+          const int strip = table.dim(0) == 9 ? 9 : 5;
+          strip_layout(p, strip);
+          const int full_groups = grid_size(p.gh * p.gw, p.bpg);
+          const int groups = std::min(full_groups, 512);
+          p.block = groups;
+          device.launch(strip == 9 ? "motion_byte_search_8_9_list" : "motion_byte_search_8_5_list",
+                        grid1(size_t(groups) * p.tpb * p.bpg), Dim3{p.tpb * p.bpg, 1, 1},
+                        {a.b(), b.b(), up.vectors.b(), table.b(), active_list.b(), active_count.b(),
+                         search.vectors.b(), search.error.b()},
+                        p);
+        }
+      } else {
+        Tensor gate = filter_error(device, up.error);
+        search = byte_search(device, a, b, up.vectors, table, block, 4, &up.error, &gate, &thresholds, index - 1, false);
+      }
       profile_step(device, tag + "search");
     }
     out.levels.push_back(search.vectors);
@@ -367,6 +468,233 @@ PairMotion estimate_pair(Device& device, const Prepared& current, const Prepared
   }
   out.vectors = flow;
   return out;
+}
+
+std::vector<PairMotion> estimate_pairs_batch(Device& device, const Prepared& current,
+                                             const std::vector<const Prepared*>& references,
+                                             const std::vector<Tensor>& seeds,
+                                             const std::vector<int>& noise_source) {
+  const size_t n = references.size();
+  require(seeds.size() == n && noise_source.size() == n, "motion: batch argument count mismatch");
+  if (n == 0) return {};
+  if (n == 1) return {estimate_pair(device, current, *references[0], seeds[0], nullptr)};
+  const int levels = int(current.packed.size());
+  require(levels >= 4 && levels <= 7, "motion: the pair search requires four to seven pyramid levels");
+  for (size_t i = 0; i < n; ++i) {
+    require(int(references[i]->packed.size()) == levels,
+            "motion: the pair search requires four to seven pyramid levels");
+    require(current.half_luma.shape == references[i]->half_luma.shape, "motion: analysis dimensions must agree");
+    require(seeds[i].dtype == DType::i16, "motion: seed must be int16");
+  }
+  const Config config = default_config(levels);
+  const int byte_count = levels == 7 ? 2 : 3;
+  // Pre-fetch cached penalty tables outside the concurrent scope so first-use uploads never break encoding.
+  std::vector<Tensor> packed_tables(levels), byte_tables(byte_count);
+  for (int index = 0; index < levels; ++index)
+    packed_tables[index] =
+        penalty_table(device, config.windows[index].first, config.windows[index].second, config.penalties[index]);
+  for (int index = 0; index < byte_count; ++index)
+    byte_tables[index] = penalty_table(device, config.byte_windows[index].first, config.byte_windows[index].second,
+                                       config.byte_penalties[index]);
+
+  std::vector<PairMotion> outs(n);
+  std::vector<Tensor> flows = seeds;
+  device.begin_concurrent();
+  for (int index = 0; index < levels; ++index) {
+    const int level = levels - 1 - index;
+    const Tensor& a = current.packed[level];
+    for (size_t i = 0; i < n; ++i)
+      require(a.shape == references[i]->packed[level].shape, "motion: analysis dimensions must agree");
+    const int scale = 1 << level;
+    const bool use_adaptive = index > 0 && level <= 1 && packed_tables[index].dim(0) >= 5 &&
+                              packed_tables[index].dim(1) >= 5;
+    Tensor shared_tex;
+    std::vector<Tensor> up_errs(n);
+    std::vector<Tensor> hard_counts(n);
+    if (index) {
+      for (size_t i = 0; i < n; ++i) {
+        Search up = upsample(device, a, references[i]->packed[level], flows[i], 8, 4, 2 * scale, 16, 40,
+                             i == 0 ? &shared_tex : nullptr, i == 0);
+        flows[i] = std::move(up.vectors);
+        up_errs[i] = std::move(up.error);
+        if (use_adaptive) hard_counts[i] = zeros(device, DType::i32, {1});
+      }
+    } else {
+      shared_tex = packed_texture(device, a);
+    }
+    device.barrier();
+
+    std::vector<Search> searches(n);
+    if (use_adaptive) {
+      std::vector<Tensor> hard_lists(n);
+      for (size_t i = 0; i < n; ++i) {
+        searches[i] = packed_search_adaptive_3x3(device, a, references[i]->packed[level], flows[i],
+                                                 packed_tables[index], shared_tex, up_errs[i], scale, 4,
+                                                 hard_lists[i], hard_counts[i]);
+      }
+      device.barrier();
+      for (size_t i = 0; i < n; ++i) {
+        packed_search(device, a, references[i]->packed[level], flows[i], packed_tables[index], shared_tex, nullptr,
+                      scale, 4, &hard_lists[i], &hard_counts[i], &searches[i].vectors, &up_errs[i],
+                      &searches[i].error);
+      }
+      device.barrier();
+    } else {
+      for (size_t i = 0; i < n; ++i) {
+        searches[i] = packed_search(device, a, references[i]->packed[level], flows[i], packed_tables[index], shared_tex,
+                                    nullptr, scale, 4, nullptr, nullptr, nullptr, index ? &up_errs[i] : nullptr);
+      }
+      device.barrier();
+    }
+
+    std::vector<Tensor> rows(n), counts(n), globals(n);
+    for (size_t i = 0; i < n; ++i)
+      globals[i] = global_mode(device, searches[i].vectors, 2 * scale, 2 * scale, &rows[i], &counts[i]);
+    device.barrier();
+
+    const int h = a.dim(0), w = a.dim(1), gh = (h + 7) / 8, gw = (w + 7) / 8;
+    MotionRegularizeParams rp{h,
+                              w,
+                              gh,
+                              gw,
+                              scale,
+                              40,
+                              20,
+                              2,
+                              int(packed_tables[index].dim(0) + packed_tables[index].dim(1)),
+                              config.regularization[index],
+                              1,
+                              32};
+    std::vector<Tensor> reg_sel(n), reg_ret(n), reg_vec(n), reg_list(n);
+    for (size_t i = 0; i < n; ++i) {
+      reg_sel[i] = empty(device, DType::i16, {gh, gw, 2});
+      reg_ret[i] = empty(device, DType::u8, {gh, gw});
+      reg_vec[i] = empty(device, DType::i16, {gh, gw, 2});
+      reg_list[i] = empty(device, DType::i32, {gh * gw});
+      device.launch("motion_regularize", grid1(size_t(gh) * gw), Dim3{64, 1, 1},
+                    {a.b(), references[i]->packed[level].b(), searches[i].vectors.b(), searches[i].error.b(),
+                     globals[i].b(), rows[i].b(), shared_tex.b(), reg_sel[i].b(), reg_ret[i].b(), reg_vec[i].b(),
+                     reg_list[i].b(), counts[i].b()},
+                    rp);
+    }
+    device.barrier();
+
+    for (size_t i = 0; i < n; ++i) {
+      packed_search(device, a, references[i]->packed[level], reg_sel[i], packed_tables[index], shared_tex, nullptr,
+                    scale, 4, &reg_list[i], &counts[i], &reg_vec[i], &reg_ret[i]);
+    }
+    device.barrier();
+
+    for (size_t i = 0; i < n; ++i) {
+      if (index == 2) outs[i].history = reg_vec[i];
+      if (index == 3 && levels != 4) outs[i].scene_error = searches[i].error;
+      if (index < levels - 1) outs[i].levels.push_back(reg_vec[i]);
+      flows[i] = reg_vec[i];
+    }
+  }
+
+  const Tensor& a = current.half_luma;
+  const int blocks[3] = {16, 8, 4};
+  std::vector<Tensor> thresholds(n);
+  for (int index = 0; index < byte_count; ++index) {
+    const int block = blocks[index];
+    const Tensor& table = byte_tables[index];
+    std::vector<Search> searches(n);
+    if (index == 0) {
+      for (size_t i = 0; i < n; ++i)
+        searches[i] = byte_search(device, a, references[i]->half_luma, flows[i], table, block, 4, nullptr, nullptr,
+                                  nullptr, -1, false);
+      device.barrier();
+      bool has_dependent = false;
+      for (size_t i = 0; i < n; ++i) {
+        if (noise_source[i] < 0) {
+          noise_thresholds(device, searches[i].error, nullptr, outs[i].motion_noise, thresholds[i]);
+        } else {
+          has_dependent = true;
+        }
+        if (levels == 4) outs[i].scene_error = searches[i].error;
+      }
+      if (has_dependent) {
+        device.barrier();
+        for (size_t i = 0; i < n; ++i) {
+          if (noise_source[i] >= 0) {
+            noise_thresholds(device, searches[i].error, &outs[noise_source[i]].motion_noise, outs[i].motion_noise,
+                             thresholds[i]);
+          }
+        }
+      }
+      device.barrier();
+    } else {
+      const bool use_list = (a.dim(1) & 3) == 0 && ((block == 8 && ((table.dim(0) == 9 && table.dim(1) == 9) ||
+                                                                     (table.dim(0) == 5 && table.dim(1) == 5))) ||
+                                                    (block == 4 && table.dim(0) == 5 && table.dim(1) == 5));
+      std::vector<Search> ups(n);
+      std::vector<Tensor> active_lists(n), active_counts(n);
+      MotionSearchParams p = search_params(a, table, block);
+      for (size_t i = 0; i < n; ++i) {
+        ups[i] = upsample(device, a, references[i]->half_luma, flows[i], block, 1, 1, 8, 52);
+        if (use_list) active_counts[i] = zeros(device, DType::i32, {1});
+      }
+      device.barrier();
+
+      if (use_list) {
+        p.scale = 1, p.blend_amount = 4, p.gated = 2, p.threshold = index - 1;
+        MotionFilterCompactParams fp{p.gh, p.gw, index - 1};
+        for (size_t i = 0; i < n; ++i) {
+          searches[i].vectors = empty(device, DType::i16, {p.gh, p.gw, 2});
+          searches[i].error = empty(device, DType::u8, {p.gh, p.gw});
+          active_lists[i] = empty(device, DType::i32, {std::max(p.gh * p.gw, 1)});
+          device.launch("motion_filter_compact", grid2(p.gw, p.gh), kGroup2,
+                        {ups[i].error.b(), ups[i].vectors.b(), thresholds[i].b(), searches[i].vectors.b(),
+                         searches[i].error.b(), active_lists[i].b(), active_counts[i].b()},
+                        fp);
+        }
+        device.barrier();
+        if (block == 4) {
+          const int full_groups = grid_size(p.gh * p.gw, 64);
+          const int groups = std::min(full_groups, 512);
+          p.block = groups * 64;
+          for (size_t i = 0; i < n; ++i) {
+            device.launch("motion_byte_search_4_5_list", grid1(size_t(groups) * 64), Dim3{64, 1, 1},
+                          {a.b(), references[i]->half_luma.b(), ups[i].vectors.b(), table.b(), active_lists[i].b(),
+                           active_counts[i].b(), searches[i].vectors.b(), searches[i].error.b()},
+                          p);
+          }
+        } else {
+          const int strip = table.dim(0) == 9 ? 9 : 5;
+          strip_layout(p, strip);
+          const int full_groups = grid_size(p.gh * p.gw, p.bpg);
+          const int groups = std::min(full_groups, 512);
+          p.block = groups;
+          const char* kname = strip == 9 ? "motion_byte_search_8_9_list" : "motion_byte_search_8_5_list";
+          for (size_t i = 0; i < n; ++i) {
+            device.launch(kname,
+                          grid1(size_t(groups) * p.tpb * p.bpg), Dim3{p.tpb * p.bpg, 1, 1},
+                          {a.b(), references[i]->half_luma.b(), ups[i].vectors.b(), table.b(), active_lists[i].b(),
+                           active_counts[i].b(), searches[i].vectors.b(), searches[i].error.b()},
+                          p);
+          }
+        }
+        device.barrier();
+      } else {
+        std::vector<Tensor> gates(n);
+        for (size_t i = 0; i < n; ++i) gates[i] = filter_error(device, ups[i].error);
+        device.barrier();
+        for (size_t i = 0; i < n; ++i) {
+          searches[i] = byte_search(device, a, references[i]->half_luma, ups[i].vectors, table, block, 4, &ups[i].error,
+                                    &gates[i], &thresholds[i], index - 1, false);
+        }
+        device.barrier();
+      }
+    }
+    for (size_t i = 0; i < n; ++i) {
+      outs[i].levels.push_back(searches[i].vectors);
+      flows[i] = searches[i].vectors;
+    }
+  }
+  device.end_concurrent();
+  for (size_t i = 0; i < n; ++i) outs[i].vectors = flows[i];
+  return outs;
 }
 
 Tensor reduce_motion_vectors(Device& device, const Tensor& source) {
@@ -419,7 +747,7 @@ std::vector<Tensor> debug_regularize(Device& device, const std::vector<Tensor>& 
   Tensor rows, count;
   global_mode(device, in.at(2), 2, 2, &rows, &count);
   Regularized r = regularize(device, in.at(0), in.at(1), in.at(2), in.at(3), in.at(4), rows, count, in.at(5),
-                             packed_texture(device, in.at(0)), int(s.at(0)), float(s.at(1)), int(s.at(2)));
+                             packed_texture(device, in.at(0)), int(s.at(0)), float(s.at(1)), int(s.at(2)), false);
   return {r.vectors, r.retested, r.selected};
 }
 

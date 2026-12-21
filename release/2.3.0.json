@@ -1,0 +1,55 @@
+{
+  "version": "2.3.0",
+  "assets": [
+    {
+      "platform": "macos",
+      "kind": "installer",
+      "filename": "AdvancedDirtRemoval-2.3.0.pkg",
+      "source_revision": "e09f37067347c957d792ceb6037b75813985a92b",
+      "sha256": "fbae898cff469a82b08ce3fa29021a842647bb502da604eed7ba270bb54d0ef3",
+      "binary_source_revision": "e09f37067347c957d792ceb6037b75813985a92b"
+    },
+    {
+      "platform": "windows",
+      "kind": "installer",
+      "filename": "AdvancedDirtRemoval-Setup-2.3.0.exe",
+      "source_revision": "e09f37067347c957d792ceb6037b75813985a92b",
+      "sha256": "40253b2c4c025ebdeb9412c41374b59d2025181a3715d68e52a767afb012811c",
+      "binary_source_revision": "e09f37067347c957d792ceb6037b75813985a92b"
+    },
+    {
+      "platform": "linux",
+      "kind": "installer",
+      "filename": "AdvancedDirtRemoval-2.3.0-linux-x86_64.tar.gz",
+      "source_revision": "e09f37067347c957d792ceb6037b75813985a92b",
+      "sha256": "4ac6d7f58bd787af1d988f7423a6d94216916eb210a0357242ee7151a23c9033",
+      "binary_source_revision": "e09f37067347c957d792ceb6037b75813985a92b"
+    },
+    {
+      "platform": "macos",
+      "kind": "cli",
+      "filename": "adr-cli-2.3.0-macos-universal.tar.gz",
+      "source_revision": "e09f37067347c957d792ceb6037b75813985a92b",
+      "sha256": "0ad67a01022c845b5f5ba3da4de32e3d2a19e67f1f107af87289e5e06c165042",
+      "binary_source_revision": "e09f37067347c957d792ceb6037b75813985a92b"
+    },
+    {
+      "platform": "windows",
+      "kind": "cli",
+      "filename": "adr-cli-2.3.0-win64.zip",
+      "source_revision": "e09f37067347c957d792ceb6037b75813985a92b",
+      "sha256": "d7ea3bfafceabf5c546363f36d1e6d9146a01c2fd7631e804725be22348423df",
+      "binary_source_revision": "e09f37067347c957d792ceb6037b75813985a92b"
+    },
+    {
+      "platform": "linux",
+      "kind": "cli",
+      "filename": "adr-cli-2.3.0-linux-x86_64.tar.gz",
+      "source_revision": "e09f37067347c957d792ceb6037b75813985a92b",
+      "sha256": "6fedfd9179f955145989dfa16e19b61dab87f63a955cc8cf9af04e7b7b2007e1",
+      "binary_source_revision": "e09f37067347c957d792ceb6037b75813985a92b"
+    }
+  ],
+  "weights_sha256": "f1e0b7a672ca855754daeef0230ff72918260996e07e7484d436b8b1b7120532",
+  "dirt_model_sha256": "a9ff7c3d437b0bf8020e564780936a4b375eb630223356e9f9d083405d7b34f4"
+}

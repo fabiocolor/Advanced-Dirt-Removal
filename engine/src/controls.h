@@ -14,6 +14,7 @@ struct Controls {
   bool enabled = true;
   bool extended_range = false;
   bool flash_guard = false;
+  bool detail_guard = false;
   bool limit_spot_size = false;
   int largest_spot = 25;
   bool extra_sensitivity = false;
@@ -44,7 +45,8 @@ struct Controls {
 // Linear interpolation with float32 rounding at every step.
 float interpolate(float x, float a, float b, float low, float high);
 
-// Debug-stage encoding: the 17 controls as doubles in adr_controls field order.
+// Debug-stage encoding: the first 17 controls as doubles in adr_controls field order (Detail guard,
+// a sequence-level stage, is always off there).
 Controls controls_from_scalars(const double* values);
 
 }  // namespace adr

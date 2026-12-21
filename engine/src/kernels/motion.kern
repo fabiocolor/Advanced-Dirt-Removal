@@ -43,7 +43,7 @@ DEVICE_FN uint motion_absdiff_lanes(uint a, uint b) {
 DEVICE_FN int motion_fold(uint lanes) { return (int)((lanes & 0xffffu) + (lanes >> 16)); }
 
 /* Sum of absolute differences of four packed bytes. */
-DEVICE_FN int motion_sad4(uint a, uint b) { return motion_fold(motion_absdiff_lanes(a, b)); }
+DEVICE_FN int motion_sad4(uint a, uint b) { return adr_sad4(a, b); }
 
 /* Penalty factor from the clamped block texture. */
 DEVICE_FN int motion_factor(int blend_amount, int tex) { return ((blend_amount * 256 - 256) * (128 - tex)) / 112 + 256; }
@@ -181,6 +181,82 @@ DEVICE_FN void motion_row_candidate(GLOBAL const short* prior, GLOBAL short* row
   rows[r * 2 + 1] = v[arg * 2 + 1];
 }
 
+/* Parallel row candidates of regularize_motion_candidates: one 64-thread
+ * work-group per row r, coalesced reads across gw, exact lowest-index tie break. */
+KERNEL void motion_row_candidates(GLOBAL const short* prior, GLOBAL short* rows, PARAMS(MotionGridParams) KARGS) {
+  LOCAL int s_sx[64];
+  LOCAL int s_sy[64];
+  LOCAL int s_bd[64];
+  LOCAL int s_bi[64];
+  LOCAL short s_vx[256];
+  LOCAL short s_vy[256];
+  const int r = GROUP_X, lid = LID_X, gw = p.gw;
+  if (r >= p.gh) return;
+  GLOBAL const short* v = prior + r * gw * 2;
+  int sx = 0, sy = 0;
+  if (gw <= 256) {
+    for (int i = lid; i < gw; i += 64) {
+      const short vx = v[i * 2], vy = v[i * 2 + 1];
+      s_vx[i] = vx;
+      s_vy[i] = vy;
+      sx += (int)vx;
+      sy += (int)vy;
+    }
+  } else {
+    for (int i = lid; i < gw; i += 64) {
+      sx += (int)v[i * 2];
+      sy += (int)v[i * 2 + 1];
+    }
+  }
+  s_sx[lid] = sx;
+  s_sy[lid] = sy;
+  BARRIER;
+  for (int s = 32; s > 0; s >>= 1) {
+    if (lid < s) {
+      s_sx[lid] += s_sx[lid + s];
+      s_sy[lid] += s_sy[lid + s];
+    }
+    BARRIER;
+  }
+  const int mx = s_sx[0] / gw, my = s_sy[0] / gw;
+  int bd = 0x7fffffff, bi = gw;
+  if (gw <= 256) {
+    for (int i = lid; i < gw; i += 64) {
+      const int d = adr_absi((int)s_vx[i] - mx) + adr_absi((int)s_vy[i] - my);
+      if (d < bd) {
+        bd = d;
+        bi = i;
+      }
+    }
+  } else {
+    for (int i = lid; i < gw; i += 64) {
+      const int d = adr_absi((int)v[i * 2] - mx) + adr_absi((int)v[i * 2 + 1] - my);
+      if (d < bd) {
+        bd = d;
+        bi = i;
+      }
+    }
+  }
+  s_bd[lid] = bd;
+  s_bi[lid] = bi;
+  BARRIER;
+  for (int s = 32; s > 0; s >>= 1) {
+    if (lid < s) {
+      const int d2 = s_bd[lid + s], i2 = s_bi[lid + s];
+      if (d2 < s_bd[lid] || (d2 == s_bd[lid] && i2 < s_bi[lid])) {
+        s_bd[lid] = d2;
+        s_bi[lid] = i2;
+      }
+    }
+    BARRIER;
+  }
+  if (lid == 0) {
+    const int arg = s_bi[0];
+    rows[r * 2] = gw <= 256 ? s_vx[arg] : v[arg * 2];
+    rows[r * 2 + 1] = gw <= 256 ? s_vy[arg] : v[arg * 2 + 1];
+  }
+}
+
 /* global_motion_mode: one work-group of 256 threads. Each thread scans a
  * contiguous run of vectors and flushes equal-bin runs, so smooth fields cause
  * few local atomics. Local histograms are zeroed portably by subtracting their
@@ -190,10 +266,11 @@ KERNEL void motion_global_mode(GLOBAL const short* source, GLOBAL short* out, GL
   LOCAL ATOMIC_INT m_hist[2 * 1025];
   LOCAL int m_best[2 * 256];
   const int lid = LID_X;
-  /* Row candidates of regularize_motion_candidates (p.gh > 0): one thread per
-   * row; also resets the retest list counter of the following regularization. */
+  /* p.gh > 0 resets retest_count[0]; p.gw > 0 also computes rows inline. */
   if (lid == 0 && p.gh) retest_count[0] = 0;
-  for (int r = lid; r < p.gh; r += 256) motion_row_candidate(source, rows, r, p.gw);
+  if (p.gw > 0) {
+    for (int r = lid; r < p.gh; r += 256) motion_row_candidate(source, rows, r, p.gw);
+  }
   for (int i = lid; i < 2 * 1025; i += 256) ATOMIC_ADD(&m_hist[i], -ATOMIC_ADD(&m_hist[i], 0));
   BARRIER;
   const int chunk = (p.n + 255) / 256, begin = lid * chunk, end = adr_mini(p.n, begin + chunk);
@@ -258,29 +335,30 @@ KERNEL void motion_global_mode(GLOBAL const short* source, GLOBAL short* out, GL
   }
 }
 
-/* regularize_motion_candidates up to the conditional retest. The error envelope
- * (dilate_motion_error) is evaluated from the raw block errors. tpb threads
- * per block share its pixels. Blocks that are not retested get their final
- * vectors here; the others are appended (in any order) to retest_list. Writes the selected
- * vectors and the retest gate (255/0). */
+/* regularize_motion_candidates up to the conditional retest.
+ * One thread per block (Dim3{64,1,1}), tiny LOCAL footprint (264 bytes),
+ * zero inter-phase barriers, exact block_error & live best-cost branch-and-bound. */
 KERNEL void motion_regularize(GLOBAL const uint* current, GLOBAL const uint* reference, GLOBAL const short* prior,
                               GLOBAL const uchar* block_error, GLOBAL const short* global_vector,
                               GLOBAL const short* rows, GLOBAL const uchar* texture, GLOBAL short* selected,
                               GLOBAL uchar* gate, GLOBAL short* vectors, GLOBAL int* retest_list,
                               GLOBAL ATOMIC_INT* retest_count,
                               PARAMS(MotionRegularizeParams) KARGS) {
-  LOCAL int m_sum[7 * 256];
-  LOCAL int m_cand[128 * 14];
-  LOCAL int m_dist[128 * 7];
-  LOCAL int m_info[128];
-  const int lid = LID_X, b = lid / p.tpb, t = lid % p.tpb;
-  const int index = GROUP_X * p.bpg + b;
+  LOCAL int s_ret[64];
+  LOCAL ATOMIC_INT s_rn[1];
+  LOCAL int s_rbase[1];
+  const int lid = LID_X;
+  if (lid == 0) ATOMIC_ADD(&s_rn[0], -ATOMIC_ADD(&s_rn[0], 0));
+  BARRIER;
+  const int index = GID_X;
   const int live = index < p.gh * p.gw;
-  const int gx = live ? index % p.gw : 0, gy = live ? index / p.gw : 0;
-  const int x = gx * 8, y = gy * 8;
-  const int bw = adr_mini(8, p.w - x), bh = adr_mini(8, p.h - y);
-  const int units = p.scale * 2;
-  if (t == 0 && live) {
+  int retest = 0;
+  if (live) {
+    const int gx = index % p.gw, gy = index / p.gw;
+    const int x = gx * 8, y = gy * 8;
+    const int bw = adr_mini(8, p.w - x), bh = adr_mini(8, p.h - y);
+    const int area = bw * bh;
+    const int units = p.scale * 2;
     int nx[9], ny[9], count = 0, mx = 0, my = 0, env = 0;
     const int vx = prior[index * 2], vy = prior[index * 2 + 1];
     for (int dy = -1; dy <= 1; ++dy)
@@ -312,28 +390,14 @@ KERNEL void motion_regularize(GLOBAL const uint* current, GLOBAL const uint* ref
     }
     mx = ((adr_absi(mx) + units / 2) / units) * adr_sign(mx) * units;
     my = ((adr_absi(my) + units / 2) / units) * adr_sign(my) * units;
-    LPTR int* cand = m_cand + b * 14;
-    cand[0] = vx;
-    cand[1] = vy;
-    cand[2] = mx;
-    cand[3] = my;
-    cand[4] = 0;
-    cand[5] = 0;
-    cand[6] = nx[close];
-    cand[7] = ny[close];
-    cand[8] = global_vector[0];
-    cand[9] = global_vector[1];
-    cand[10] = rows[gy * 2];
-    cand[11] = rows[gy * 2 + 1];
-    cand[12] = nx[farthest];
-    cand[13] = ny[farthest];
-    for (int k = 0; k < 7; ++k) {
-      int d = 0;
-      for (int j = 0; j < count; ++j) d += adr_absi(nx[j] - cand[k * 2]) + adr_absi(ny[j] - cand[k * 2 + 1]);
-      m_dist[b * 7 + k] = d;
-    }
-    /* Candidate enables (bit k); the SAD pass skips disabled candidates and,
-     * when only candidate 0 is enabled, the reference-frame SAD is unused. */
+    int cand[14];
+    cand[0] = vx;                 cand[1] = vy;
+    cand[2] = mx;                 cand[3] = my;
+    cand[4] = 0;                  cand[5] = 0;
+    cand[6] = nx[close];          cand[7] = ny[close];
+    cand[8] = global_vector[0];   cand[9] = global_vector[1];
+    cand[10] = rows[gy * 2];      cand[11] = rows[gy * 2 + 1];
+    cand[12] = nx[farthest];      cand[13] = ny[farthest];
     const int normal = (int)texture[index] / adr_mini(4, p.scale);
     const int extra = normal <= p.texture_threshold || env >= p.error_threshold;
     int mask = 1 | ((mx != vx || my != vy) << 1) | ((vx != 0 || vy != 0) << 2);
@@ -341,74 +405,112 @@ KERNEL void motion_regularize(GLOBAL const uint* current, GLOBAL const uint* ref
       if ((k == 6 ? env >= p.error_threshold : extra) &&
           adr_absi(cand[k * 2] - mx) + adr_absi(cand[k * 2 + 1] - my) >= p.separation * units)
         mask |= 1 << k;
-    m_info[b] = mask;
-  }
-  BARRIER;
-  int sums[7] = {0, 0, 0, 0, 0, 0, 0};
-  const int mask = live ? m_info[b] : 1;
-  if (live && mask != 1) {
-    const int rows_per = 8 / p.tpb, y0 = t * rows_per, y1 = adr_mini(y0 + rows_per, bh);
-    for (int k = 0; k < 7; ++k) {
-      if (!((mask >> k) & 1)) continue;
-      const int rx = x + m_cand[b * 14 + k * 2] / units, ry = y + m_cand[b * 14 + k * 2 + 1] / units;
-      if (rx < 0 || ry < 0 || rx > p.w - bw || ry > p.h - bh) continue;
-      uint lanes = 0u;
-      for (int yy = y0; yy < y1; ++yy) {
-        GLOBAL const uint* crow = current + (y + yy) * p.w + x;
-        GLOBAL const uint* rrow = reference + (ry + yy) * p.w + rx;
-        for (int xx = 0; xx < bw; ++xx) lanes += motion_absdiff_lanes(crow[xx], rrow[xx]);
+    int sx = vx, sy = vy, best_sad = 0, enabled_count = 1;
+    if (mask != 1) {
+      int dist[7], rxs[7], rys[7], largest = 0;
+      for (int k = 0; k < 7; ++k) {
+        if (!((mask >> k) & 1)) continue;
+        int d = 0;
+        for (int j = 0; j < count; ++j) d += adr_absi(nx[j] - cand[k * 2]) + adr_absi(ny[j] - cand[k * 2 + 1]);
+        dist[k] = d;
+        largest = adr_maxi(largest, d);
+        rxs[k] = x + cand[k * 2] / units;
+        rys[k] = y + cand[k * 2 + 1] / units;
       }
-      sums[k] = motion_fold(lanes);
-    }
-  }
-  for (int k = 0; k < 7; ++k) m_sum[k * 256 + lid] = sums[k];
-  BARRIER;
-  for (int s = p.tpb / 2; s > 0; s >>= 1) {
-    if (t < s)
-      for (int k = 0; k < 7; ++k) m_sum[k * 256 + lid] += m_sum[k * 256 + lid + s];
-    BARRIER;
-  }
-  if (t == 0 && live) {
-    const int base = b * p.tpb;
-    LPTR const int* cand = m_cand + b * 14;
-    const int area = bw * bh;
-    const int normal = (int)texture[index] / adr_mini(4, p.scale);
-    const int vx = cand[0], vy = cand[1];
-    int enabled[7];
-    for (int k = 0; k < 7; ++k) enabled[k] = (mask >> k) & 1;
-    int largest = 0;
-    for (int k = 0; k < 7; ++k)
-      if (enabled[k]) largest = adr_maxi(largest, m_dist[b * 7 + k]);
-    const float flargest = (float)adr_maxi(largest, 1);
-    int winner = 0, count = 0, have = 0, best_sad = 0;
-    float best = 0.0f;
-    for (int k = 0; k < 7; ++k) {
-      if (!enabled[k]) continue;
-      ++count;
-      const int rx = x + cand[k * 2] / units, ry = y + cand[k * 2 + 1] / units;
-      const int inside = rx >= 0 && ry >= 0 && rx <= p.w - bw && ry <= p.h - bh;
-      const int sad = inside ? (m_sum[k * 256 + base] >> 1) : 0x3fc0;
-      const float cost = (float)sad / (float)area + ((float)m_dist[b * 7 + k] * p.repair_amount) / flargest;
-      if (!have || cost < best) {
-        have = 1;
-        best = cost;
-        winner = k;
-        best_sad = sad;
+      const float flargest = (float)adr_maxi(largest, 1);
+      int pruned = 0;
+      if (p.tpb == 1 && bw == 8 && bh == 8) {
+        const int e0 = (int)block_error[index];
+        if (e0 < 255 && rxs[0] >= 0 && rys[0] >= 0 && rxs[0] <= p.w - 8 && rys[0] <= p.h - 8) {
+          const int sad_max = ((e0 + 1) * normal - 1) >> 1;
+          const float cost0_ub = (float)sad_max * (1.0f / 64.0f) + ((float)dist[0] * p.repair_amount) / flargest;
+          for (int k = 1; k < 7; ++k) {
+            if (!((mask >> k) & 1)) continue;
+            const float pen_k = ((float)dist[k] * p.repair_amount) / flargest;
+            if (pen_k > cost0_ub) pruned |= 1 << k;
+          }
+          if ((mask & ~pruned) == 1 && e0 <= p.error_threshold) mask = 1;
+        }
+      }
+      if (mask != 1) {
+        int winner = 0, have = 0;
+        float best = 0.0f;
+        enabled_count = 0;
+        int sads[7], eval_mask = 0;
+        for (int k = 0; k < 7; ++k) {
+          if (!((mask >> k) & 1)) continue;
+          ++enabled_count;
+          if ((pruned >> k) & 1) continue;
+          const float pen_k = ((float)dist[k] * p.repair_amount) / flargest;
+          if (have && pen_k >= best) continue;
+          const int rx = rxs[k], ry = rys[k];
+          int sad = -1;
+          for (int j = 0; j < k; ++j) {
+            if (((eval_mask >> j) & 1) && rxs[j] == rx && rys[j] == ry) {
+              sad = sads[j];
+              break;
+            }
+          }
+          int aborted = 0;
+          if (sad < 0) {
+            if (rx >= 0 && ry >= 0 && rx <= p.w - bw && ry <= p.h - bh) {
+              uint acc = 0u;
+              if (bw == 8 && bh == 8) {
+                for (int yy = 0; yy < 8; ++yy) {
+                  GLOBAL const uint* cp = current + (y + yy) * p.w + x;
+                  GLOBAL const uint* rp = reference + (ry + yy) * p.w + rx;
+                  for (int xx = 0; xx < 8; ++xx) acc = adr_sad4_acc(cp[xx], rp[xx], acc);
+                  if (have && yy < 7 &&
+                      (float)(int)(adr_sad4_fold(acc) >> 1) * (1.0f / 64.0f) + pen_k >= best) {
+                    aborted = 1;
+                    break;
+                  }
+                }
+              } else {
+                for (int yy = 0; yy < bh; ++yy) {
+                  GLOBAL const uint* cp = current + (y + yy) * p.w + x;
+                  GLOBAL const uint* rp = reference + (ry + yy) * p.w + rx;
+                  for (int xx = 0; xx < bw; ++xx) acc = adr_sad4_acc(cp[xx], rp[xx], acc);
+                }
+              }
+              sad = (int)(adr_sad4_fold(acc) >> 1);
+            } else {
+              sad = 0x3fc0;
+            }
+          }
+          if (aborted) continue;
+          sads[k] = sad;
+          eval_mask |= 1 << k;
+          const float cost = (float)sad / (float)area + pen_k;
+          if (!have || cost < best) {
+            have = 1;
+            best = cost;
+            winner = k;
+            best_sad = sad;
+          }
+        }
+        sx = cand[winner * 2];
+        sy = cand[winner * 2 + 1];
       }
     }
-    const int sx = cand[winner * 2], sy = cand[winner * 2 + 1];
-    const int sad = count > 1 ? best_sad : 0;
+    const int sad = enabled_count > 1 ? best_sad : 0;
     selected[index * 2] = (short)sx;
     selected[index * 2 + 1] = (short)sy;
     const int moved = adr_absi(sx - vx) + adr_absi(sy - vy) > p.penalty_span;
-    const int retest = moved || (sad * 128) / (area * normal) > p.error_threshold;
-    gate[index] = (uchar)(retest ? 255 : 0);
-    if (retest) {
-      retest_list[ATOMIC_ADD(&retest_count[0], 1)] = index;
-    } else {
+    retest = moved || (sad * 128) / (area * normal) > p.error_threshold;
+    gate[index] = (uchar)(retest ? (p.tpb == 1 ? adr_mini(255, sad >> 4) : 255) : 0);
+    if (!retest) {
       vectors[index * 2] = (short)sx;
       vectors[index * 2 + 1] = (short)sy;
     }
+  }
+  if (retest) s_ret[ATOMIC_ADD(&s_rn[0], 1)] = index;
+  BARRIER;
+  const int rn = ATOMIC_ADD(&s_rn[0], 0);
+  if (rn > 0) {
+    if (lid == 0) s_rbase[0] = ATOMIC_ADD(&retest_count[0], rn);
+    BARRIER;
+    if (lid < rn) retest_list[s_rbase[0] + lid] = s_ret[lid];
   }
 }
 
@@ -423,6 +525,50 @@ KERNEL void motion_filter_error(GLOBAL const uchar* src, GLOBAL uchar* dst, PARA
   }
   const float value = ((float)total * 0.06f + (float)src[y * p.gw + x]) * 0.5f + 0.5f;
   dst[y * p.gw + x] = (uchar)adr_clampi((int)value, 0, 255);
+}
+
+/* Fused filter_motion_error + active-block compaction for gated byte searches.
+ * Inactive blocks copy prior vectors/errors directly; active blocks batch into
+ * work-group local memory for a single global atomic per 16x16 tile. */
+KERNEL void motion_filter_compact(GLOBAL const uchar* src, GLOBAL const short* prior, GLOBAL const int* thresholds,
+                                  GLOBAL short* vectors, GLOBAL uchar* error, GLOBAL int* active_list,
+                                  GLOBAL ATOMIC_INT* active_count, PARAMS(MotionFilterCompactParams) KARGS) {
+  LOCAL uchar s_err[20 * 20];
+  LOCAL int s_idx[256];
+  LOCAL ATOMIC_INT s_n[1];
+  LOCAL int s_base[1];
+  const int lx = LID_X, ly = LID_Y, lid = ly * 16 + lx;
+  if (lid == 0) ATOMIC_ADD(&s_n[0], -ATOMIC_ADD(&s_n[0], 0));
+  const int gx0 = GROUP_X * 16, gy0 = GROUP_Y * 16;
+  for (int k = lid; k < 400; k += 256) {
+    const int ty = k / 20, tx = k - ty * 20;
+    s_err[k] = src[adr_clampi(gy0 + ty - 2, 0, p.gh - 1) * p.gw + adr_clampi(gx0 + tx - 2, 0, p.gw - 1)];
+  }
+  BARRIER;
+  const int x = gx0 + lx, y = gy0 + ly;
+  if (x < p.gw && y < p.gh) {
+    int total = 0;
+    for (int dy = 0; dy < 5; ++dy) {
+      const int row = (ly + dy) * 20 + lx;
+      total += (int)s_err[row] + (int)s_err[row + 1] + (int)s_err[row + 2] + (int)s_err[row + 3] + (int)s_err[row + 4];
+    }
+    const int center = (int)s_err[(ly + 2) * 20 + lx + 2];
+    const float value = ((float)total * 0.06f + (float)center) * 0.5f + 0.5f;
+    const int gate = adr_clampi((int)value, 0, 255);
+    const int index = y * p.gw + x;
+    if (gate > thresholds[p.threshold]) {
+      s_idx[ATOMIC_ADD(&s_n[0], 1)] = index;
+    } else {
+      vectors[index * 2] = prior[index * 2];
+      vectors[index * 2 + 1] = prior[index * 2 + 1];
+      error[index] = (uchar)center;
+    }
+  }
+  BARRIER;
+  const int n = ATOMIC_ADD(&s_n[0], 0);
+  if (lid == 0 && n > 0) s_base[0] = ATOMIC_ADD(&active_count[0], n);
+  BARRIER;
+  if (lid < n) active_list[s_base[0] + lid] = s_idx[lid];
 }
 
 /* motion_error_mean (unless a noise scalar is supplied) and

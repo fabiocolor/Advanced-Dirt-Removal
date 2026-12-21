@@ -14,6 +14,7 @@
 
 #if defined(ADR_METAL)
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 #pragma METAL fp math_mode(safe)
 #pragma METAL fp contract(off)
@@ -47,6 +48,12 @@ using namespace metal;
 #define adr_as_float(x) as_type<float>(x)
 #define ADR_CONST constant
 #define adr_as_int(x) as_type<int>(x)
+DEVICE_FN uint adr_sad4_acc(uint a, uint b, uint acc) {
+  const uint u = as_type<uint>(absdiff(as_type<uchar4>(a), as_type<uchar4>(b)));
+  return acc + (u & 0x00ff00ffu) + ((u >> 8) & 0x00ff00ffu);
+}
+DEVICE_FN uint adr_sad4_fold(uint acc) { return (acc & 0xffffu) + (acc >> 16); }
+DEVICE_FN uint adr_sad4_add(uint a, uint b, uint acc) { return acc + adr_sad4_fold(adr_sad4_acc(a, b, 0u)); }
 
 #elif defined(ADR_CUDA)
 #define KERNEL extern "C" __global__
@@ -83,9 +90,19 @@ DEVICE_FN float clamp(float v, float lo, float hi) { return fminf(fmaxf(v, lo), 
 #define adr_as_float(x) __int_as_float(x)
 #define ADR_CONST __constant__
 #define adr_as_int(x) __float_as_int(x)
+DEVICE_FN uint adr_sad4_add(uint a, uint b, uint acc) {
+  uint r;
+  asm("vabsdiff4.u32.u32.u32.add %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(acc));
+  return r;
+}
+DEVICE_FN uint adr_sad4_acc(uint a, uint b, uint acc) { return adr_sad4_add(a, b, acc); }
+DEVICE_FN uint adr_sad4_fold(uint acc) { return acc; }
 
 #elif defined(ADR_OPENCL)
 #pragma OPENCL FP_CONTRACT OFF
+#ifdef cl_amd_media_ops
+#pragma OPENCL EXTENSION cl_amd_media_ops : enable
+#endif
 #define KERNEL __kernel
 #define DEVICE_FN static inline
 #define GLOBAL __global
@@ -115,6 +132,28 @@ DEVICE_FN float clamp(float v, float lo, float hi) { return fminf(fmaxf(v, lo), 
 #define adr_as_float(x) as_float(x)
 #define ADR_CONST __constant
 #define adr_as_int(x) as_int(x)
+DEVICE_FN uint adr_sad4_acc(uint a, uint b, uint acc) {
+#ifdef cl_amd_media_ops
+  return amd_sad(a, b, acc);
+#else
+  const uint u = as_uint(abs_diff(as_uchar4(a), as_uchar4(b)));
+  return acc + (u & 0x00ff00ffu) + ((u >> 8) & 0x00ff00ffu);
+#endif
+}
+DEVICE_FN uint adr_sad4_fold(uint acc) {
+#ifdef cl_amd_media_ops
+  return acc;
+#else
+  return (acc & 0xffffu) + (acc >> 16);
+#endif
+}
+DEVICE_FN uint adr_sad4_add(uint a, uint b, uint acc) {
+#ifdef cl_amd_media_ops
+  return amd_sad(a, b, acc);
+#else
+  return acc + adr_sad4_fold(adr_sad4_acc(a, b, 0u));
+#endif
+}
 #elif defined(ADR_CPU)
 /* Compiled as C++ inside namespace adr::cpu_kernels (src/gpu/cpu_kernels.cpp),
  * which includes <cmath> and gpu/cpu_runtime.h first. */
@@ -150,6 +189,16 @@ typedef unsigned int uint;
 #define adr_as_float(x) ::adr::cpu::as_float(x)
 #define ADR_CONST static const
 #define adr_as_int(x) ::adr::cpu::as_int(x)
+DEVICE_FN uint adr_sad4_add(uint a, uint b, uint acc) {
+  uint s = acc;
+  for (int c = 0; c < 32; c += 8) {
+    const int d = (int)((a >> c) & 255u) - (int)((b >> c) & 255u);
+    s += (uint)(d < 0 ? -d : d);
+  }
+  return s;
+}
+DEVICE_FN uint adr_sad4_acc(uint a, uint b, uint acc) { return adr_sad4_add(a, b, acc); }
+DEVICE_FN uint adr_sad4_fold(uint acc) { return acc; }
 #else
 #error "Define ADR_METAL, ADR_CUDA, ADR_OPENCL or ADR_CPU"
 #endif
@@ -165,5 +214,6 @@ DEVICE_FN int adr_floordiv(int a, int b) { int q = a / b; return (q * b != a && 
 /* sign(v) * floor((|v| + d/2) / d): symmetric rounding of signed integers. */
 DEVICE_FN int adr_round_div(int v, int d) { return adr_sign(v) * ((adr_absi(v) + d / 2) / d); }
 DEVICE_FN float adr_clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+DEVICE_FN int adr_sad4(uint a, uint b) { return (int)adr_sad4_add(a, b, 0u); }
 
 #endif

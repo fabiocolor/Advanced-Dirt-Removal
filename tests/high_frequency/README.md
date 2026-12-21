@@ -1,9 +1,7 @@
 # High frequency view conformance fixture
 
 The **High frequency** view (plugin view, `adr clean --view high_frequency`,
-`adr high-frequency`) follows the Fabiocolor *High frequency view* spec v1
-(`High_Frequency_View_Spec.md`, kept in the Fabiocolor research notes with the
-Experiment Review Hub, which shows the same view):
+`adr high-frequency`) follows the Fabiocolor *High frequency view* spec v1:
 
     out = 0.5 + (x - G_sigma(x)) * gain   per channel, on the picture's code values
 

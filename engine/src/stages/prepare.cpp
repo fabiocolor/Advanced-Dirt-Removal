@@ -55,30 +55,35 @@ Prepared prepare_float(Device& device, const Buffer& rgb, int h, int w, int in_s
   PrepareParams p{h, w, flip ? 1 : 0, in_stride_floats, rgb_mode ? 1 : 0, hdr ? 1 : 0};
   Tensor table = hdr ? hdr_curve_device(device, false) : out.planes;
   Tensor table_bytes = hdr && rgb_mode ? hdr_curve_device(device, true) : out.planes;
-  device.launch("prepare_float", grid2(w, h), kGroup2,
-                {&rgb, features ? feat.b() : out.planes.b(), out.planes.b(), packed0.b(),
-                 rgb_mode ? out.rgb_planes.b() : out.planes.b(), table.b(), table_bytes.b()},
-                p);
+  if ((w & 3) == 0) {
+    device.launch("prepare_float_4", grid2(w, h), kGroup2,
+                  {&rgb, features ? feat.b() : out.planes.b(), out.planes.b(), packed0.b(),
+                   rgb_mode ? out.rgb_planes.b() : out.planes.b(), table.b(), table_bytes.b()},
+                  p);
+  } else {
+    device.launch("prepare_float", grid2(w, h), kGroup2,
+                  {&rgb, features ? feat.b() : out.planes.b(), out.planes.b(), packed0.b(),
+                   rgb_mode ? out.rgb_planes.b() : out.planes.b(), table.b(), table_bytes.b()},
+                  p);
+  }
   if (features) *features = feat;
   out.packed.push_back(packed0);
+  out.half_luma = empty(device, DType::u8, {2 * h, 2 * w});
+  DoubleParams d{h, w, -2, 10};
   int ch = h, cw = w;
+  device.begin_concurrent();
+  device.launch("double_2x", grid2(w, h), kGroup2, {packed0.b(), out.half_luma.b()}, d);
   for (int level = 1; level < levels; ++level) {
     const int oh = (ch + 1) / 2, ow = (cw + 1) / 2;
     ReduceParams r{ch, cw, oh, ow, level == 1 ? 2 : 1};
-    Tensor tmp = empty(device, DType::u8, {ch, ow, 3});
-    device.launch("reduce_packed_h", Dim3{ow, ch, 3}, Dim3{64, 4, 1}, {out.packed.back().b(), tmp.b()}, r);
     Tensor next = empty(device, DType::u8, {oh, ow, 4});
-    device.launch("reduce_packed_v", grid2(ow, oh), kGroup2, {tmp.b(), next.b()}, r);
+    device.launch("reduce_packed_2x", grid2(ow, oh), Dim3{16, 8, 1}, {out.packed.back().b(), next.b()}, r);
     out.packed.push_back(next);
     ch = oh;
     cw = ow;
+    if (level + 1 < levels) device.barrier();
   }
-  Tensor wide = empty(device, DType::u8, {h, 2 * w});
-  DoubleParams d{h, w, -2, 10};
-  device.launch("double_h", grid2(w, h), kGroup2, {packed0.b(), wide.b()}, d);
-  out.half_luma = empty(device, DType::u8, {2 * h, 2 * w});
-  DoubleParams v{h, 2 * w, -2, 10};
-  device.launch("double_v", grid2(2 * w, h), kGroup2, {wide.b(), out.half_luma.b()}, v);
+  device.end_concurrent();
   return out;
 }
 

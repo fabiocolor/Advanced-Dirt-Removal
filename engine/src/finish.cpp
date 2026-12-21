@@ -4,11 +4,14 @@
 //
 // The arithmetic is written exactly as the OFX plugin's finishing stage (the
 // same expressions in the same order, compiled without contraction), so a host
-// that uses these functions produces the plugin's pixels bit for bit.
+// that uses these functions produces identical pixels to the plugin.
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
+#include <cstdint>
 #include <cstring>
 #include <exception>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -23,21 +26,83 @@ void set_error(char* error, int bytes, const char* message) {
   error[bytes - 1] = 0;
 }
 
+struct FinishPool {
+  std::mutex lock;
+  std::condition_variable cv, done_cv;
+  std::vector<std::thread> workers;
+  void (*invoker)(const void*, int, int) = nullptr;
+  const void* ctx = nullptr;
+  int h = 0, threads = 1, gen = 0, rem = 0;
+  bool stop = false;
+  FinishPool() {
+    threads = std::max(1, std::min<int>(16, int(std::thread::hardware_concurrency())));
+    for (int id = 1; id < threads; ++id) {
+      workers.emplace_back([this, id] {
+        int seen = 0;
+        for (;;) {
+          void (*inv)(const void*, int, int) = nullptr;
+          const void* c = nullptr;
+          int total = 0, tcnt = 1;
+          {
+            std::unique_lock<std::mutex> ul(lock);
+            cv.wait(ul, [&] { return stop || gen != seen; });
+            if (stop) return;
+            seen = gen;
+            inv = invoker;
+            c = ctx;
+            total = h;
+            tcnt = threads;
+          }
+          const int step = (total + tcnt - 1) / tcnt;
+          const int a = id * step, b = std::min(total, a + step);
+          if (a < b) inv(c, a, b);
+          std::lock_guard<std::mutex> g(lock);
+          if (--rem == 0) done_cv.notify_one();
+        }
+      });
+    }
+  }
+  ~FinishPool() {
+    {
+      std::lock_guard<std::mutex> g(lock);
+      stop = true;
+    }
+    cv.notify_all();
+    for (auto& w : workers)
+      if (w.joinable()) w.join();
+  }
+  template <class F>
+  void run(int total, F& f) {
+    if (threads <= 1 || total < 64) {
+      f(0, total);
+      return;
+    }
+    std::unique_lock<std::mutex> ul(lock);
+    if (rem > 0) {
+      ul.unlock();
+      f(0, total);
+      return;
+    }
+    invoker = [](const void* p, int a, int b) { (*static_cast<const F*>(p))(a, b); };
+    ctx = &f;
+    h = total;
+    rem = threads - 1;
+    ++gen;
+    ul.unlock();
+    cv.notify_all();
+    const int step = (total + threads - 1) / threads;
+    const int b = std::min(total, step);
+    if (b > 0) f(0, b);
+    ul.lock();
+    done_cv.wait(ul, [&] { return rem == 0; });
+  }
+};
+
 // Row-parallel loop; every pixel is independent, so the split never changes results.
 template <class F>
 void parallel_rows(int h, F f) {
-  const int n = std::max(1, std::min<int>(16, int(std::thread::hardware_concurrency())));
-  if (n == 1 || h < 64) {
-    f(0, h);
-    return;
-  }
-  std::vector<std::thread> pool;
-  const int step = (h + n - 1) / n;
-  for (int k = 0; k < n; ++k) {
-    const int a = k * step, b = std::min(h, a + step);
-    if (a < b) pool.emplace_back([=, &f] { f(a, b); });
-  }
-  for (auto& t : pool) t.join();
+  static FinishPool pool;
+  pool.run(h, f);
 }
 
 // Cineon log (black 95, white 685, film gamma 0.6) <-> linear; values as code / 1023.
@@ -56,6 +121,25 @@ void parallel_samples(size_t count, F f) {
   parallel_rows(int(count / 3 / 1024) + 1, [&](int a, int b) {
     for (size_t k = size_t(a) * 3072; k < std::min(count, size_t(b) * 3072); ++k) f(k);
   });
+}
+
+struct CineonLut {
+  uint32_t in_bits[1024];
+  float lin[1024];
+  float rt_log[1024];
+  CineonLut() {
+    for (int i = 0; i < 1024; ++i) {
+      const float v = float(i) / 1023.f;
+      std::memcpy(&in_bits[i], &v, 4);
+      lin[i] = cineon_to_linear(v);
+      rt_log[i] = linear_to_cineon(lin[i]);
+    }
+  }
+};
+
+const CineonLut& cineon_lut() {
+  static const CineonLut lut;
+  return lut;
 }
 
 // High frequency view (spec v1): out = 0.5 + (x - G_sigma(x)) * gain per channel.
@@ -127,14 +211,39 @@ ADR_API int adr_high_frequency(float* rgb, int width, int height, double sigma, 
 }
 
 ADR_API void adr_cineon_to_linear(const float* log_values, float* linear, size_t count) {
-  parallel_samples(count, [&](size_t k) { linear[k] = cineon_to_linear(log_values[k]); });
+  const auto& lut = cineon_lut();
+  parallel_samples(count, [&](size_t k) {
+    const float v = log_values[k];
+    if (v >= 0.f && v <= 1.f) {
+      const int idx = int(v * 1023.f + 0.5f);
+      uint32_t vb;
+      std::memcpy(&vb, &v, 4);
+      if (vb == lut.in_bits[idx]) {
+        linear[k] = lut.lin[idx];
+        return;
+      }
+    }
+    linear[k] = cineon_to_linear(v);
+  });
 }
 
 ADR_API void adr_cineon_delta(const float* source_log, const float* cleaned_linear, float* output, size_t count) {
+  const auto& lut = cineon_lut();
   parallel_samples(count, [&](size_t k) {
-    const float ref = cineon_to_linear(source_log[k]);
+    const float s = source_log[k];
     const float c = cleaned_linear[k];
-    output[k] = c == ref ? source_log[k] : source_log[k] + (linear_to_cineon(c) - linear_to_cineon(ref));
+    if (s >= 0.f && s <= 1.f) {
+      const int idx = int(s * 1023.f + 0.5f);
+      uint32_t sb;
+      std::memcpy(&sb, &s, 4);
+      if (sb == lut.in_bits[idx]) {
+        const float ref = lut.lin[idx];
+        output[k] = c == ref ? s : s + (linear_to_cineon(c) - lut.rt_log[idx]);
+        return;
+      }
+    }
+    const float ref = cineon_to_linear(s);
+    output[k] = c == ref ? s : s + (linear_to_cineon(c) - linear_to_cineon(ref));
   });
 }
 

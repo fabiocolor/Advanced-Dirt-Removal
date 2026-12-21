@@ -21,7 +21,9 @@ inline std::filesystem::path interpreter(){
 #elif defined(_WIN32)
  return host/"fuscript.exe";
 #else
- return host/"libs/Fusion/fuscript";
+ // Resolve runs from /opt/resolve/bin; its interpreter is in /opt/resolve/libs.
+ const auto beside=host/"libs/Fusion/fuscript";
+ return std::filesystem::is_regular_file(beside)?beside:host.parent_path()/"libs/Fusion/fuscript";
 #endif
 }
 inline std::filesystem::path script(){return std::filesystem::path(adrlog::pluginPath()).parent_path().parent_path()/"Resources/paint-navigation.lua";}

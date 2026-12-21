@@ -230,7 +230,7 @@ size_t appendFigue(OfxImageEffectHandle e,paint::Document& incoming,bool* trunca
   auto current=document(e);
   if(current.strokes.empty()){current.width=incoming.width;current.height=incoming.height;}
   require(current.width==incoming.width&&current.height==incoming.height,
-          "The Figue brushes and the existing paint have different picture sizes.");
+          "The dirt brushes and the existing paint have different picture sizes.");
   const auto before=current.strokes.size();
   for(auto& brush:incoming.strokes){
    auto bounds=[](const paint::Stroke& s){
@@ -243,7 +243,7 @@ size_t appendFigue(OfxImageEffectHandle e,paint::Document& incoming,bool* trunca
    if(duplicate)continue;
    if(current.strokes.size()>=4096||current.nextId>=std::numeric_limits<int>::max()){
     if(truncated){*truncated=true;break;}
-    require(false,"There is no room for all the Figue brushes on this node.");
+    require(false,"There is no room for all the dirt brushes on this node.");
    }
    brush.id=current.nextId++;
    current.strokes.push_back(std::move(brush));
@@ -251,7 +251,7 @@ size_t appendFigue(OfxImageEffectHandle e,paint::Document& incoming,bool* trunca
   const auto added=current.strokes.size()-before;
   if(added){
    auto encoded=paint::encode(current);
-   Undo undo(e,"Add Figue brushes");
+   Undo undo(e,"Add dirt brushes");
    writeDocument(e,std::move(encoded));
    refresh(e);
   }
@@ -260,13 +260,13 @@ size_t appendFigue(OfxImageEffectHandle e,paint::Document& incoming,bool* trunca
 
 void checkFigueSize(Instance& i,const paint::Document& incoming){
  OfxRectD rod{};
- check(fx->clipGetRegionOfDefinition(i.source,incoming.strokes.front().first,&rod),"Figue source region");
+ check(fx->clipGetRegionOfDefinition(i.source,incoming.strokes.front().first,&rod),"Dirt detection source region");
  OfxPropertySetHandle sourceProps=nullptr;
- check(fx->clipGetPropertySet(i.source,&sourceProps),"Figue source properties");
+ check(fx->clipGetPropertySet(i.source,&sourceProps),"Dirt detection source properties");
  double par=1;
  prop->propGetDouble(sourceProps,kOfxImagePropPixelAspectRatio,0,&par);
  require(std::isfinite(par)&&par>0&&std::abs((rod.x2-rod.x1)/par-incoming.width)<.5&&
-         std::abs(rod.y2-rod.y1-incoming.height)<.5,"The Figue brushes and the source have different picture sizes.");
+         std::abs(rod.y2-rod.y1-incoming.height)<.5,"The dirt brushes and the source have different picture sizes.");
 }
 
 void generateFigue(OfxImageEffectHandle e){
@@ -277,18 +277,18 @@ void generateFigue(OfxImageEffectHandle e){
   const auto observed=cursorTimes.find(e);
   if(observed!=cursorTimes.end())t=observed->second;
   else require(playhead(e,t),"Move the viewer to the frame you want to check first.");
-  require(t==std::round(t),"Figue requires a whole source frame.");
+  require(t==std::round(t),"Dirt detection needs a whole source frame.");
   const auto range=sourceRange(i);
   require(t>range[0]&&t<range[1],"Choose a frame with a preceding and following frame in this clip.");
   const auto generation=i.generation.load();
   auto result=calculateFigue(i,int(t));
-  require(i.generation==generation&&canUseFigue(e),"The source or paint mode changed during Figue analysis.");
-  if(result.strokes.empty()){setText(e,"paint_figue_status","Figue found no brushes on this frame.");return;}
+  require(i.generation==generation&&canUseFigue(e),"The source or paint mode changed while finding dirt.");
+  if(result.strokes.empty()){setText(e,"paint_figue_status","No dirt found on this frame.");return;}
   const auto added=appendFigue(e,result);
-  setText(e,"paint_figue_status",added?"Added "+std::to_string(added)+(added==1?" Figue brush.":" Figue brushes."):
-          "These Figue brushes are already on this node.");
+  setText(e,"paint_figue_status",added?"Added "+std::to_string(added)+(added==1?" dirt brush.":" dirt brushes."):
+          "These dirt brushes are already on this node.");
  }catch(const std::exception& ex){
-  adrlog::error(std::string("Figue: ")+ex.what());
+  adrlog::error(std::string("Dirt detection: ")+ex.what());
   setText(e,"paint_figue_status",ex.what());
  }
 }
@@ -300,24 +300,24 @@ void generateFigueShot(OfxImageEffectHandle e){
   const auto generation=i.generation.load();
   bool cancelled=false;int framesChecked=0,stoppedAtFrame=-1;
   auto result=calculateFigueShot(e,i,cancelled,framesChecked,stoppedAtFrame);
-  if(cancelled){setText(e,"paint_figue_status","Figue shot analysis cancelled.");return;}
-  require(i.generation==generation&&canUseFigue(e),"The source or paint mode changed during Figue analysis.");
+  if(cancelled){setText(e,"paint_figue_status","Finding dirt cancelled.");return;}
+  require(i.generation==generation&&canUseFigue(e),"The source or paint mode changed while finding dirt.");
   if(result.strokes.empty()){
-   setText(e,"paint_figue_status","Figue found no brushes across "+std::to_string(framesChecked)+" frames.");
+   setText(e,"paint_figue_status","No dirt found across "+std::to_string(framesChecked)+" frames.");
    return;
   }
   bool truncated=false;
   const auto added=appendFigue(e,result,&truncated);
   if(!added){
-   setText(e,"paint_figue_status",truncated?"This node already has 4096 strokes; no room for more Figue brushes.":
-           "These Figue brushes are already on this node.");
+   setText(e,"paint_figue_status",truncated?"This node already has 4096 strokes; no room for more dirt brushes.":
+           "These dirt brushes are already on this node.");
    return;
   }
-  std::string msg="Added "+std::to_string(added)+(added==1?" Figue brush":" Figue brushes")+" across "+std::to_string(framesChecked)+" frames.";
+  std::string msg="Added "+std::to_string(added)+(added==1?" dirt brush":" dirt brushes")+" across "+std::to_string(framesChecked)+" frames.";
   if(truncated||stoppedAtFrame>=0)msg+=" Reached the 4096-stroke limit.";
   setText(e,"paint_figue_status",msg);
  }catch(const std::exception& ex){
-  adrlog::error(std::string("Figue shot: ")+ex.what());
+  adrlog::error(std::string("Dirt detection shot: ")+ex.what());
   setText(e,"paint_figue_status",ex.what());
  }
 }
@@ -328,35 +328,35 @@ void importFigue(OfxImageEffectHandle e){
  try{
   require(canUseFigue(e),"Select Spanish dirt removal and Clean this clip first.");
   const auto path=getText(e,"paint_figue_file");
-  require(!path.empty(),"Choose a Figue .adrpaint.txt file.");
+  require(!path.empty(),"Choose a dirt brush .adrpaint.txt file.");
   std::ifstream file(std::filesystem::u8path(path),std::ios::binary|std::ios::ate);
   const auto size=file.tellg();
-  require(size>0&&size<=16*1024*1024,"Cannot read the Figue stroke file, or it is too large.");
+  require(size>0&&size<=16*1024*1024,"Cannot read the dirt brush file, or it is too large.");
   std::string text(static_cast<size_t>(size),'\0');
   file.seekg(0);
-  require(bool(file.read(text.data(),std::streamsize(text.size()))),"Could not read the Figue stroke file.");
+  require(bool(file.read(text.data(),std::streamsize(text.size()))),"Could not read the dirt brush file.");
   auto incoming=paint::decode(text);
-  require(!incoming.strokes.empty(),"The Figue file has no brushes to import.");
+  require(!incoming.strokes.empty(),"The dirt brush file has no brushes to import.");
 
   auto& i=instance(e);
   const auto range=sourceRange(i);
   const int offset=getInt(e,"paint_figue_offset");
   for(auto& stroke:incoming.strokes){
    require(stroke.shape==paint::Shape::Rectangle&&stroke.first==stroke.last&&!stroke.erase,
-           "Figue brushes must be single-frame repair rectangles.");
+           "Dirt brushes must be single-frame repair rectangles.");
    const auto& a=stroke.points[0];
    const auto& b=stroke.points[1];
    require(paint::unit(a.x)&&paint::unit(a.y)&&paint::unit(b.x)&&paint::unit(b.y)&&a.x!=b.x&&a.y!=b.y,
-           "A Figue rectangle is empty or outside the picture.");
+           "A dirt brush rectangle is empty or outside the picture.");
    const int64_t frame=int64_t(stroke.first)+offset;
-   require(frame>=range[0]&&frame<=range[1],"A Figue brush is outside the source frame range. Check Frame offset.");
+   require(frame>=range[0]&&frame<=range[1],"A dirt brush is outside the source frame range. Check Frame offset.");
    stroke.first=stroke.last=int(frame);
   }
 
   checkFigueSize(i,incoming);
   const auto added=appendFigue(e,incoming);
   setText(e,"paint_figue_status",added?"Imported "+std::to_string(added)+(added==1?" brush.":" brushes."):
-          "These Figue brushes are already on this node.");
+          "These dirt brushes are already on this node.");
  }catch(const std::exception& err){
   setText(e,"paint_figue_status",err.what());
  }
@@ -464,21 +464,21 @@ void define(OfxParamSetHandle ps,bool visible,bool groupDefined=false){
  boolean("paint_stroke_on","Stroke on","stroke_details_group","Turn the selected stroke off to compare without it.",1);
  real("paint_rect_width","Rectangle width","stroke_details_group","Width of the selected rectangle in picture pixels.",80,1,32768,2048);
  real("paint_rect_height","Rectangle height","stroke_details_group","Height of the selected rectangle in picture pixels.",80,1,32768,2048);
- {auto p=make(kOfxParamTypeGroup,"paint_figue_group","Figue brushes",detailsParent,nullptr);si(p,kOfxParamPropGroupOpen,0);}
+ {auto p=make(kOfxParamTypeGroup,"paint_figue_group","Dirt brushes",detailsParent,nullptr);si(p,kOfxParamPropGroupOpen,0);}
  {
-  auto p=make(kOfxParamTypeString,"paint_figue_file","Stroke file","paint_figue_group","Choose the .adrpaint.txt exported by Figue for this shot.");
+  auto p=make(kOfxParamTypeString,"paint_figue_file","Stroke file","paint_figue_group","Choose the .adrpaint.txt of dirt brushes exported for this shot.");
   ss(p,kOfxParamPropStringMode,kOfxParamStringIsFilePath);ss(p,kOfxParamPropDefault,"");si(p,kOfxParamPropStringFilePathExists,1);si(p,kOfxParamPropSecret,1);
  }
  {
-  auto p=make(kOfxParamTypeInteger,"paint_figue_offset","Frame offset","paint_figue_group","Add this many frames to each Figue stroke to match the source frame numbers in ADR.");
+  auto p=make(kOfxParamTypeInteger,"paint_figue_offset","Frame offset","paint_figue_group","Add this many frames to each dirt brush to match the source frame numbers in ADR.");
   si(p,kOfxParamPropDefault,0);si(p,kOfxParamPropMin,-1000000000);si(p,kOfxParamPropMax,1000000000);si(p,kOfxParamPropSecret,1);
  }
- si(make(kOfxParamTypePushButton,"paint_figue_import","Import Figue brushes","paint_figue_group","Add the Figue detections as editable paint strokes in Spanish dirt removal."),kOfxParamPropSecret,1);
- make(kOfxParamTypePushButton,"paint_figue_generate","Generate Figue brushes (frame)","paint_figue_group",
-      "Analyze this frame and its neighbours and add editable Spanish dirt removal strokes.");
- make(kOfxParamTypePushButton,"paint_figue_generate_shot","Generate Figue brushes (shot)","paint_figue_group",
-      "Analyze every frame of this clip (after any upstream node such as Ringo) and add editable Spanish dirt removal strokes across the shot.");
- label("paint_figue_status","Figue status","paint_figue_group","Generate and add brushes on this frame or the whole shot.");
+ si(make(kOfxParamTypePushButton,"paint_figue_import","Import dirt brushes","paint_figue_group","Add the detected dirt as editable paint strokes in Spanish dirt removal."),kOfxParamPropSecret,1);
+ make(kOfxParamTypePushButton,"paint_figue_generate","Find dirt (frame)","paint_figue_group",
+      "Find dirt on this frame (using its neighbours) and add editable Spanish dirt removal strokes.");
+ make(kOfxParamTypePushButton,"paint_figue_generate_shot","Find dirt (shot)","paint_figue_group",
+      "Find dirt on every frame of this clip (after any upstream node) and add editable Spanish dirt removal strokes across the shot.");
+ label("paint_figue_status","Status","paint_figue_group","Find dirt on this frame or the whole shot and add a brush on each spot.");
  {auto p=make(kOfxParamTypeGroup,"paint_options_group","Brush options",detailsParent,nullptr);si(p,kOfxParamPropGroupOpen,0);}
  real("paint_opacity","Opacity","paint_options_group","How strongly the stroke applies.",1,0,1,1);
  real("paint_smoothing","Smoothing","paint_options_group","Smooths the pen path while you paint.",.2,0,.95,.95);
