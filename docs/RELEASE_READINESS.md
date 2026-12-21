@@ -1,3 +1,66 @@
+# 2.3.1 release readiness: 21 December 2026
+
+The 2.3.1 installers and `adr` command-line tool archives are built on the same
+systems and toolchains as 2.3.0: macOS (universal `arm64`/`x86_64`), Windows
+(MSVC 2022, CUDA 13.1 and OpenCL, Inno Setup 6) and Linux (`manylinux_2_28`
+container with CUDA 13 and OpenCL). All are built from commit `dbdfbda` except
+the Linux plugin archive, which is built from `532dc56`. The two commits differ
+only in the Linux package and install scripts, the release tools and the
+documents. The packages bundle the same auto-recovery weights (`f1e0b7a6…`) and
+dirt-detection weights (`a9ff7c3d…`) as 2.2.0 and 2.3.0. Their SHA-256 hashes
+are pinned in [`release/2.3.1.json`](../release/2.3.1.json) and the local
+candidate was assembled with `tools/stage_release.py`, with a verified
+`SHA256SUMS`.
+
+- Passed `tools/check_release.py build` on macOS (Metal, OpenCL, CPU), Windows
+  (CUDA, OpenCL, CPU) and Linux (OpenCL, CPU), `ctest` 6/6 on macOS and Linux
+  and 5/5 on Windows, and `tests/test_release_tools.py`.
+- Each package was opened and checked for the version, both model files and
+  the licence files. The packaged `adr` tool reports 2.3.1, finds both models
+  when it is started from the `PATH` (on Windows in PowerShell and Command
+  Prompt), cleaned an 8-frame test on Metal and CUDA, and wrote the High
+  frequency view with both commands ([TESTED.md](TESTED.md)).
+- The packaged 2.3.1 and 2.3.0 tools gave byte-identical frames on all three
+  systems with four settings, so the cleaning has not changed.
+- Passed `tools/check_release.py scan` on the history since `main`, the six
+  release files and their expanded contents, with no findings.
+- Added the 2.3.1 winget manifest under
+  [`installers/win/winget/2.3.1`](../installers/win/winget/2.3.1). Its release
+  date is set to 21 December 2026 and should match the day of publication.
+- Installed each package with its own installer over 2.3.0 and ran it in
+  DaVinci Resolve Studio on macOS (Metal), Windows (CUDA) and Linux (CUDA).
+  Renders match the packaged `adr` tool to within one 10-bit code on a few
+  pixels, as for 2.3.0. The High frequency view matches to within one code,
+  except one pixel by three codes, and bit for bit in float on Windows and
+  Linux. **Calculate recovery** works from the Inspector on Windows and Linux
+  and by script on macOS, and **Find dirt (shot)** from the Inspector on Linux
+  ([TESTED.md](TESTED.md)).
+- The Linux plugin archive was built three times. The first packed the model
+  files so that only root could read them after installation, and an Auto
+  recovery render failed in Resolve. The second was correct, but `install.sh`
+  could still install unreadable files from a shell with a restrictive
+  `umask`. The third has the corrected `install.sh` and is the one released. It was
+  installed for the Resolve check from a shell with `umask 077`.
+  `build_tarball.sh` now sets the permissions and `stage_release.py` refuses an
+  archive with an unreadable file.
+- On Linux the mattes saved by **Calculate recovery** from the Inspector differ
+  slightly from the ones calculated during a render (0.8% of the matte pixels,
+  none across the default **Confidence**). On macOS and Windows they are
+  byte-identical. The recovery code is unchanged since 2.3.0, so this is not
+  new in 2.3.1. The cause is not known ([TESTED.md](TESTED.md)).
+- While the 2.3.0 and 2.3.1 tools were compared on Windows, the published 2.3.0
+  `adr.exe` stopped once after writing 7 of 8 frames, with no GPU activity, and
+  was ended by hand. It did not happen again in about 1,245 further runs of
+  2.3.0 or 1,250 runs of 2.3.1. The cause is not known.
+- Not tested for 2.3.1: Nuke, the plugin on a Color page node with the
+  installed packages, painting in the viewer, **Dirt check**,
+  **Find dirt (frame)**, and **Find dirt (shot)** in Resolve on Windows. The
+  scripted **Calculate recovery** press inside a Fusion composition, which
+  froze Resolve on Windows and Linux with 2.3.0, was not tried again there.
+
+Fabio asked for 2.3.1 to be published for all platforms (merge to `main`,
+`v2.3.1` tag, GitHub release and winget) on 21 December 2026.
+
 # 2.3.0 release readiness: 21 December 2026
 
 The 2.3.0 installers and `adr` command-line tool archives are built from commit

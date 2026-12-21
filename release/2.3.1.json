@@ -21,9 +21,9 @@
       "platform": "linux",
       "kind": "installer",
       "filename": "AdvancedDirtRemoval-2.3.1-linux-x86_64.tar.gz",
-      "source_revision": "dbdfbda70561a62b32bfa681235866a2d382f4cd",
-      "sha256": "59eb59c9ac1ae917282554b92cdfd42cab04dfd9e169281fa0e607a9ffaad75a",
-      "binary_source_revision": "dbdfbda70561a62b32bfa681235866a2d382f4cd"
+      "source_revision": "532dc568912128b5c28cc9a03b16005ef2470e3a",
+      "sha256": "0796b1f7aedfdaa5d09b6a09bc955121964cdcee13b87a7d23bff6852595f338",
+      "binary_source_revision": "532dc568912128b5c28cc9a03b16005ef2470e3a"
     },
     {
       "platform": "macos",

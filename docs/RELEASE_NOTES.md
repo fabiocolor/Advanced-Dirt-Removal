@@ -2,14 +2,18 @@
 
 ## 2.3.1
 
-A fix for the `adr` command-line tool, and the High frequency view on the
-command line. Cleaning is unchanged from 2.3.0.
+Fixes for the `adr` command-line tool and the Linux installer, and the High
+frequency view on the command line. Cleaning is unchanged from 2.3.0.
 
 ### Fixed
 
 - **`adr` from the `PATH`.** In 2.2.0 and 2.3.0, `adr` started by name from the
   `PATH` (or through a link) did not find the models next to the program and
   stopped with "auto recovery model not found". It now finds them.
+- **Linux installer.** `install.sh` installed the plugin with the permissions
+  of the shell it was started from. From a shell with a restrictive `umask`,
+  `sudo ./install.sh` left the plugin readable by root only and the host did
+  not load it. The installed files are now readable by every user.
 - **Linux diagnostic log.** The Linux plugin recorded its source revision as
   `unknown`. It now records the revision it was built from.
 

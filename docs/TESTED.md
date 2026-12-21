@@ -18,7 +18,8 @@ from the `PATH`.
 
 ### Release packages (2.3.1)
 
-Built from commit `dbdfbda` on 21 December 2026, with the same model weights as
+Built from commit `dbdfbda` on 21 December 2026 (the Linux plugin archive from
+`532dc56`, see below), with the same model weights as
 2.2.0 and 2.3.0 (`f1e0b7a6…` and `a9ff7c3d…`). The hashes are in
 [`release/2.3.1.json`](../release/2.3.1.json).
 
@@ -26,13 +27,91 @@ Built from commit `dbdfbda` on 21 December 2026, with the same model weights as
 | --- | --- | --- | --- |
 | macOS `.pkg` and `adr-cli-2.3.1-macos-universal.tar.gz` | macOS 27.2, Apple M5 Pro, Apple clang 21 | `tools/check_release.py build --backends metal,opencl,cpu` (58 engine cases + OFX contract on each); `ctest` 6/6; package contents, universal `arm64`/`x86_64` binaries, version and both model hashes; packaged `adr` started from the `PATH` and through a link finds both models; 8-frame Metal clean with Auto recovery and Detail guard; `adr clean --view high_frequency` and `adr high-frequency` | Passed |
 | Windows `.exe` installer and `adr-cli-2.3.1-win64.zip` | Windows 11, NVIDIA RTX 4500 Ada, MSVC 2022, CUDA 13.1, Inno Setup 6 | `tools/check_release.py build --backends cuda,opencl,cpu` (58 engine cases + OFX contract on each); `ctest` 5/5; bundle contents, CUDA kernels for `sm_75` to `sm_120`, version and both model hashes; packaged `adr` started from the `PATH` in PowerShell and Command Prompt finds both models; 8-frame CUDA clean with Auto recovery and Detail guard; `adr clean --view high_frequency` and `adr high-frequency` | Passed |
-| Linux portable `.tar.gz` and `adr-cli-2.3.1-linux-x86_64.tar.gz` | `manylinux_2_28` container with CUDA 13 and OpenCL | `tools/check_release.py build --backends opencl,cpu` on the same commit (AMD Radeon 680M; 58 engine cases + OFX contract on each); `ctest` 6/6; archive contents, version, both model hashes, no missing libraries, glibc 2.27 symbols at most; the plugin records its source revision; on Ubuntu 24.04 with an NVIDIA RTX 3090, packaged `adr` started from the `PATH` and through a link finds both models; 8-frame 2K CUDA clean of a DPX film scan with Auto recovery and Detail guard; `adr clean --view high_frequency` and `adr high-frequency` | Passed |
+| Linux portable `.tar.gz` and `adr-cli-2.3.1-linux-x86_64.tar.gz` | `manylinux_2_28` container with CUDA 13 and OpenCL | `tools/check_release.py build --backends opencl,cpu` on the same commit (AMD Radeon 680M; 58 engine cases + OFX contract on each); `ctest` 6/6; archive contents, version, both model hashes, every packed file readable by all users, no missing libraries, glibc 2.27 symbols at most; the plugin records its source revision; on Ubuntu 24.04 with an NVIDIA RTX 3090, packaged `adr` started from the `PATH` and through a link finds both models; 8-frame 2K CUDA clean of a DPX film scan with Auto recovery and Detail guard; `adr clean --view high_frequency` and `adr high-frequency` | Passed |
 
 The packaged 2.3.1 and 2.3.0 `adr` tools were run on the same frames on each
 system (Metal on macOS, CUDA on Windows and Linux) with four settings: default,
 Auto recovery with Detail guard, Spanish dirt removal with Find dirt, and the
 Red difference view. The output frames were byte-identical in all twelve
 comparisons.
+
+The Linux plugin archive was built three times. The first build came from a
+source folder whose files only their owner could read, and the archive kept
+those permissions: after `sudo ./install.sh` Resolve could not read the model
+files and an Auto recovery render failed. The second build had the right
+permissions and passed in Resolve, but `install.sh` still copied the files with
+the permissions of the shell it was started from, so an install from a shell
+with a restrictive `umask` would have had the same fault. The third build is the
+one released, and the one checked above and in Resolve below. It comes from
+commit `532dc56`, which differs from `dbdfbda` only in the Linux package and
+install scripts, the release tools and the documents:
+
+- `installers/linux/install.sh` installs files that every user can read,
+  whatever `umask` it is started with. Checked as root in a container under
+  `umask 077`, and with `sudo` on Ubuntu 24.04 on files unpacked under
+  `umask 077`.
+- `installers/linux/build_tarball.sh` sets the permissions in the archive itself.
+- `tools/stage_release.py` refuses a Linux plugin archive with a file that not
+  every user can read.
+
+No plugin, engine or tool source changed between the two commits, and the Linux
+`adr` archive came out byte-identical in all three builds.
+
+### Installed packages in DaVinci Resolve (2.3.1)
+
+21 December 2026. Each package was installed with its own installer over 2.3.0
+and run in Resolve on the same 24-frame 1280×720 10-bit DPX test clip with 240
+one-frame dirt specks as for 2.3.0. Each Resolve render was compared with the
+packaged `adr` 2.3.1 tool on the same machine.
+
+| System | Resolve | Backend |
+| --- | --- | --- |
+| macOS 27.2, Apple M5 Pro | Studio 21.2.2 | Metal |
+| Windows 11, NVIDIA RTX 4500 Ada | Studio 21.2.2 | CUDA |
+| Ubuntu 24.04, NVIDIA RTX 3090 | Studio 21.2.0 | CUDA |
+
+The results were the same on all three systems unless noted.
+
+| Check | Result |
+| --- | --- |
+| Install | The installer completed and Resolve loaded 2.3.1 from the installed bundle, with both model files, and logged the source revision of the build. On Windows the uninstall entry shows 2.3.1. On Linux the archive was unpacked and installed from a shell with `umask 077`, and every installed file can be read by an ordinary user |
+| Plugin switched off | Identical to the source clip |
+| Default settings | 240 of 240 specks removed. 24 of 22.1 million pixels differ from `adr`, by one 10-bit code |
+| Detail guard on | 239 of 240 specks removed. 26 pixels differ from `adr`, by one code |
+| Red difference view | 1,495 pixels differ from `adr`, by one code |
+| High frequency view, default (sigma 6, gain 4) | 1,837 pixels differ from `adr clean --view high_frequency`, by one code |
+| High frequency view, sigma 2.5 and gain 8 (gain 9 on Windows) | 1,984 pixels differ (1,940 on Windows), all by one code except one pixel by three codes |
+| Auto recovery | 21 pixels differ from `adr`, by one code. **Calculate recovery** completed from the Inspector on Windows and Linux with the bundled model (24 frames in about 2 s), and by script on macOS (8 s). On macOS and Windows the saved mattes are byte-identical to the ones calculated during a render. On Linux they differ slightly, see below |
+| Find dirt (shot) | 274 brushes on macOS and Linux, the same as `adr`. On Linux the button was pressed in the Inspector. Not pressed in Resolve on Windows |
+| Logs | No plugin errors or warnings and no crash |
+
+The numbers for the renders that 2.3.0 also has are the same as in the 2.3.0
+check. The one-code differences have the same cause: Resolve's float picture
+differs from the 10-bit file by one float step on a few percent of the samples.
+The pixel that differs by three codes in the High frequency view is one sample
+where that moved a repair by a third of a code, and the gain multiplies it.
+
+In float the plugin and the tool agree exactly. On Linux, `adr` given Resolve's
+own float picture matches the plugin bit for bit in float OpenEXR for every
+render in the table, including both High frequency settings. On Windows,
+`adr high-frequency` run on Resolve's cleaned float frames matches Resolve's
+High frequency renders bit for bit at both settings.
+
+On Linux the mattes that **Calculate recovery** saves from the Inspector differ
+slightly from the ones calculated during a render: 2,305 of 272,813 matte
+pixels, about half of them by one step of 255, and none across the default
+**Confidence**. The mattes calculated during a render match `adr` exactly, on
+the Edit page and in a Fusion composition, and the button gives the same mattes
+every time. On macOS and Windows the two sets are byte-identical. The recovery
+code is the same as in 2.3.0. The Linux system runs Resolve 21.2.0 and the
+others 21.2.2. The cause is not known. `adr` given the clip at half-float or
+16-bit precision differs far more than this, and given changes of one float
+step far less.
+
+The failed frame request that 2.3.0 logged once on Windows did not happen again.
+Not tested with the installed 2.3.1 packages: Nuke, the plugin on a Color page
+node, painting in the viewer, **Dirt check**, **Find dirt (frame)**, and
+**Find dirt (shot)** in Resolve on Windows.
 
 ## Version 2.3.0
 

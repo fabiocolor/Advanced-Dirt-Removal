@@ -26,6 +26,10 @@ Fixed
 - Linux: the plugin recorded its source revision as `unknown` in the diagnostic
   log, because the build container could not read the git checkout. The build
   script now passes the revision in.
+- Linux: `install.sh` copied the plugin with the permissions of the shell it was
+  started from, so `sudo ./install.sh` from a shell with a restrictive `umask`
+  installed it readable by root only and the host could not load it. The script
+  now sets the permissions, and the package script sets them in the archive.
 - Windows build script: `-NoCuda` had no effect, because the CUDA option reached
   CMake unexpanded. Release builds are unchanged (CUDA was and is on).
 
