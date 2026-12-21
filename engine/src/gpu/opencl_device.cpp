@@ -56,6 +56,7 @@ constexpr cl_uint CL_DEVICE_VENDOR = 0x102C;
 constexpr cl_uint CL_DEVICE_SINGLE_FP_CONFIG = 0x101B;
 constexpr cl_uint CL_DEVICE_GLOBAL_MEM_SIZE = 0x101F;
 constexpr cl_uint CL_DEVICE_HOST_UNIFIED_MEMORY = 0x1035;
+constexpr cl_uint CL_DEVICE_GFXIP_MAJOR_AMD = 0x404A;  // cl_amd_device_attribute_query
 constexpr cl_device_fp_config CL_FP_CORRECTLY_ROUNDED_DIVIDE_SQRT = 1 << 7;
 constexpr cl_uint CL_PROGRAM_BUILD_LOG = 0x1183;
 constexpr cl_mem_flags CL_MEM_READ_WRITE = 1 << 0;
@@ -170,6 +171,12 @@ class OpenCLDevice final : public Device {
     const Api& cl = api();
     device_ = device;
     name_ = device_string(device_, CL_DEVICE_NAME) + " (" + device_string(device_, CL_DEVICE_VENDOR) + ")";
+    // GCN cards up to Radeon RX 400/500 (GFXIP 8 and older): with several kernels in one
+    // submission, AMD's Windows driver sometimes returns wrong values while another program
+    // uses the GPU. Submitting every launch on its own gives exact results.
+    cl_uint gfxip = 0;
+    if (cl.GetDeviceInfo(device_, CL_DEVICE_GFXIP_MAJOR_AMD, sizeof(gfxip), &gfxip, nullptr) == CL_SUCCESS)
+      submit_each_ = gfxip > 0 && gfxip <= 8;
     try {
       build();
     } catch (...) {
@@ -262,6 +269,7 @@ class OpenCLDevice final : public Device {
     if (!bytes) return;
     check(api().EnqueueCopyBuffer(queue_, mem(src), mem(dst), src_offset, dst_offset, bytes, 0, nullptr, nullptr),
           "copy");
+    if (submit_each_) flush();
   }
 
   void launch(KernelHandle* kernel, Dim3 threads, Dim3 group, std::initializer_list<const Buffer*> buffers,
@@ -281,6 +289,7 @@ class OpenCLDevice final : public Device {
                               size_t((threads.z + group.z - 1) / group.z) * local[2]};
     cl_int status = cl.EnqueueNDRangeKernel(queue_, k, 3, nullptr, global, local, 0, nullptr, nullptr);
     if (status != CL_SUCCESS) throw Error("OpenCL launch of " + kernel->name + " failed: " + std::to_string(status));
+    if (submit_each_) flush();
   }
 
   void flush() override { check(api().Flush(queue_), "flush"); }
@@ -314,6 +323,7 @@ class OpenCLDevice final : public Device {
   cl_context context_ = nullptr;
   cl_command_queue queue_ = nullptr;
   cl_program program_ = nullptr;
+  bool submit_each_ = false;
   std::vector<cl_kernel> kernels_;
   std::string name_;
 };

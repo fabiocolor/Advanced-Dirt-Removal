@@ -1,6 +1,6 @@
 # Advanced Dirt Removal
 
-[![Version](https://img.shields.io/badge/version-2.3.1-blue?style=flat-square)](https://github.com/fabiocolor/Advanced-Dirt-Removal/releases)
+[![Version](https://img.shields.io/badge/version-2.3.2-blue?style=flat-square)](https://github.com/fabiocolor/Advanced-Dirt-Removal/releases)
 [![Code licence](https://img.shields.io/badge/code-MIT-green?style=flat-square)](LICENSE)
 [![Weights licence](https://img.shields.io/badge/model%20weights-CC%20BY--NC%204.0-orange?style=flat-square)](WEIGHTS_LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey?style=flat-square)](#install)
@@ -94,7 +94,8 @@ Sources: [SOURCES.md](assets/documentation/SOURCES.md).
 > with Auto recovery on. **Calculate recovery** is up to 5 times faster and
 > **Find dirt (shot)** up to 3.6 times faster, with the same output. 2.3.1 adds
 > the High frequency view to the `adr` command-line tool and fixes `adr` when it
-> is started from the `PATH`.
+> is started from the `PATH`. 2.3.2 fixes a crash and wrong pixels on AMD Radeon
+> RX 400 and RX 500 cards.
 > [Changelog](CHANGELOG.md) · [What was tested](docs/TESTED.md)
 
 ## Install
