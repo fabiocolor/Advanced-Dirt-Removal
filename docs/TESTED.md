@@ -8,7 +8,7 @@ Anything not listed has not been tried. Please report results from other hosts,
 systems and GPUs in [GitHub Issues](https://github.com/fabiocolor/Advanced-Dirt-Removal/issues),
 with the diagnostic log.
 
-## Unreleased (Detail guard & performance)
+## Version 2.3.0
 
 December 2026. Checked across macOS (Apple M5 Pro), Windows 11 (NVIDIA RTX 4500
 Ada and NVIDIA RTX 5090), and Linux x86-64 (AMD Radeon 680M). Every backend

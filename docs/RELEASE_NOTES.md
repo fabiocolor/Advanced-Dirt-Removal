@@ -1,5 +1,46 @@
 # Release notes
 
+## 2.3.0
+
+Detail guard, a simpler Inspector, real-time GPU playback in DaVinci Resolve,
+and faster Auto recovery and Find dirt.
+
+### New
+
+- **Detail guard (high frequency).** A new option in **Cleaning**, off by
+  default. After cleaning, each repaired spot is compared with the previous and
+  next frames of the same shot. Where the cleaning removed real moving detail
+  (grain, edges, highlights), the original picture is put back. It runs live on
+  the GPU, with no calculation step and no matte files. It does not catch every
+  case, and it can give back one-frame colour stains on stain-damaged colour
+  negative, so leave it off on that material. With it off, the output is
+  identical to 2.2. On the command line: `--detail-guard on`.
+
+### Changed
+
+- **Simpler Inspector.** The **Cleaning** group now holds the four controls
+  used on almost every shot: **Sensitivity**, **Motion guard**, **Detail guard
+  (high frequency)** and **Analyse**. **Auto recovery (AI)** is its own group,
+  and the expert options are in **Advanced cleaning**. Both start collapsed.
+  Existing projects and saved cleaning profiles still work.
+- **Real-time playback in DaVinci Resolve.** On CUDA and Metal the picture now
+  stays on the GPU between Resolve and the plugin, including the checking views
+  and painted repairs. A 2K Cineon log scan plays at 24 fps with Auto recovery
+  on (measured in DaVinci Resolve Studio 21.2.2 on Windows with an NVIDIA RTX
+  4500 Ada).
+- **Faster Auto recovery (AI) and Find dirt (shot).** On 48 frames of 2K Cineon
+  log footage in the same Resolve setup, **Calculate recovery** went from 53 s
+  to 10.1 s and **Find dirt (shot)** from 54.0 s to 14.9 s. The output is the
+  same as before on every backend.
+- **Faster cleaning** on Metal, CUDA and OpenCL, with identical output.
+
+### Fixed
+
+- **Plugin version.** The 2.2.0 plugin identified itself as 2.1.1 to hosts and
+  in the diagnostic log. 2.3.0 reports its own version.
+
+The model weights are unchanged from 2.2.0.
+
 ## 2.2.0
 
 One-pass cleaning for repeated-frame footage, dirt-check and dirt-brush tools,

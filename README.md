@@ -1,6 +1,6 @@
 # Advanced Dirt Removal
 
-[![Version](https://img.shields.io/badge/version-2.2.0-blue?style=flat-square)](https://github.com/fabiocolor/Advanced-Dirt-Removal/releases)
+[![Version](https://img.shields.io/badge/version-2.3.0-blue?style=flat-square)](https://github.com/fabiocolor/Advanced-Dirt-Removal/releases)
 [![Code licence](https://img.shields.io/badge/code-MIT-green?style=flat-square)](LICENSE)
 [![Weights licence](https://img.shields.io/badge/model%20weights-CC%20BY--NC%204.0-orange?style=flat-square)](WEIGHTS_LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey?style=flat-square)](#install)
@@ -86,16 +86,13 @@ repaired.
 
 Sources: [SOURCES.md](assets/documentation/SOURCES.md).
 
-> **What's new (unreleased on this branch).** **Detail guard (high frequency)**
-> adds live, GPU-accelerated detail protection with no pre-calculation, the
-> Inspector is simplified to four everyday **Cleaning** controls (with expert
-> options tucked into **Advanced cleaning** and **Auto recovery (AI)** cleanly
-> separated), zero-copy GPU host transport and bit-exact GPU engine
-> optimisations deliver real-time 24 fps 2K Cineon log playback in DaVinci
-> Resolve (including with Auto recovery on and untouched Spanish passthrough),
-> and pure FP32 GPU neural-network kernels speed up **Calculate recovery** by
-> up to 5× and **Find dirt (shot)** by up to 3.6× with identical output across
-> every backend.
+> **What's new in 2.3.** **Detail guard (high frequency)** is a new option in
+> **Cleaning** that puts back real moving detail the cleaning removed, live on
+> the GPU with no calculation step. The Inspector is simpler, with four everyday
+> **Cleaning** controls and the expert options in **Advanced cleaning**.
+> Playback of a 2K Cineon log scan in DaVinci Resolve holds 24 fps on CUDA,
+> with Auto recovery on. **Calculate recovery** is up to 5 times faster and
+> **Find dirt (shot)** up to 3.6 times faster, with the same output.
 > [Changelog](CHANGELOG.md) · [What was tested](docs/TESTED.md)
 
 ## Install
