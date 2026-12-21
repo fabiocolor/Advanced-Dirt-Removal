@@ -46,6 +46,18 @@ Pro:
 | NVIDIA RTX 5090 (CUDA) | 1.44 s (6.96 fps) | 2.73 s (3.66 fps) | 2.59 s (3.87 fps) |
 | Apple M5 Pro (Metal) | 4.92 s (2.03 fps) | 11.04 s (0.91 fps) | 14.71 s (0.68 fps) |
 
+### Release packages (2.3.0)
+
+Built from commit `e09f370` on 20 and 21 December 2026, with the same model
+weights as 2.2.0 (`f1e0b7a6…` and `a9ff7c3d…`). The hashes are in
+[`release/2.3.0.json`](../release/2.3.0.json).
+
+| Package | Built on | Checks | Result |
+| --- | --- | --- | --- |
+| macOS `.pkg` and `adr-cli-2.3.0-macos-universal.tar.gz` | macOS 27.2, Apple M5 Pro, Xcode 27.3 | `tools/check_release.py build --backends metal,opencl,cpu`; `ctest` 4/4; package contents, universal `arm64`/`x86_64` binaries, version and both model hashes; `adr version`; 8-frame Metal clean with Detail guard on | Passed. Not installed. Not run in Resolve or Nuke |
+| Windows `.exe` installer and `adr-cli-2.3.0-win64.zip` | Windows 11, NVIDIA RTX 4500 Ada, MSVC 2022, CUDA 13.1, Inno Setup 6.7.3 | `tools/check_release.py build --backends cuda,opencl,cpu`; `ctest` 4/4; OFX contract test on the packaged build on CUDA, OpenCL and CPU; bundle contents, version and both model hashes; `adr version`; 8-frame CUDA clean | Passed. The installer was not run and its contents were not listed; the files it packs were checked before packing. Not run in Resolve or Nuke |
+| Linux portable `.tar.gz` and `adr-cli-2.3.0-linux-x86_64.tar.gz` | `manylinux_2_28` container with CUDA 13 and OpenCL | `tools/check_release.py build --backends opencl,cpu` on the same source (AMD Radeon 680M); archive contents, version and both model hashes; `adr version`; 8-frame OpenCL clean of a DPX film scan with Detail guard on and off | Passed. CUDA was not run on Linux. Not run in Resolve or Nuke |
+
 ## Version 2.2.0
 
 December 2026. Built from commit `b1d625d` across macOS (universal

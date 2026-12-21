@@ -1,3 +1,38 @@
+# 2.3.0 release readiness: 21 December 2026
+
+The 2.3.0 installers and `adr` command-line tool archives are built from commit
+`e09f370` on macOS (universal `arm64`/`x86_64`), Windows (MSVC 2022, CUDA 13.1
+and OpenCL, Inno Setup 6.7.3) and Linux (`manylinux_2_28` glibc 2.28 container
+with CUDA 13 and OpenCL). They bundle the same auto-recovery weights
+(`f1e0b7a6…`) and dirt-detection weights (`a9ff7c3d…`) as 2.2.0. Their SHA-256
+hashes are pinned in [`release/2.3.0.json`](../release/2.3.0.json) and the
+local candidate was assembled with `tools/stage_release.py`, with a verified
+`SHA256SUMS`.
+
+- Passed `tools/check_release.py build` on macOS (Metal, OpenCL, CPU), Windows
+  (CUDA, OpenCL, CPU) and Linux (OpenCL, CPU), `ctest` 4/4 on macOS and
+  Windows, and `tests/test_release_tools.py`.
+- Each package was opened and checked for the version, both model files and
+  the licence files. The packaged `adr` tool reports 2.3.0 and cleaned an
+  8-frame test on Metal, CUDA and OpenCL ([TESTED.md](TESTED.md)).
+- Passed `tools/check_release.py scan` on the history since `main`, the six
+  release files and their expanded contents, with no findings.
+- Added the 2.3.0 winget manifest under
+  [`installers/win/winget/2.3.0`](../installers/win/winget/2.3.0). Its release
+  date is set to 21 December 2026 and should match the day of publication.
+- Not tested: none of the 2.3.0 packages has been installed or run in a host.
+  Resolve was run live on Windows with a source build of this branch. Resolve
+  on macOS and Linux, and Nuke, were not run for 2.3.0. The Windows installer
+  was not run and its contents were not listed. CUDA was not run on Linux.
+- The macOS files were built twice from the same commit. The second build, from
+  a neutral folder, is the one released. The build check ran on the first.
+- The Linux plugin gives its source revision as `unknown` in the diagnostic
+  log. The `adr` tools keep the build folder path as a second place to look for
+  the recovery model, after their own folder.
+
+Publication (merge to `main`, `v2.3.0` tag, GitHub release and winget) waits
+for Fabio's approval.
+
 # 2.2.0 release readiness — 15 December 2026
 
 The 2.2.0 installers and `adr` command-line tool archives are built from commit
