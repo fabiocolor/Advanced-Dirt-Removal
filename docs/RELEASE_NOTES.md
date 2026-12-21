@@ -24,10 +24,11 @@ and faster Auto recovery and Find dirt.
   and the expert options are in **Advanced cleaning**. Both start collapsed.
   Existing projects and saved cleaning profiles still work.
 - **Real-time playback in DaVinci Resolve.** On CUDA and Metal the picture now
-  stays on the GPU between Resolve and the plugin, including the checking views
-  and painted repairs. A 2K Cineon log scan plays at 24 fps with Auto recovery
-  on (measured in DaVinci Resolve Studio 21.2.2 on Windows with an NVIDIA RTX
-  4500 Ada).
+  stays on the GPU between Resolve and the plugin, including painted repairs
+  and the checking views. The **High frequency** view is the exception and is
+  still filtered on the CPU. A 2K Cineon log scan plays at 24 fps with Auto
+  recovery on (measured in DaVinci Resolve Studio 21.2.2 on Windows with an
+  NVIDIA RTX 4500 Ada).
 - **Faster Auto recovery (AI) and Find dirt (shot).** On 48 frames of 2K Cineon
   log footage in the same Resolve setup, **Calculate recovery** went from 53 s
   to 10.1 s and **Find dirt (shot)** from 54.0 s to 14.9 s. The output is the

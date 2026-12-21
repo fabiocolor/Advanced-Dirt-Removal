@@ -17,7 +17,7 @@ opened at run time.
 - `ofx/resources/recovery-model.bin`: bundled auto-recovery weights.
 - `installers/{mac,win,linux}`: platform packages.
 - `tests/engine_hashes.json`: deterministic synthetic fixtures and hashes.
-- `tools/check_release.py`: engine and contract checks, local sanitization.
+- `tools/check_release.py`: engine and contract checks, local sanitisation.
 - `tools/stage_release.py`: hash-verified local download assembly.
 
 The 1.x Fusion macros (`*.setting`) are historical material, not the current

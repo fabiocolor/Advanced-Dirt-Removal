@@ -39,7 +39,7 @@ tar -xzf adr-cli-<version>-linux-x86_64.tar.gz
 adr-cli-<version>-linux-x86_64/adr version
 ```
 
-On macOS the program is not notarized: after downloading with a browser, run
+On macOS the program is not notarised: after downloading with a browser, run
 `xattr -dr com.apple.quarantine adr-cli-<version>-macos-universal` once.
 The tool does not need the plugin to be installed. It uses the same GPU
 backends (CUDA, OpenCL, Metal) and falls back to the CPU.
@@ -183,6 +183,14 @@ whole shots.
 `--mask-mode spanish` repairs only inside the mask, frame by frame, and leaves
 every other pixel and every unmasked frame untouched. Spanish dirt removal
 cannot be combined with auto recovery.
+
+In the plugin, Spanish dirt removal starts with stronger cleaning settings.
+`--mask-mode spanish` changes no other control, so to start from the same
+settings as the plugin add:
+
+```sh
+--sensitivity 1 --extra-sensitivity on --analysis-detail 1 --repair-amount 1.5 --motion-guard 0
+```
 
 There are three ways to give a mask:
 

@@ -102,7 +102,7 @@ The local candidate is assembled. Public publication remains held for Fabio's
 explicit approval. The latest public GitHub release and winget manifest were
 checked on 2 November and still provide 1.1.3.
 
-## Completed in the finalization pass
+## Completed in the finalisation pass
 
 - Verified all three raw installer hashes against
   [`release/2.0.0.json`](../release/2.0.0.json). Earlier Linux tarballs with the
@@ -178,7 +178,7 @@ Do not replace tested downloads with an unchecked rebuild from the final tag.
 
 The macOS package remains unsigned and its bundle is ad hoc signed. No
 Developer ID identity is installed on the build Mac. Developer ID signing and
-notarization are an optional additional distribution path and would require
+notarisation are an optional additional distribution path and would require
 their own candidate checks. The unsigned route is documented; interactive
 Gatekeeper approval and macOS uninstall were not exercised in this pass.
 
