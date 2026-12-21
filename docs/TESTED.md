@@ -8,6 +8,70 @@ Anything not listed has not been tried. Please report results from other hosts,
 systems and GPUs in [GitHub Issues](https://github.com/fabiocolor/Advanced-Dirt-Removal/issues),
 with the diagnostic log.
 
+## Version 2.3.2
+
+December 2026. 2.3.2 fixes two faults on older AMD Radeon cards (Radeon RX 400
+and RX 500, GCN 4). The cleaning, the controls and the model weights are the
+same as 2.3.1, and so is the output, so the 2.3.1 results below still apply.
+
+### Radeon RX 580
+
+Windows 10, driver 31.0.12027.9001, OpenCL, with the engine and plugin code of
+the release. The machine was also doing other work.
+
+| Check | Result |
+| --- | --- |
+| Start of OpenCL and compilation of every kernel | Passed. 2.3.0 and 2.3.1 crash here |
+| 58 engine cases against the reference hashes, six at a time | 58 of 58 |
+| Two engine cases rendered again and again by three processes at once | 0 of 120 renders wrong. Without the fix, 14 of 120 were wrong |
+| OFX contract test on OpenCL, alone and with three at once (twice) | Passed, 7 of 7 runs |
+| Packaged `adr` with the default settings, Auto recovery with Detail guard, Spanish dirt removal with Find dirt, and the High frequency view, on 24 frames of 640x360 | Identical to the CPU |
+| Packaged `adr`, four at once, 384 frames of 640x360 | Identical to the CPU |
+| Speed on a 2K frame | 80.5 ms, against 64.7 ms without the fix. No measurable difference with three jobs at once |
+
+The wrong pixels were only seen while other work used the GPU, on small frames.
+None were seen on 2K frames, or with one job at a time, also without the fix.
+
+Other AMD GPUs do not need either change and keep their speed: a Radeon Pro
+W5500 (Windows) and a Radeon 680M (Linux) pass the engine cases on OpenCL.
+
+Not tested yet: DaVinci Resolve on an AMD card with 2.3.2. Resolve did not start
+on the RX 580 machine, before it loads any plugin. The OFX contract test above
+runs the same plugin code outside Resolve.
+
+### Release packages (2.3.2)
+
+Built from commit `bfc0718` on 21 December 2026, with the same model weights as
+2.2.0 to 2.3.1 (`f1e0b7a6…` and `a9ff7c3d…`). The hashes are in
+[`release/2.3.2.json`](../release/2.3.2.json).
+
+| Package | Built on | Checks | Result |
+| --- | --- | --- | --- |
+| macOS `.pkg` and `adr-cli-2.3.2-macos-universal.tar.gz` | macOS 27.2, Apple M5 Pro | `tools/check_release.py build --backends metal,opencl,cpu` (58 engine cases + OFX contract on each); `ctest` 6/6 | Passed |
+| Windows `.exe` installer and `adr-cli-2.3.2-win64.zip` | Windows 11, NVIDIA RTX 4500 Ada, MSVC 2022, CUDA 13.1, Inno Setup 6 | `tools/check_release.py build --backends cuda,opencl,cpu` (58 engine cases + OFX contract on each); `ctest` 5/5 | Passed |
+| Linux portable `.tar.gz` and `adr-cli-2.3.2-linux-x86_64.tar.gz` | `manylinux_2_28` container with CUDA 13 and OpenCL | `tools/check_release.py build` on the same commit with OpenCL (AMD Radeon 680M) and CPU (58 engine cases + OFX contract on each); every packed file readable by all users | Passed |
+
+Each package was opened and checked for the version and both model hashes. The
+`adr` tools of 2.3.2 and 2.3.1 gave identical frames with four settings (default,
+Auto recovery with Detail guard, Spanish dirt removal with Find dirt, High
+frequency view) on Metal, CUDA (both 24 frames of 1280x720) and OpenCL on the
+Radeon 680M (24 frames of 640x360).
+
+### In DaVinci Resolve (2.3.2)
+
+macOS 27.2, Apple M5 Pro, Resolve Studio 21.2.2, Metal. The package was
+installed over 2.3.1 and used in a Fusion composition on a 24-frame 1280x720
+10-bit DPX test clip with 240 one-frame dirt specks.
+
+| Check | Result |
+| --- | --- |
+| Plugin switched off | Identical to the source clip |
+| Default settings, Detail guard, Auto recovery | 240 of 240 specks removed. Every pixel identical to the packaged `adr` tool |
+
+Not tested with 2.3.2: Resolve on Windows with CUDA and on Linux, the Linux
+packages on an NVIDIA GPU, the Inspector buttons, painting in the viewer, and
+Nuke. That code has not changed since 2.3.1.
+
 ## Version 2.3.1
 
 December 2026. The cleaning, the controls and the model weights are the same as

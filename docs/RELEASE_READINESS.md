@@ -1,3 +1,34 @@
+# 2.3.2 release readiness: 21 December 2026
+
+2.3.2 fixes a crash and wrong pixels on Radeon RX 400 and RX 500 cards. All six
+packages are built from commit `bfc0718`, on the same toolchains as 2.3.1, with
+the same model weights. Their SHA-256 hashes are pinned in
+[`release/2.3.2.json`](../release/2.3.2.json).
+
+- Passed `tools/check_release.py build` on macOS (Metal, OpenCL, CPU), Windows
+  (CUDA, OpenCL, CPU) and Linux (OpenCL, CPU), `ctest` 6/6 on macOS and 5/5 on
+  Windows, and `tests/test_release_tools.py`.
+- Passed on a Radeon RX 580 with OpenCL, also with several jobs at once
+  ([TESTED.md](TESTED.md)).
+- The 2.3.2 and 2.3.1 tools gave identical frames on Metal, CUDA and OpenCL.
+- `tools/check_release.py scan` on the history since `main`, the six release
+  files and their expanded contents: nothing in the history and no personal
+  paths. It reports the names of published features and a few chance matches in
+  the model files, which the published 2.3.1 packages have as well.
+- The macOS and Windows files were built twice from the same commit, because
+  `adr` keeps the path of its build folder. The second builds, from neutral
+  folders, are the ones released. `ctest` ran on the first builds, and on
+  Windows `tools/check_release.py build` too.
+- Added the 2.3.2 winget manifest under
+  [`installers/win/winget/2.3.2`](../installers/win/winget/2.3.2).
+- Installed the macOS package over 2.3.1 and ran it in DaVinci Resolve Studio
+  (Metal): identical to the packaged `adr` tool.
+- Not tested: Resolve on an AMD card, on Windows with CUDA, and on Linux
+  ([TESTED.md](TESTED.md)).
+
+Fabio approved publication (merge to `main`, `v2.3.2` tag, GitHub release and
+winget) on 21 December 2026, with the Resolve check on AMD to follow.
+
 # 2.3.1 release readiness: 21 December 2026
 
 The 2.3.1 installers and `adr` command-line tool archives are built on the same
