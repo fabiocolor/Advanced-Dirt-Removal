@@ -5,6 +5,9 @@
 # Without sudo the OFX effect goes to ~/OFX/Plugins instead; point your host
 # there with OFX_PLUGIN_PATH=$HOME/OFX/Plugins.
 set -eu
+# The host runs as an ordinary user, so the installed files must be readable by everyone,
+# whatever umask the archive was unpacked with or sudo passes on.
+umask 022
 HERE=$(cd "$(dirname "$0")" && pwd)
 BUNDLE=AdvancedDirtRemoval.ofx.bundle
 if [ "$(id -u)" = 0 ]; then OFX_DIR=/usr/OFX/Plugins; else OFX_DIR="$HOME/OFX/Plugins"; fi
@@ -20,5 +23,6 @@ fi
 mkdir -p "$OFX_DIR"
 rm -rf "$OFX_DIR/$BUNDLE"
 cp -R "$HERE/$BUNDLE" "$OFX_DIR/"
+chmod -R u+rwX,go+rX,go-w "$OFX_DIR/$BUNDLE"
 echo "OFX effect installed to $OFX_DIR/$BUNDLE"
 echo "Restart your OFX host (DaVinci Resolve, Nuke, ...)."
