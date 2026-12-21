@@ -36,7 +36,7 @@ if (Test-Path $ringo) {
     $model += "-DADR_RECOVERY_MODEL_FILE=$ringo"
     $model += "-DADR_RECOVERY_MODEL_JSON=$ringoJson"
 }
-cmake -S $root -B $build -G "Visual Studio 17 2022" -A x64 -DADR_WITH_CUDA=$cuda -DADR_WITH_OPENCL=ON @model
+cmake -S $root -B $build -G "Visual Studio 17 2022" -A x64 "-DADR_WITH_CUDA=$cuda" -DADR_WITH_OPENCL=ON @model
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 cmake --build $build --config Release --parallel
 if ($LASTEXITCODE) { exit $LASTEXITCODE }

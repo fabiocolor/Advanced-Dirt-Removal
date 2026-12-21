@@ -2,7 +2,7 @@
 
 Longer notes for each release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
-## Unreleased
+## 2.3.1
 
 Added
 - Command-line tool: `adr clean --view high_frequency --hf-sigma S --hf-gain G`,
@@ -23,6 +23,11 @@ Fixed
   and stopped with "auto recovery model not found". It now looks next to the
   real program file. In 2.2.0 and 2.3.0, call the program by its full path, or
   set `ADR_RECOVERY_MODEL` and `ADR_FIGUE_MODEL`.
+- Linux: the plugin recorded its source revision as `unknown` in the diagnostic
+  log, because the build container could not read the git checkout. The build
+  script now passes the revision in.
+- Windows build script: `-NoCuda` had no effect, because the CUDA option reached
+  CMake unexpanded. Release builds are unchanged (CUDA was and is on).
 
 ## 2.3.0
 

@@ -12,7 +12,9 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 VERSION=${1:-2.0.0}
 IMAGE=quay.io/pypa/manylinux_2_28_x86_64
-docker run --rm -v "$ROOT:/src" -w /src -e VERSION="$VERSION" -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" "$IMAGE" bash -c '
+# The container cannot read the checkout's git data, so the revision is passed in.
+REVISION=$(git -C "$ROOT" describe --always --dirty 2>/dev/null || echo unknown)
+docker run --rm -v "$ROOT:/src" -w /src -e VERSION="$VERSION" -e REVISION="$REVISION" -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" "$IMAGE" bash -c '
   set -e
   PY=/opt/python/cp312-cp312/bin/python
   $PY -m pip install -q cmake ninja "nvidia-cuda-nvcc>=13,<14" "nvidia-cuda-runtime>=13,<14" "nvidia-cuda-crt>=13,<14"
@@ -21,5 +23,5 @@ docker run --rm -v "$ROOT:/src" -w /src -e VERSION="$VERSION" -e HOST_UID="$(id 
   FIGUE=""; [ -f build/models/figue-model.bin ] && FIGUE=-DADR_FIGUE_MODEL_FILE=/src/build/models/figue-model.bin
   RINGO=""; [ -f build/models/ringo-r23m.bin ] && RINGO="-DADR_RECOVERY_MODEL_FILE=/src/build/models/ringo-r23m.bin -DADR_RECOVERY_MODEL_JSON=/src/ofx/resources/ringo-r23m.json"
   rpm -q zlib-devel >/dev/null || dnf -y -q install zlib-devel
-  sh installers/linux/build_tarball.sh "$VERSION" -DADR_WITH_CUDA=ON -DADR_WITH_OPENCL=ON $FIGUE $RINGO
+  sh installers/linux/build_tarball.sh "$VERSION" -DADR_WITH_CUDA=ON -DADR_WITH_OPENCL=ON -DADR_SOURCE_REVISION="$REVISION" $FIGUE $RINGO
   chown -R "$HOST_UID:$HOST_GID" build installers/linux/build'

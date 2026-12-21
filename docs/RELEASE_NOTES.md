@@ -1,5 +1,29 @@
 # Release notes
 
+## 2.3.1
+
+A fix for the `adr` command-line tool, and the High frequency view on the
+command line. Cleaning is unchanged from 2.3.0.
+
+### Fixed
+
+- **`adr` from the `PATH`.** In 2.2.0 and 2.3.0, `adr` started by name from the
+  `PATH` (or through a link) did not find the models next to the program and
+  stopped with "auto recovery model not found". It now finds them.
+- **Linux diagnostic log.** The Linux plugin recorded its source revision as
+  `unknown`. It now records the revision it was built from.
+
+### New
+
+- **High frequency view on the command line.** `adr clean --view high_frequency`
+  writes the High frequency view of the cleaned frames, with `--hf-sigma` and
+  `--hf-gain`. `adr high-frequency` renders the same view of frames that are
+  already on disk, with no cleaning, for checking frames cleaned with other
+  tools. The plugin and the tool use the same code for this view, so their
+  pictures are identical.
+
+The cleaning, the controls and the model weights are unchanged from 2.3.0.
+
 ## 2.3.0
 
 Detail guard, a simpler Inspector, real-time GPU playback in DaVinci Resolve,
@@ -45,7 +69,8 @@ and faster Auto recovery and Find dirt.
 - **`adr` from the `PATH`.** In 2.2.0 and 2.3.0, `adr` started by name from the
   `PATH` does not find the models next to the program and stops with "auto
   recovery model not found". Call the program by its full path, or set
-  `ADR_RECOVERY_MODEL` and `ADR_FIGUE_MODEL`. The plugin is not affected.
+  `ADR_RECOVERY_MODEL` and `ADR_FIGUE_MODEL`. The plugin is not affected. Fixed
+  in 2.3.1.
 
 The model weights are unchanged from 2.2.0.
 

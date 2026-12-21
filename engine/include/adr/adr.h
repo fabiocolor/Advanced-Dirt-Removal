@@ -219,7 +219,7 @@ enum {
   ADR_VIEW_HIGH_FREQUENCY = 4
 };
 /* Initialise with adr_finish_settings_default, then set fields. hf_sigma and hf_gain
- * were appended after 2.3.0: a host compiled against an older header passes a smaller
+ * were appended in 2.3.1: a host compiled against an older header passes a smaller
  * struct, so rebuild hosts that use the shared library (the plugin and the adr
  * tool link the engine statically and always match). */
 typedef struct adr_finish_settings {
