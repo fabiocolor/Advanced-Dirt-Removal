@@ -36,8 +36,8 @@ local candidate was assembled with `tools/stage_release.py`, with a verified
   log. The `adr` tools keep the build folder path as a second place to look for
   the recovery model, after their own folder.
 
-Publication (merge to `main`, `v2.3.0` tag, GitHub release and winget) waits
-for Fabio's approval.
+Fabio approved publication (merge to `main`, `v2.3.0` tag, GitHub release and
+winget) on 21 December 2026.
 
 # 2.2.0 release readiness — 15 December 2026
 
