@@ -54,9 +54,54 @@ weights as 2.2.0 (`f1e0b7a6…` and `a9ff7c3d…`). The hashes are in
 
 | Package | Built on | Checks | Result |
 | --- | --- | --- | --- |
-| macOS `.pkg` and `adr-cli-2.3.0-macos-universal.tar.gz` | macOS 27.2, Apple M5 Pro, Xcode 27.3 | `tools/check_release.py build --backends metal,opencl,cpu`; `ctest` 4/4; package contents, universal `arm64`/`x86_64` binaries, version and both model hashes; `adr version`; 8-frame Metal clean with Detail guard on | Passed. Not installed. Not run in Resolve or Nuke |
-| Windows `.exe` installer and `adr-cli-2.3.0-win64.zip` | Windows 11, NVIDIA RTX 4500 Ada, MSVC 2022, CUDA 13.1, Inno Setup 6.7.3 | `tools/check_release.py build --backends cuda,opencl,cpu`; `ctest` 4/4; OFX contract test on the packaged build on CUDA, OpenCL and CPU; bundle contents, version and both model hashes; `adr version`; 8-frame CUDA clean | Passed. The installer was not run and its contents were not listed; the files it packs were checked before packing. Not run in Resolve or Nuke |
-| Linux portable `.tar.gz` and `adr-cli-2.3.0-linux-x86_64.tar.gz` | `manylinux_2_28` container with CUDA 13 and OpenCL | `tools/check_release.py build --backends opencl,cpu` on the same source (AMD Radeon 680M); archive contents, version and both model hashes; `adr version`; 8-frame OpenCL clean of a DPX film scan with Detail guard on and off | Passed. CUDA was not run on Linux. Not run in Resolve or Nuke |
+| macOS `.pkg` and `adr-cli-2.3.0-macos-universal.tar.gz` | macOS 27.2, Apple M5 Pro, Xcode 27.3 | `tools/check_release.py build --backends metal,opencl,cpu`; `ctest` 4/4; package contents, universal `arm64`/`x86_64` binaries, version and both model hashes; `adr version`; 8-frame Metal clean with Detail guard on | Passed. Installed and run in Resolve, see below. Not run in Nuke |
+| Windows `.exe` installer and `adr-cli-2.3.0-win64.zip` | Windows 11, NVIDIA RTX 4500 Ada, MSVC 2022, CUDA 13.1, Inno Setup 6.7.3 | `tools/check_release.py build --backends cuda,opencl,cpu`; `ctest` 4/4; OFX contract test on the packaged build on CUDA, OpenCL and CPU; bundle contents, version and both model hashes; `adr version`; 8-frame CUDA clean | Passed. Installed and run in Resolve, see below. Not run in Nuke |
+| Linux portable `.tar.gz` and `adr-cli-2.3.0-linux-x86_64.tar.gz` | `manylinux_2_28` container with CUDA 13 and OpenCL | `tools/check_release.py build --backends opencl,cpu` on the same source (AMD Radeon 680M); archive contents, version and both model hashes; `adr version`; 8-frame OpenCL clean of a DPX film scan with Detail guard on and off | Passed. Installed and run in Resolve on CUDA, see below. Not run in Nuke |
+
+### Installed packages in DaVinci Resolve (2.3.0)
+
+21 December 2026. Each package was installed with its own installer over the
+version already on the machine and run in Resolve on a 24-frame 1280×720
+10-bit DPX test clip with 240 one-frame dirt specks. Each Resolve render was
+compared with the packaged `adr` tool on the same machine.
+
+| System | Resolve | Backend | Upgraded from |
+| --- | --- | --- | --- |
+| macOS 27.2, Apple M5 Pro | Studio 21.2.2 | Metal | 2.1.1 |
+| Windows 11, NVIDIA RTX 4500 Ada | Studio 21.2.2 | CUDA | 2.1.1 |
+| Ubuntu 24.04, NVIDIA RTX 3090 | Studio 21.2.0 | CUDA | 2.0.0 |
+
+The results were the same on all three systems unless noted.
+
+| Check | Result |
+| --- | --- |
+| Install | The installer completed and Resolve loaded 2.3.0 from the installed bundle, with both model files. On Windows the uninstall entry shows 2.3.0 |
+| Plugin switched off | Identical to the source clip |
+| Default settings | 240 of 240 specks removed. 24 of 22.1 million pixels differ from `adr`, by one 10-bit code |
+| Detail guard on | 239 of 240 specks removed. 26 pixels differ from `adr`, by one code. Detail guard changes 43,981 pixels in Resolve and in `adr` |
+| Red difference view | 1,495 pixels differ from `adr`, by one code |
+| Auto recovery | 21 pixels differ from `adr`, by one code. **Calculate recovery** completed from the Inspector with the bundled model (24 frames in about 2 s on CUDA, 8 s on Metal) |
+| Find dirt (shot) | 274 brushes on macOS and Linux, the same as `adr`. Not pressed in Resolve on Windows |
+| Logs | No plugin errors and no crash in normal use. See the two notes below |
+
+The one-code differences come from how Resolve converts the 10-bit file to
+float: its picture differs from the file by one float step on a few percent of
+the samples, so some repaired values round the other way. On Linux, `adr` given
+Resolve's own float picture matches the plugin bit for bit in float OpenEXR for
+the default, Detail guard, Red difference and Auto recovery renders.
+
+- Pressing **Calculate recovery** by script on the plugin inside a Fusion
+  composition froze Resolve on Windows and Linux. It worked on macOS. The same
+  button pressed in the Edit page Inspector worked on all three. A mouse press on
+  the Fusion page was not tested.
+- On Windows the plugin logged one failed frame request while Fusion reported
+  25 frames for the 24-frame clip. The next render used the correct range and
+  matched `adr`.
+
+The plugin was applied as a clip effect on the Edit page and in the clip's
+Fusion composition. Not tested in this check: the plugin on a Color page node,
+painting in the viewer, **Find dirt (frame)**, the **Dirt check** button and
+Nuke.
 
 ## Version 2.2.0
 
