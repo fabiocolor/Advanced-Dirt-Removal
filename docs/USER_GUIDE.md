@@ -335,7 +335,7 @@ of those views by mistake.
 | Red difference | the original picture in grey, with repairs marked in red |
 | True difference | the absolute change, multiplied by **Difference gain** |
 | Auto recovery matte | white where auto recovery gives the original back |
-| High frequency | fine detail of the restored picture: (picture − Gaussian blur) × **High frequency gain** + 0.5, per channel. Flat areas are 0.5 grey; leftover specks, smears and soft repairs stand out. Display only: it never changes cleaning or recovery. |
+| High frequency | fine detail of the restored picture: 0.5 + (picture − Gaussian blur) × **High frequency gain**, per channel, on the picture's code values (no LUT). Flat areas are 0.5 grey; leftover specks, scratches, stains and soft or smeared repairs stand out. Display only: it never changes cleaning or recovery. |
 
 **View options:**
 
@@ -346,8 +346,15 @@ of those views by mistake.
 | Red highlight opacity | 0.85 | Opacity of the red highlights. |
 | Grayscale background | 1 | Brightness of the grey picture behind the highlights (0 = black). |
 | Difference gain | 4 | Gain of the True difference view. |
-| High frequency sigma (px) | 6 | Size of the Gaussian blur the High frequency view subtracts, in full-resolution pixels (0.5 to 50). Smaller shows only the finest detail. |
-| High frequency gain | 4 | Gain of the High frequency view (0 to 20). |
+| High frequency sigma (px) | 6 | Size of the Gaussian blur the High frequency view subtracts, in full-resolution pixels (0.5 to 50). Smaller shows only the finest detail (grain, dust); larger also shows stains and soft smears. In a reduced-resolution preview or proxy render the blur is scaled to the preview's size, so the view keeps the same meaning. |
+| High frequency gain | 4 | Amplification of the detail around mid grey (0 to 20). |
+
+The High frequency view has one definition: this view and the `adr`
+command-line tool (`adr clean --view high_frequency`, and `adr high-frequency`
+for frames cleaned with other tools) use the same formula and the same controls
+(Fabiocolor High frequency view spec v1), so a frame looks the same in both.
+The plugin and the command-line tool call the same engine function. See
+[CLI.md](CLI.md#high-frequency-view).
 
 ## Diagnostics, speed and limits
 

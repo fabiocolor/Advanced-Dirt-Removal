@@ -82,9 +82,11 @@ inline const std::vector<Control>& controls() {
        "Detect: largest average difference between a frame and the one before it for the two to count as copies. 0 finds it automatically.",
        false},
       // View.
-      {"view", "View", Kind::Choice, 0, 0, 3, {"Restored", "Red difference", "True difference", "Auto recovery matte"}, "view",
+      {"view", "View", Kind::Choice, 0, 0, 4,
+       {"Restored", "Red difference", "True difference", "Auto recovery matte", "High frequency"}, "view",
        "Restored: the result. Red difference: grey picture with every repair in red. True difference: the change, amplified. "
-       "Auto recovery matte: where auto recovery gives back the original.", false},
+       "Auto recovery matte: where auto recovery gives back the original. High frequency: the result minus a Gaussian "
+       "blur around 0.5 grey, to check fine detail, residual dirt and soft repairs.", false},
       {"difference_threshold", "Difference threshold (%)", Kind::Double, .1, 0, 100, {}, "view",
        "Red difference: changes smaller than this are not shown in red.", false},
       {"red_intensity", "Red difference intensity", Kind::Double, 8, 0, 100, {}, "view", "Brightness of the red highlights.", false},
@@ -92,6 +94,11 @@ inline const std::vector<Control>& controls() {
       {"gray_background", "Grayscale background", Kind::Double, 1, 0, 1, {}, "view",
        "Brightness of the grey picture behind the red highlights (0 = black).", false},
       {"difference_gain", "Difference gain", Kind::Double, 4, 0, 100, {}, "view", "Gain of the True difference view.", false},
+      {"hf_sigma", "High frequency sigma (px)", Kind::Double, 6, .5, 50, {}, "view",
+       "High frequency view: size of the Gaussian blur subtracted from the picture, in full-resolution pixels. Display only.",
+       false},
+      {"hf_gain", "High frequency gain", Kind::Double, 4, 0, 20, {}, "view",
+       "High frequency view: gain of the detail around 0.5 grey. Display only.", false},
   };
   return list;
 }

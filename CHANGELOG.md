@@ -2,6 +2,21 @@
 
 Longer notes for each release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased
+
+Added
+- Command-line tool: `adr clean --view high_frequency --hf-sigma S --hf-gain G`,
+  and `adr high-frequency -i FRAMES -o DIR` renders the High frequency view of
+  existing frames without cleaning (to check frames cleaned with DustBuster+,
+  Phoenix or by hand). The plugin's CPU path and the tool use one engine
+  function, `adr_high_frequency`, so their pictures are identical.
+- The **High frequency** view follows the Fabiocolor High frequency view spec
+  v1 and is checked against the spec's golden fixture (`tests/high_frequency`,
+  CTest `adr_high_frequency`).
+- Engine API: `adr_high_frequency`, `ADR_VIEW_HIGH_FREQUENCY` and the
+  `hf_sigma`/`hf_gain` fields of `adr_finish_settings` (appended; rebuild hosts
+  that link the shared engine library).
+
 ## 2.3.0
 
 Added

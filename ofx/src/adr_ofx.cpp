@@ -1987,26 +1987,10 @@ bool readMask(Instance&i,int time,int w,int h,const std::array<int,4>&bounds,std
    a=std::min(1.f,std::max(0.f,a));const size_t k=size_t(y)*w+x;m[k]=a;s[k]=a>1e-6f?std::min(1.f,std::max(0.f,r/a)):1.f;}}});
  return true;
 }
-// High frequency view (display only): per channel, (picture - Gaussian(picture, sigma)) * gain + 0.5.
-// Separable Gaussian, edges clamped. Both passes accumulate weighted differences
-// from the centre pixel, so a flat area is exactly 0.5.
+// High frequency view (display only): the engine's adr_high_frequency (spec v1), shared
+// with the adr command-line tool. sigma is in pixels of this render.
 void highFrequency(std::vector<float>&rgb,int w,int h,double sigma,double gain){
- sigma=std::max(sigma,1e-3);const int r=std::max(1,int(std::ceil(3*sigma)));
- std::vector<float> wt(size_t(r)+1);double sum=0;for(int t=0;t<=r;++t){wt[t]=float(std::exp(-.5*t*t/(sigma*sigma)));sum+=t?2*wt[t]:wt[t];}
- for(auto&v:wt)v=float(v/sum);
- // Horizontal: hd = Gh*x - x. Vertical: Gv*(hd + x) - x, i.e. blur - x.
- std::vector<float> hd(rgb.size());
- parallelRows(h,[&](int y0,int y1){for(int y=y0;y<y1;++y){const float*row=&rgb[size_t(y)*w*3];float*dst=&hd[size_t(y)*w*3];
-  for(int x=0;x<w;++x)for(int c=0;c<3;++c){const float centre=row[x*3+c];float acc=0;
-   for(int t=1;t<=r;++t){const int a=std::max(0,x-t),b=std::min(w-1,x+t);acc+=wt[t]*((row[a*3+c]-centre)+(row[b*3+c]-centre));}
-   dst[x*3+c]=acc;}}});
- std::vector<float> out(rgb.size());const float g=float(gain);const size_t n=size_t(w)*3;
- parallelRows(h,[&](int y0,int y1){std::vector<float> acc(n);for(int y=y0;y<y1;++y){const float*xr=&rgb[size_t(y)*n];const float*hr=&hd[size_t(y)*n];
-  for(size_t k=0;k<n;++k)acc[k]=wt[0]*hr[k];
-  for(int t=1;t<=r;++t){const float*ha=&hd[size_t(std::max(0,y-t))*n],*hb=&hd[size_t(std::min(h-1,y+t))*n],*xa=&rgb[size_t(std::max(0,y-t))*n],*xb=&rgb[size_t(std::min(h-1,y+t))*n];const float q=wt[t];
-   for(size_t k=0;k<n;++k)acc[k]+=q*((ha[k]+(xa[k]-xr[k]))+(hb[k]+(xb[k]-xr[k])));}
-  float*o=&out[size_t(y)*n];for(size_t k=0;k<n;++k)o[k]=.5f-acc[k]*g;}});
- rgb.swap(out);
+ require(adr_high_frequency(rgb.data(),w,h,sigma,gain)==0,"high frequency view: invalid frame or out of memory");
 }
 // Final picture: recovery gate (auto matte, mask, limits), blend, then the chosen view. Exactly the
 // repair wherever the gate is 1 and the applied amount is 1, exactly the source where it is 0.

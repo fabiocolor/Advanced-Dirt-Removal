@@ -211,7 +211,17 @@ ADR_API int adr_dirt_unmatched(const float* prev, const float* current, const fl
  * matte) gives the original back; Spanish dirt removal applies the repair only
  * inside the mask (manual, frame-by-frame cleaning). */
 enum { ADR_MASK_RECOVERY = 0, ADR_MASK_SPANISH = 1 };
-enum { ADR_VIEW_RESTORED = 0, ADR_VIEW_RED_DIFFERENCE = 1, ADR_VIEW_TRUE_DIFFERENCE = 2, ADR_VIEW_RECOVERY_MATTE = 3 };
+enum {
+  ADR_VIEW_RESTORED = 0,
+  ADR_VIEW_RED_DIFFERENCE = 1,
+  ADR_VIEW_TRUE_DIFFERENCE = 2,
+  ADR_VIEW_RECOVERY_MATTE = 3,
+  ADR_VIEW_HIGH_FREQUENCY = 4
+};
+/* Initialise with adr_finish_settings_default, then set fields. hf_sigma and hf_gain
+ * were appended after 2.3.0: a host compiled against an older header passes a smaller
+ * struct, so rebuild hosts that use the shared library (the plugin and the adr
+ * tool link the engine statically and always match). */
 typedef struct adr_finish_settings {
   int32_t mask_mode;           /* ADR_MASK_RECOVERY (default) or ADR_MASK_SPANISH */
   int32_t view;                /* ADR_VIEW_*; default restored */
@@ -220,8 +230,22 @@ typedef struct adr_finish_settings {
   double red_opacity;          /* 0..1, 0.85 */
   double gray_background;      /* 0..1, 1 */
   double difference_gain;      /* True difference: 0..100, 4 */
+  double hf_sigma;             /* High frequency: Gaussian sigma in pixels of this frame, 0.5..50, 6 */
+  double hf_gain;              /* High frequency: 0..20, 4 */
 } adr_finish_settings;
 ADR_API void adr_finish_settings_default(adr_finish_settings* settings);
+
+/* High frequency view (Fabiocolor High frequency view spec v1), in place on
+ * top-down, tightly packed float32 RGB (width*3 values per row). Per channel:
+ *   out = 0.5 + (x - G_sigma(x)) * gain
+ * G_sigma: separable Gaussian, weights exp(-t^2 / (2 sigma^2)) for |t| <= r,
+ * r = max(1, ceil(3 sigma)), normalised to sum 1, horizontal then vertical, edges
+ * clamped. The result is not clamped (displays clamp to 0..1). sigma is in pixels
+ * of the given frame: a host showing a reduced-resolution picture passes the
+ * full-resolution sigma times displayed width / full width (no range clamp here;
+ * sigma is floored at 0.001). A flat area is exactly 0.5. Display only: never
+ * part of cleaning. Returns 0, or -1 for invalid arguments or out of memory. */
+ADR_API int adr_high_frequency(float* rgb, int width, int height, double sigma, double gain);
 
 /* Per-pixel masks for one frame. Every plane is optional (NULL = absent).
  *   recovery_matte  0/1 from adr_recovery_matte (Recovery mode only)
@@ -234,7 +258,9 @@ ADR_API void adr_finish_settings_default(adr_finish_settings* settings);
  *   Recovery: gate = 1 - (A ? A(1-m)(1-T) + s m(1-T) + P : m(1-T) + P)
  *   Spanish:  gate = m(1-T) + P
  *   output  = source + (cleaned - source) * clamp(gate, 0, 1); exactly cleaned at 1
- *             and exactly the source at 0; then the chosen view. */
+ *             and exactly the source at 0; then the chosen view (High frequency:
+ *             adr_high_frequency of that output with hf_sigma and hf_gain, each
+ *             clamped to its range). */
 typedef struct adr_masks {
   const unsigned char* recovery_matte;
   const float* coverage;

@@ -574,6 +574,9 @@ const char* kHelp = R"(adr - Advanced Dirt Removal without an OFX host
 USAGE
   adr clean -i INPUT -o OUTPUT_DIR [options]      clean frames (the default command)
   adr info  -i INPUT [--frames A-B]               describe an input sequence as JSON
+  adr high-frequency -i INPUT -o OUTPUT_DIR [--frames A-B] [--hf-sigma S] [--hf-gain G]
+                                                  the High frequency view of existing frames,
+                                                  without cleaning
   adr params                                      every control as JSON (name, type, default, range)
   adr version                                     versions and available backends as JSON
   adr help                                        this text
@@ -636,6 +639,21 @@ AUTO RECOVERY (neural-network recovery)
                        and add each spot found as editable soft rectangle strokes
   --recovery-maps DIR  also save each frame's probability map as an 8-bit PGM
                        (0 = not repaired, else 1 + p * 254)
+
+HIGH FREQUENCY VIEW (checking repairs; the same view as the plugin)
+  out = 0.5 + (picture - Gaussian(picture, sigma)) * gain per channel, on the
+  frame's code values; flat areas are mid grey, dirt, scratches and soft repairs
+  stand out. Display only: it never changes cleaning.
+  --view high_frequency  on adr clean: the view of the restored frames
+  --hf-sigma S         blur size in full-resolution pixels (0.5..50, default 6);
+                       smaller shows only grain and dust, larger also stains and smears
+  --hf-gain G          detail gain around mid grey (0..20, default 4)
+  adr high-frequency -i INPUT -o DIR renders the view of frames as they are on
+  disk (for frames cleaned with DustBuster+, Phoenix or by hand). It takes
+  --frames, --single, the OUTPUT options, --json, --dry-run, --quiet and
+  --no-hash; no cleaning control applies. Output is unclamped (OpenEXR) or
+  clipped to the file's range (DPX); alpha is written opaque. For review stills
+  use --format dpx --dpx-bits 8 (PNG output is not available).
 
 REPEATED FRAMES (cadence)
   --repeat-mode off|every_n_frames|detect
@@ -709,6 +727,9 @@ EXAMPLES
   adr clean -i /scans/reel1/reel1.00001005.dpx -o /out --mask-mode spanish \
       --boxes boxes.json
   adr clean -i /scans/shot -o /out --view red_difference --frames 1001-1010
+  adr clean -i /scans/shot -o /out/hf --view high_frequency --hf-sigma 3 --frames 1005
+  adr high-frequency -i /restored/shot -o /review/hf --frames 1001-1010 \
+      --format dpx --dpx-bits 8
 )";
 
 std::string help_text() {
@@ -984,6 +1005,111 @@ std::string file_sha256(const std::string& path) {
   return h.hex();
 }
 
+// ------------------------------------------------------------------ shared by clean and high-frequency
+Json input_json(const Options& o, const Sequence& seq, const ImageInfo& first_info) {
+  Json input = Json::object();
+  input["spec"] = o.input;
+  input["pattern"] = seq.pattern;
+  input["format"] = format_name(first_info.format);
+  input["width"] = first_info.width;
+  input["height"] = first_info.height;
+  input["channels"] = first_info.channels;
+  if (first_info.format == Format::Dpx) {
+    input["dpx_bits"] = first_info.bits;
+    input["dpx_byte_order"] = first_info.big_endian ? "big" : "little";
+    input["dpx_transfer"] = first_info.transfer;
+  } else if (first_info.format == Format::Exr) {
+    input["exr_type"] = first_info.bits == 16 ? "half" : first_info.floating ? "float" : "uint";
+    input["exr_compression"] = exr_compression_name(first_info.compression);
+  }
+  return input;
+}
+
+// --format, --dpx-bits, --exr-type and --exr-compression against the first input frame.
+WriteSpec output_spec(const Options& o, const ImageInfo& first_info, const std::function<void(const std::string&)>& warn) {
+  Format out_format = first_info.format;
+  if (o.format == "dpx") out_format = Format::Dpx;
+  else if (o.format == "exr") out_format = Format::Exr;
+  else if (o.format != "same") usage_error("--format must be same, dpx or exr");
+  WriteSpec spec;
+  spec.format = out_format;
+  spec.channels = first_info.channels == 4 ? 4 : 3;
+  if (out_format == Format::Dpx) {
+    if (o.dpx_bits == "same") spec.dpx_bits = first_info.format == Format::Dpx ? first_info.bits : 10;
+    else {
+      spec.dpx_bits = std::atoi(o.dpx_bits.c_str());
+      if (spec.dpx_bits != 8 && spec.dpx_bits != 10 && spec.dpx_bits != 12 && spec.dpx_bits != 16) usage_error("--dpx-bits must be 8, 10, 12 or 16");
+    }
+    if (first_info.format == Format::Dpx && first_info.channels == 1) spec.channels = 1;
+  } else {
+    if (o.exr_type == "same") spec.exr_half = first_info.format == Format::Exr ? first_info.bits == 16 : true;
+    else if (o.exr_type == "half" || o.exr_type == "float") spec.exr_half = o.exr_type == "half";
+    else usage_error("--exr-type must be half or float");
+    if (o.exr_compression == "same") {
+      spec.exr_compression = first_info.format == Format::Exr ? first_info.compression : ExrZip;
+      if (spec.exr_compression == ExrPiz) {
+        spec.exr_compression = ExrZip;
+        warn("PIZ input is written with ZIP compression (PIZ writing is not supported)");
+      }
+    } else if (!exr_compression_from_name(o.exr_compression, spec.exr_compression)) {
+      usage_error("--exr-compression must be none, rle, zips or zip");
+    }
+    if (!zlib_available() && (spec.exr_compression == ExrZip || spec.exr_compression == ExrZips)) {
+      spec.exr_compression = ExrNone;
+      warn("this build has no zlib: OpenEXR is written uncompressed");
+    }
+  }
+  return spec;
+}
+
+// Output file per requested frame. Never the input folder or an input file; existing
+// files only with --overwrite.
+std::map<int, std::string> output_files(const Options& o, const fs::path& out_dir, const std::map<int, std::string>& files,
+                                        const std::vector<int>& targets, Format out_format, Format in_format,
+                                        const std::set<fs::path>& input_dirs, const std::set<fs::path>& input_files) {
+  std::map<int, std::string> out_files;
+  for (auto& d : input_dirs)
+    if (d == out_dir) output_error("the output folder is the input folder (" + d.string() + "); choose another folder");
+  const std::string pattern = o.output_pattern.empty() ? "" : hash_to_printf(o.output_pattern);
+  if (!pattern.empty() && (pattern.find('/') != std::string::npos || pattern.find('\\') != std::string::npos))
+    usage_error("--output-pattern is a file name inside the output folder (no folders)");
+  if (!pattern.empty() && pattern.find('%') == std::string::npos && targets.size() > 1)
+    usage_error("--output-pattern needs a frame number (%08d or ####) for several frames");
+  for (int f : targets) {
+    std::string name = pattern.empty() ? fs::path(files.at(f)).filename().string() : format_frame(pattern, f);
+    if (pattern.empty() && out_format != in_format) name = fs::path(name).replace_extension(out_format == Format::Dpx ? ".dpx" : ".exr").string();
+    const fs::path target = out_dir / name;
+    const fs::path canon = canonical_or_absolute(target);
+    if (input_files.count(canon)) output_error("refusing to overwrite an input file: " + canon.string());
+    if (input_dirs.count(canon.parent_path())) output_error("refusing to write into the input folder: " + canon.parent_path().string());
+    std::error_code ec;
+    if (fs::exists(target, ec) && !o.overwrite) output_error("output exists: " + target.string() + " (use --overwrite to replace files in the output folder)");
+    out_files[f] = target.string();
+  }
+  return out_files;
+}
+
+void check_json_path(const Options& o, const std::set<fs::path>& input_files) {
+  if (o.json_path.size() && o.json_path != "-") {
+    const fs::path jp = canonical_or_absolute(o.json_path);
+    if (input_files.count(jp)) output_error("--json would overwrite an input file");
+  }
+}
+
+Json output_json(const fs::path& out_dir, const WriteSpec& spec, Format in_format) {
+  Json output = Json::object();
+  output["folder"] = out_dir.string();
+  output["format"] = format_name(spec.format);
+  if (spec.format == Format::Dpx) output["dpx_bits"] = spec.dpx_bits;
+  else {
+    output["exr_type"] = spec.exr_half ? "half" : "float";
+    output["exr_compression"] = exr_compression_name(spec.exr_compression);
+  }
+  output["channels"] = spec.channels;
+  output["keeps_input_header"] = spec.format == in_format;
+  return output;
+}
+
 struct Runner {
   Options& o;
   Json summary = Json::object();
@@ -1000,6 +1126,7 @@ struct Runner {
     if (progress) std::cerr << "adr: warning: " << m << "\n";
   }
   int run(const std::string& exe, bool info_only);
+  int run_high_frequency();
 };
 
 int Runner::run(const std::string& exe, bool info_only) {
@@ -1053,21 +1180,7 @@ int Runner::run(const std::string& exe, bool info_only) {
   }
   const int w = first_info.width, h = first_info.height;
   const uint64_t pixels = uint64_t(w) * h;
-  Json input = Json::object();
-  input["spec"] = o.input;
-  input["pattern"] = seq.pattern;
-  input["format"] = format_name(first_info.format);
-  input["width"] = w;
-  input["height"] = h;
-  input["channels"] = first_info.channels;
-  if (first_info.format == Format::Dpx) {
-    input["dpx_bits"] = first_info.bits;
-    input["dpx_byte_order"] = first_info.big_endian ? "big" : "little";
-    input["dpx_transfer"] = first_info.transfer;
-  } else if (first_info.format == Format::Exr) {
-    input["exr_type"] = first_info.bits == 16 ? "half" : first_info.floating ? "float" : "uint";
-    input["exr_compression"] = exr_compression_name(first_info.compression);
-  }
+  Json input = input_json(o, seq, first_info);
   Json clip = Json::array();
   clip.push(clip_first);
   clip.push(clip_last);
@@ -1184,38 +1297,8 @@ int Runner::run(const std::string& exe, bool info_only) {
   summary["masks"] = masks;
 
   // ---- output
-  Format out_format = first_info.format;
-  if (o.format == "dpx") out_format = Format::Dpx;
-  else if (o.format == "exr") out_format = Format::Exr;
-  else if (o.format != "same") usage_error("--format must be same, dpx or exr");
-  WriteSpec spec;
-  spec.format = out_format;
-  spec.channels = first_info.channels == 4 ? 4 : 3;
-  if (out_format == Format::Dpx) {
-    if (o.dpx_bits == "same") spec.dpx_bits = first_info.format == Format::Dpx ? first_info.bits : 10;
-    else {
-      spec.dpx_bits = std::atoi(o.dpx_bits.c_str());
-      if (spec.dpx_bits != 8 && spec.dpx_bits != 10 && spec.dpx_bits != 12 && spec.dpx_bits != 16) usage_error("--dpx-bits must be 8, 10, 12 or 16");
-    }
-    if (first_info.format == Format::Dpx && first_info.channels == 1) spec.channels = 1;
-  } else {
-    if (o.exr_type == "same") spec.exr_half = first_info.format == Format::Exr ? first_info.bits == 16 : true;
-    else if (o.exr_type == "half" || o.exr_type == "float") spec.exr_half = o.exr_type == "half";
-    else usage_error("--exr-type must be half or float");
-    if (o.exr_compression == "same") {
-      spec.exr_compression = first_info.format == Format::Exr ? first_info.compression : ExrZip;
-      if (spec.exr_compression == ExrPiz) {
-        spec.exr_compression = ExrZip;
-        warn("PIZ input is written with ZIP compression (PIZ writing is not supported)");
-      }
-    } else if (!exr_compression_from_name(o.exr_compression, spec.exr_compression)) {
-      usage_error("--exr-compression must be none, rle, zips or zip");
-    }
-    if (!zlib_available() && (spec.exr_compression == ExrZip || spec.exr_compression == ExrZips)) {
-      spec.exr_compression = ExrNone;
-      warn("this build has no zlib: OpenEXR is written uncompressed");
-    }
-  }
+  const WriteSpec spec = output_spec(o, first_info, [&](const std::string& m) { warn(m); });
+  const Format out_format = spec.format;
   const fs::path out_dir = o.output.empty() ? fs::path() : canonical_or_absolute(o.output);
   std::map<int, std::string> out_files;
   std::set<fs::path> input_dirs;
@@ -1231,44 +1314,14 @@ int Runner::run(const std::string& exe, bool info_only) {
   for (auto* f : {&o.boxes_file, &o.paint_file})
     if (!f->empty()) input_files.insert(canonical_or_absolute(*f));
   if (!out_dir.empty()) {
-    for (auto& d : input_dirs)
-      if (d == out_dir) output_error("the output folder is the input folder (" + d.string() + "); choose another folder");
-    const std::string pattern = o.output_pattern.empty() ? "" : hash_to_printf(o.output_pattern);
-    if (!pattern.empty() && (pattern.find('/') != std::string::npos || pattern.find('\\') != std::string::npos))
-      usage_error("--output-pattern is a file name inside the output folder (no folders)");
-    if (!pattern.empty() && pattern.find('%') == std::string::npos && targets.size() > 1)
-      usage_error("--output-pattern needs a frame number (%08d or ####) for several frames");
-    for (int f : targets) {
-      std::string name = pattern.empty() ? fs::path(seq.files.at(f)).filename().string() : format_frame(pattern, f);
-      if (pattern.empty() && out_format != first_info.format) name = fs::path(name).replace_extension(out_format == Format::Dpx ? ".dpx" : ".exr").string();
-      const fs::path target = out_dir / name;
-      const fs::path canon = canonical_or_absolute(target);
-      if (input_files.count(canon)) output_error("refusing to overwrite an input file: " + canon.string());
-      if (input_dirs.count(canon.parent_path())) output_error("refusing to write into the input folder: " + canon.parent_path().string());
-      std::error_code ec;
-      if (fs::exists(target, ec) && !o.overwrite) output_error("output exists: " + target.string() + " (use --overwrite to replace files in the output folder)");
-      out_files[f] = target.string();
-    }
+    out_files = output_files(o, out_dir, seq.files, targets, out_format, first_info.format, input_dirs, input_files);
     if (o.save_maps) {
       const fs::path md = canonical_or_absolute(o.maps_dir);
       if (input_dirs.count(md)) output_error("--recovery-maps must not be an input folder");
     }
   }
-  if (o.json_path.size() && o.json_path != "-") {
-    const fs::path jp = canonical_or_absolute(o.json_path);
-    if (input_files.count(jp)) output_error("--json would overwrite an input file");
-  }
-  Json output = Json::object();
-  output["folder"] = out_dir.string();
-  output["format"] = format_name(out_format);
-  if (out_format == Format::Dpx) output["dpx_bits"] = spec.dpx_bits;
-  else {
-    output["exr_type"] = spec.exr_half ? "half" : "float";
-    output["exr_compression"] = exr_compression_name(spec.exr_compression);
-  }
-  output["channels"] = spec.channels;
-  output["keeps_input_header"] = out_format == first_info.format;
-  summary["output"] = output;
+  check_json_path(o, input_files);
+  summary["output"] = output_json(out_dir, spec, first_info.format);
 
   // ---- repeated-frame cadence
   cadence::Map cad = cadence::identity(clip_first, clip_last);
@@ -1582,6 +1635,10 @@ int Runner::run(const std::string& exe, bool info_only) {
   fs_settings.red_opacity = o.values.d("red_opacity");
   fs_settings.gray_background = o.values.d("gray_background");
   fs_settings.difference_gain = o.values.d("difference_gain");
+  fs_settings.hf_sigma = o.values.d("hf_sigma");
+  fs_settings.hf_gain = o.values.d("hf_gain");
+  // High frequency is display only, with opaque alpha (High frequency view spec v1).
+  const bool opaque_alpha = fs_settings.view == ADR_VIEW_HIGH_FREQUENCY;
   const size_t samples = size_t(pixels) * 3;
   std::map<int, FrameStats> by_frame;
   for (int t : targets) {
@@ -1682,7 +1739,7 @@ int Runner::run(const std::string& exe, bool info_only) {
     WriteSpec ws = spec;
     ws.like = &hdr.info;
     try {
-      st.clipped_samples = write_image(st.output, ws, w, h, out, hdr.alpha.empty() ? nullptr : hdr.alpha.data());
+      st.clipped_samples = write_image(st.output, ws, w, h, out, hdr.alpha.empty() || opaque_alpha ? nullptr : hdr.alpha.data());
     } catch (const std::exception& e) {
       throw Failure(kOutput, "output", e.what());
     }
@@ -2026,6 +2083,221 @@ int Runner::run(const std::string& exe, bool info_only) {
   return exit_code;
 }
 
+// adr high-frequency: the High frequency view of existing frames, without cleaning (to check
+// frames cleaned elsewhere: DustBuster+, Phoenix, by hand). Each frame is filtered on its own
+// from its file values; no neighbouring frames are read and no GPU is used.
+int Runner::run_high_frequency() {
+  const double t_start = now();
+  summary["tool"] = "adr";
+  summary["version"] = ADR_CLI_VERSION;
+  summary["engine"] = adr_version();
+  Json args = Json::array();
+  for (auto& a : o.argv) args.push(a);
+  summary["command"] = args;
+  summary["dry_run"] = o.dry_run;
+
+  // Options that belong to cleaning.
+  std::vector<std::string> wrong;
+  if (!o.clip.empty()) wrong.push_back("--clip");
+  if (o.warmup != 8) wrong.push_back("--warmup");
+  if (!o.mask.empty()) wrong.push_back("--mask");
+  if (o.mask_offset) wrong.push_back("--mask-offset");
+  if (!o.boxes_file.empty()) wrong.push_back("--boxes");
+  if (!o.paint_file.empty()) wrong.push_back("--paint");
+  if (o.paint_offset) wrong.push_back("--paint-offset");
+  if (!o.export_strokes.empty()) wrong.push_back("--export-strokes");
+  if (o.spanish_route != "auto") wrong.push_back("--spanish-route");
+  if (!o.recovery_model.empty()) wrong.push_back("--recovery-model");
+  if (!o.figue_model.empty()) wrong.push_back("--figue-model");
+  if (o.figue_brushes) wrong.push_back("--figue-brushes");
+  if (o.save_maps) wrong.push_back("--recovery-maps");
+  if (o.backend != "auto") wrong.push_back("--backend");
+  if (!o.reciprocal_table.empty()) wrong.push_back("--reciprocal-table");
+  for (auto& n : o.values.changed)
+    if (n != "hf_sigma" && n != "hf_gain" && !(n == "view" && o.values.i("view") == ADR_VIEW_HIGH_FREQUENCY))
+      wrong.push_back(n);
+  if (!wrong.empty()) {
+    std::string list;
+    for (auto& w : wrong) list += (list.empty() ? "" : ", ") + w;
+    usage_error("adr high-frequency only renders the view (no cleaning); these do not apply: " + list);
+  }
+  if (o.input.empty()) usage_error("no input: use -i INPUT (adr help)");
+  if (!o.dry_run && o.output.empty()) usage_error("no output folder: use -o DIR (adr help)");
+
+  Sequence seq = discover(o.input, o.single, false);
+  std::vector<int> targets;
+  if (!o.frames.empty() && lower(o.frames) != "all") targets = parse_frames(o.frames);
+  else if (seq.from_file && o.frames.empty()) targets.push_back(seq.file_frame);
+  else for (auto& kv : seq.files) targets.push_back(kv.first);
+  for (int f : targets)
+    if (!seq.files.count(f)) input_error("frame " + std::to_string(f) + " is not in " + seq.pattern);
+  ImageInfo first_info;
+  try {
+    first_info = read_info(seq.files.at(targets.front()));
+  } catch (const std::exception& e) {
+    input_error(e.what());
+  }
+  const int w = first_info.width, h = first_info.height;
+  Json input = input_json(o, seq, first_info);
+  input["frames_requested"] = int(targets.size());
+  input["first_frame"] = targets.front();
+  input["last_frame"] = targets.back();
+  summary["input"] = input;
+  const double sigma = o.values.d("hf_sigma"), gain = o.values.d("hf_gain");
+  Json view = Json::object();
+  view["name"] = "high_frequency";
+  view["spec"] = "fabiocolor-high-frequency-view.v1";
+  view["hf_sigma"] = sigma;
+  view["hf_gain"] = gain;
+  summary["view"] = view;
+
+  const WriteSpec spec = output_spec(o, first_info, [&](const std::string& m) { warn(m); });
+  const fs::path out_dir = o.output.empty() ? fs::path() : canonical_or_absolute(o.output);
+  std::set<fs::path> input_dirs, input_files;
+  for (auto& kv : seq.files) {
+    input_dirs.insert(canonical_or_absolute(kv.second).parent_path());
+    input_files.insert(canonical_or_absolute(kv.second));
+  }
+  std::map<int, std::string> out_files;
+  if (!out_dir.empty()) out_files = output_files(o, out_dir, seq.files, targets, spec.format, first_info.format, input_dirs, input_files);
+  check_json_path(o, input_files);
+  Json output = output_json(out_dir, spec, first_info.format);
+  if (spec.channels == 4) output["alpha"] = "opaque";
+  summary["output"] = output;
+
+  for (int f : targets) {
+    ImageInfo info;
+    try {
+      info = read_info(seq.files.at(f));
+    } catch (const std::exception& e) {
+      input_error(e.what());
+    }
+    if (info.width != w || info.height != h)
+      input_error(seq.files.at(f) + " is " + std::to_string(info.width) + "x" + std::to_string(info.height) + ", the sequence is " + std::to_string(w) + "x" + std::to_string(h));
+  }
+  if (o.dry_run) {
+    Json frames = Json::array();
+    for (int t : targets) {
+      Json j = Json::object();
+      j["frame"] = t;
+      j["source"] = seq.files.at(t);
+      if (out_files.count(t)) j["output"] = out_files.at(t);
+      frames.push(j);
+    }
+    summary["frames"] = frames;
+    summary["warnings"] = warnings;
+    summary["ok"] = true;
+    return kOk;
+  }
+  std::error_code ec;
+  fs::create_directories(out_dir, ec);
+  if (!fs::is_directory(out_dir, ec)) output_error("cannot create the output folder " + out_dir.string());
+
+  struct HfStats {
+    std::string status = "pending", output, error;
+    double read_ms = 0, filter_ms = 0, write_ms = 0;
+    uint64_t clipped = 0;
+    std::string sha;
+  };
+  std::map<int, HfStats> by_frame;
+  for (int t : targets) by_frame[t].output = out_files.at(t);
+  const double t_render = now();
+  int written = 0, exit_code = kOk;
+  int failed_frame = std::numeric_limits<int>::min();
+  auto record_error = [&](int code, const std::string& kind, const std::string& message) {
+    exit_code = code;
+    if (by_frame.count(failed_frame)) {
+      by_frame[failed_frame].status = "failed";
+      by_frame[failed_frame].error = message;
+    }
+    Json err = Json::object();
+    err["code"] = code;
+    err["kind"] = kind;
+    err["message"] = message;
+    if (failed_frame != std::numeric_limits<int>::min()) err["frame"] = failed_frame;
+    summary["error"] = err;
+    if (progress) std::cerr << "adr: error: " << message << "\n";
+  };
+  try {
+    FrameCache cache(seq.files);
+    for (size_t i = 0; i < targets.size(); ++i) {
+      const int t = targets[i];
+      failed_frame = t;
+      for (size_t ahead = 1; ahead <= 2 && i + ahead < targets.size(); ++ahead) cache.prefetch(targets[i + ahead]);
+      const FramePtr src = cache.get(t);
+      HfStats& st = by_frame.at(t);
+      st.read_ms = src->read_ms;
+      const double tf = now();
+      std::vector<float> picture(src->rgb);
+      if (adr_high_frequency(picture.data(), w, h, sigma, gain))
+        throw Failure(kProcessing, "processing", "high frequency view of frame " + std::to_string(t) + " failed (out of memory?)");
+      st.filter_ms = ms_since(tf);
+      if (o.hash) {
+        adr_tools::Sha256 sha;
+        sha.update(picture.data(), picture.size() * sizeof(float));
+        st.sha = sha.hex();
+      }
+      const double tw = now();
+      WriteSpec ws = spec;
+      ws.like = &src->info;
+      try {
+        st.clipped = write_image(st.output, ws, w, h, picture.data(), nullptr);  // alpha opaque
+      } catch (const std::exception& e) {
+        throw Failure(kOutput, "output", e.what());
+      }
+      st.write_ms = ms_since(tw);
+      st.status = "written";
+      ++written;
+      cache.evict_below(t + 1);
+      if (progress) {
+        char line[256];
+        std::snprintf(line, sizeof line, "frame %d (%d/%d) high frequency: %.0f ms", t, written, int(targets.size()),
+                      st.read_ms + st.filter_ms + st.write_ms);
+        note(line);
+      }
+    }
+  } catch (const Failure& e) {
+    record_error(e.code, e.kind, e.what());
+  } catch (const std::exception& e) {
+    record_error(kProcessing, "processing", e.what());
+  }
+  Json frames = Json::array();
+  auto r2 = [](double v) { return std::round(v * 100) / 100; };
+  for (auto& kv : by_frame) {
+    const HfStats& s = kv.second;
+    Json j = Json::object();
+    j["frame"] = kv.first;
+    j["status"] = s.status;
+    j["source"] = seq.files.at(kv.first);
+    j["output"] = s.output;
+    if (!s.error.empty()) j["error"] = s.error;
+    if (s.status == "written") {
+      Json t = Json::object();
+      t["read"] = r2(s.read_ms);
+      t["filter"] = r2(s.filter_ms);
+      t["write"] = r2(s.write_ms);
+      t["total"] = r2(s.read_ms + s.filter_ms + s.write_ms);
+      j["ms"] = t;
+      j["clipped_samples"] = s.clipped;
+      if (!s.sha.empty()) j["output_sha256"] = s.sha;
+    }
+    frames.push(j);
+  }
+  summary["frames"] = frames;
+  Json totals = Json::object();
+  totals["frames_requested"] = int(targets.size());
+  totals["frames_written"] = written;
+  totals["frames_failed"] = int(targets.size()) - written;
+  totals["seconds"] = std::round((now() - t_start) * 1000) / 1000;
+  const double secs = now() - t_render;
+  totals["render_seconds"] = std::round(secs * 1000) / 1000;
+  totals["frames_per_second"] = secs > 0 ? std::round(written / secs * 1000) / 1000 : 0.0;
+  summary["totals"] = totals;
+  summary["warnings"] = warnings;
+  summary["ok"] = exit_code == kOk;
+  return exit_code;
+}
+
 int emit(const Options& o, Json& summary, int code) {
   summary["exit_code"] = code;
   const std::string text = summary.dump(2) + "\n";
@@ -2101,7 +2373,7 @@ int main(int argc, char** argv) {
     std::cout << j.dump(2) << "\n";
     return kOk;
   }
-  if (command != "clean" && command != "info") {
+  if (command != "clean" && command != "info" && command != "high-frequency") {
     std::cerr << "adr: unknown command '" << command << "' (adr help)\n";
     Json j = Json::object();
     j["tool"] = "adr";
@@ -2116,7 +2388,7 @@ int main(int argc, char** argv) {
   Runner runner(options);
   int code = kOk;
   try {
-    code = runner.run(argv[0], command == "info");
+    code = command == "high-frequency" ? runner.run_high_frequency() : runner.run(argv[0], command == "info");
   } catch (const Failure& e) {
     code = e.code;
     Json err = Json::object();

@@ -142,9 +142,73 @@ const CineonLut& cineon_lut() {
   return lut;
 }
 
+// High frequency view (spec v1): out = 0.5 + (x - G_sigma(x)) * gain per channel.
+// Moved from the OFX plugin with its arithmetic unchanged, so the plugin's pixels
+// stay bit for bit. Both passes accumulate weighted differences from the centre
+// pixel, so a flat area is exactly 0.5 for any sigma and gain.
+void high_frequency(float* rgb, int w, int h, double sigma, double gain) {
+  sigma = std::max(sigma, 1e-3);
+  const int r = std::max(1, int(std::ceil(3 * sigma)));
+  std::vector<float> wt(size_t(r) + 1);
+  double sum = 0;
+  for (int t = 0; t <= r; ++t) {
+    wt[t] = float(std::exp(-.5 * t * t / (sigma * sigma)));
+    sum += t ? 2 * wt[t] : wt[t];
+  }
+  for (auto& v : wt) v = float(v / sum);
+  const size_t n = size_t(w) * 3;
+  // Horizontal: hd = Gh*x - x. Vertical: Gv*(hd + x) - x, i.e. blur - x.
+  std::vector<float> hd(n * size_t(h));
+  parallel_rows(h, [&](int y0, int y1) {
+    for (int y = y0; y < y1; ++y) {
+      const float* row = rgb + size_t(y) * n;
+      float* dst = &hd[size_t(y) * n];
+      for (int x = 0; x < w; ++x)
+        for (int c = 0; c < 3; ++c) {
+          const float centre = row[x * 3 + c];
+          float acc = 0;
+          for (int t = 1; t <= r; ++t) {
+            const int a = std::max(0, x - t), b = std::min(w - 1, x + t);
+            acc += wt[t] * ((row[a * 3 + c] - centre) + (row[b * 3 + c] - centre));
+          }
+          dst[x * 3 + c] = acc;
+        }
+    }
+  });
+  std::vector<float> out(n * size_t(h));
+  const float g = float(gain);
+  parallel_rows(h, [&](int y0, int y1) {
+    std::vector<float> acc(n);
+    for (int y = y0; y < y1; ++y) {
+      const float* xr = rgb + size_t(y) * n;
+      const float* hr = &hd[size_t(y) * n];
+      for (size_t k = 0; k < n; ++k) acc[k] = wt[0] * hr[k];
+      for (int t = 1; t <= r; ++t) {
+        const size_t ya = size_t(std::max(0, y - t)), yb = size_t(std::min(h - 1, y + t));
+        const float *ha = &hd[ya * n], *hb = &hd[yb * n], *xa = rgb + ya * n, *xb = rgb + yb * n;
+        const float q = wt[t];
+        for (size_t k = 0; k < n; ++k) acc[k] += q * ((ha[k] + (xa[k] - xr[k])) + (hb[k] + (xb[k] - xr[k])));
+      }
+      float* o = &out[size_t(y) * n];
+      for (size_t k = 0; k < n; ++k) o[k] = .5f - acc[k] * g;
+    }
+  });
+  std::memcpy(rgb, out.data(), out.size() * sizeof(float));
+}
+
 }  // namespace
 
 extern "C" {
+
+ADR_API int adr_high_frequency(float* rgb, int width, int height, double sigma, double gain) {
+  if (!rgb || width <= 0 || height <= 0 || !std::isfinite(sigma) || !std::isfinite(gain)) return -1;
+  try {
+    high_frequency(rgb, width, height, sigma, gain);
+    return 0;
+  } catch (const std::exception&) {
+    return -1;
+  }
+}
 
 ADR_API void adr_cineon_to_linear(const float* log_values, float* linear, size_t count) {
   const auto& lut = cineon_lut();
@@ -205,6 +269,8 @@ ADR_API void adr_finish_settings_default(adr_finish_settings* s) {
   s->red_opacity = .85;
   s->gray_background = 1;
   s->difference_gain = 4;
+  s->hf_sigma = 6;
+  s->hf_gain = 4;
 }
 
 ADR_API int adr_mask_planes(const float* mask, int mask_width, int mask_height, int channels, int width, int height,
@@ -253,7 +319,7 @@ ADR_API int adr_finish_frame(const adr_finish_settings* settings, const float* s
       throw std::invalid_argument("finish: missing frame or settings");
     if (settings->mask_mode != ADR_MASK_RECOVERY && settings->mask_mode != ADR_MASK_SPANISH)
       throw std::invalid_argument("finish: unknown mask mode");
-    if (settings->view < ADR_VIEW_RESTORED || settings->view > ADR_VIEW_RECOVERY_MATTE)
+    if (settings->view < ADR_VIEW_RESTORED || settings->view > ADR_VIEW_HIGH_FREQUENCY)
       throw std::invalid_argument("finish: unknown view");
     const adr_masks none{};
     const adr_masks& mk = masks ? *masks : none;
@@ -262,9 +328,10 @@ ADR_API int adr_finish_frame(const adr_finish_settings* settings, const float* s
           "Auto recovery cannot be used with Spanish dirt removal. Set Auto recovery to Off, or turn Spanish dirt "
           "removal off.");
     const int w = width, h = height;
-    // The plugin's internal mask modes (1 recovery, 2 Spanish) and views (4 red, 3 true difference, 7 matte).
+    // The plugin's internal mask modes (1 recovery, 2 Spanish) and views (4 red, 3 true difference, 7 matte,
+    // 8 high frequency).
     const int mask_mode = settings->mask_mode == ADR_MASK_SPANISH ? 2 : 1;
-    static const int view_of_choice[] = {0, 4, 3, 7};
+    static const int view_of_choice[] = {0, 4, 3, 7, 8};
     const int view = view_of_choice[settings->view];
     const double amount = 1;
     const bool auto_on = mk.recovery_matte != nullptr;
@@ -297,6 +364,7 @@ ADR_API int adr_finish_frame(const adr_finish_settings* settings, const float* s
           const float d = std::max(std::fabs(res[0] - sv[0]), std::max(std::fabs(res[1] - sv[1]), std::fabs(res[2] - sv[2])));
           switch (view) {
             case 0:
+            case 8:  // high frequency: filtered below
               o[0] = res[0];
               o[1] = res[1];
               o[2] = res[2];
@@ -320,6 +388,12 @@ ADR_API int adr_finish_frame(const adr_finish_settings* settings, const float* s
           }
         }
     });
+    if (view == 8) {
+      // Clamped to the spec's ranges; NaN gives the default.
+      const double sigma = std::isfinite(settings->hf_sigma) ? std::max(.5, std::min(50., settings->hf_sigma)) : 6.;
+      const double hf_gain = std::isfinite(settings->hf_gain) ? std::max(0., std::min(20., settings->hf_gain)) : 4.;
+      high_frequency(output, w, h, sigma, hf_gain);
+    }
     return 0;
   } catch (const std::exception& e) {
     set_error(error, error_bytes, e.what());
