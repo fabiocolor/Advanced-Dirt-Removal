@@ -1,5 +1,22 @@
 # Release notes
 
+## 2.3.2
+
+Fixes for older AMD Radeon cards. Nothing changes on other GPUs or on the CPU.
+
+### Fixed
+
+- **Crash on Radeon RX 400 and RX 500 cards.** On Windows, 2.3.0 and 2.3.1
+  crashed on these cards as soon as the plugin or `adr` started to use the GPU.
+  If you have one of them, update.
+- **Wrong pixels on a busy Radeon RX 400 or RX 500 card.** When another program
+  used the GPU at the same time, a few frames could come out with wrong pixels.
+  This was seen on an RX 580 on small frames, also with 2.2.0. The plugin and
+  `adr` now give exact results there. The fix makes these cards, and older
+  Radeon cards, slower: about 25% on a 2K frame on an RX 580.
+
+The cleaning, the controls and the model weights are unchanged from 2.3.1.
+
 ## 2.3.1
 
 Fixes for the `adr` command-line tool and the Linux installer, and the High

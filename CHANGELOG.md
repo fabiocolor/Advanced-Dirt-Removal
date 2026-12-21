@@ -2,6 +2,18 @@
 
 Longer notes for each release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## 2.3.2
+
+Fixed
+- AMD Radeon RX 400 and RX 500 cards (GCN 4) on Windows: 2.3.0 and 2.3.1 crashed
+  as soon as OpenCL started, inside AMD's own compiler. One expression in the
+  repair kernel is now written so that compiler accepts it. Results are unchanged.
+- The same cards could return wrong pixels while another program was using the
+  GPU. This also affected 2.2.0 and earlier. On AMD cards of this generation and
+  older, OpenCL work is now submitted one step at a time, which gives exact
+  results and costs some speed (about 25% on a 2K frame on an RX 580). Other GPUs
+  work as before.
+
 ## 2.3.1
 
 Added
