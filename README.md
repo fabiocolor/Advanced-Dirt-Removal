@@ -215,9 +215,13 @@ for every option, the JSON summary and the exit codes.
   recovery and paint back what is left. Always review moving shots.
 - Damage that stays for more than a frame or two isn't touched.
 - Interlaced material isn't supported. Deinterlace first.
-- Tested on DaVinci Resolve Studio 21 and Nuke 17 across macOS, Windows, and
-  Linux. Other OFX hosts and Intel Macs are untested; Premiere Pro and After
-  Effects aren't supported since they don't load OFX plugins.
+- OpenFX plugins load in both DaVinci Resolve Free and Studio; release testing
+  is on DaVinci Resolve Studio 21 and Nuke 17 across macOS, Windows, and Linux
+  (reports from Resolve Free and other OFX hosts are welcome). Intel Macs are
+  untested; Premiere Pro and After Effects aren't supported since they don't
+  load OFX plugins.
+- This native OFX plugin and the `adr` command-line tool supersede the older
+  2025 DaVinci Resolve / Fusion macro.
 
 The plugin keeps a diagnostic log (backend, device, timing, errors). Its
 location is in the [user guide](docs/USER_GUIDE.md#diagnostics-speed-and-limits).
@@ -233,6 +237,10 @@ python3 tools/check_release.py build
 
 Options for CUDA, OpenCL and the CPU fallback are in [docs/BUILD.md](docs/BUILD.md).
 There is no CI service. Releases are built and checked locally.
+
+## Other free film restoration tools
+
+See all five [free film restoration tools](https://fabiocolor.github.io/experimental-film-restoration-ml/tools/) for how these fit together on a scan (gate weave, flicker, single-frame dust and faded colour).
 
 ## Support
 
