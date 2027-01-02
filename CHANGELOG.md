@@ -2,6 +2,38 @@
 
 Longer notes for each release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased
+
+Command-line tool only. The plugin and the engine are unchanged, and existing
+commands give the same frames.
+
+Added
+- `adr controls`: every control and option as JSON, with type, range, default,
+  stage, description and the plugin parameter each mirrors, the plugin
+  parameters that have no counterpart and why, and the guide. `adr params` is
+  unchanged.
+- `adr guide`: how to work with the tool, for agents: which control answers
+  which fault, how to check a result, and where the tool sits in a restoration.
+- Plugin abilities the command line did not have: `--additional-source` (give
+  the original back on a picture cleaned elsewhere), `--factory-settings`,
+  `--load-defaults` and `--save-defaults` (the Cleaning defaults buttons, same
+  files as the plugin), and `--reuse-recovery-maps` (another confidence without
+  scoring the shot again).
+- `--picture-area X,Y,W,H`: everything outside the picture of an overscanned
+  frame is delivered exactly as the source.
+- `--params` also takes the JSON summary of an earlier run.
+- The summary echoes every option (`options`), says whether the run wrote a
+  deliverable picture (`delivery`), and warns about controls that have no effect
+  with the other settings, views, and strokes outside the requested frames.
+
+Changed
+- Contradictions that were ignored are refused (exit code 2): `--recovery-maps`
+  or the Auto recovery matte view without auto recovery, `--spanish-route`
+  outside Spanish dirt removal, `--mask-offset` without `--mask`,
+  `--paint-offset` without `--paint`, and a negative `--warmup`. In a boxes file,
+  an `erase` that is not true or false and an unknown `shape` are refused
+  (exit code 3).
+
 ## 2.3.2
 
 Fixed

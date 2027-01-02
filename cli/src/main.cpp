@@ -18,8 +18,10 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <iomanip>
 #include <iostream>
 #include <limits>
+#include <locale>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -34,6 +36,7 @@
 #include "../../ofx/src/cadence.h"
 #include "../../ofx/src/paint.h"
 #include "adr/adr.h"
+#include "agent.h"
 #include "controls.h"
 #include "image_io.h"
 #include "json.h"
@@ -98,6 +101,7 @@ std::string slug(const std::string& s) {
 struct Values {
   std::map<std::string, double> v;  // every control, by plugin name
   std::set<std::string> changed;
+  std::set<std::string> given;  // set on the command line or in --params (these win over presets)
   Values() {
     for (auto& c : controls()) v[c.name] = c.initial;
   }
@@ -147,6 +151,7 @@ void set_control(Values& values, const std::string& raw_name, const std::string&
     }
   }
   values.v[c->name] = v;
+  values.given.insert(c->name);
   if (v != c->initial) values.changed.insert(c->name);
   else values.changed.erase(c->name);
 }
@@ -209,6 +214,156 @@ Json controls_json(const Values* values) {
     list.push(j);
   }
   return list;
+}
+
+// The stage a control belongs to (adrcli::stage_order).
+const char* stage_of(const Control& c) {
+  const std::string g = c.group;
+  if (g == "input") return "input";
+  if (g == "repeat") return "repeated_frames";
+  if (g == "recovery") return "recovery";
+  if (g == "view") return "view";
+  return "cleaning";
+}
+
+// When a control has an effect, in words; empty when it always has one.
+const char* active_when(const std::string& name) {
+  static const std::map<std::string, const char*> table = {
+      {"largest_spot", "limit_spot_size is on"},
+      {"blend_amount", "blend_repairs is on"},
+      {"shot_guard", "shot_changes is guard or skip"},
+      {"extended_range", "encoding is video (Cineon log always cleans with extended range)"},
+      {"figue_check", "auto_recovery is on"},
+      {"recovery_confidence", "auto_recovery is on"},
+      {"repeat_count", "repeat_mode is every_n_frames"},
+      {"repeat_phase", "repeat_mode is every_n_frames"},
+      {"repeat_tolerance", "repeat_mode is detect"},
+      {"red_intensity", "view is red_difference"},
+      {"red_opacity", "view is red_difference"},
+      {"gray_background", "view is red_difference"},
+      {"difference_gain", "view is true_difference"},
+      {"hf_sigma", "view is high_frequency"},
+      {"hf_gain", "view is high_frequency"},
+  };
+  auto it = table.find(name);
+  return it == table.end() ? "" : it->second;
+}
+
+// ------------------------------------------------------------------ cleaning settings of a method
+// The cleaning settings the plugin keeps per method (Recovery, Spanish dirt removal): every
+// engine control except Enabled, in the plugin's order (ofx/src/cleaning_profiles.h).
+std::vector<const Control*> profile_controls() {
+  std::vector<const Control*> list;
+  for (auto& c : controls())
+    if (c.cleaning && std::string(c.name) != "enabled" && std::string(c.name) != "encoding") list.push_back(&c);
+  return list;
+}
+
+// The plugin's factory settings: the defaults, and stronger cleaning for Spanish dirt removal.
+double factory_value(const Control& c, int method) {
+  if (method == 1) {
+    const std::string n = c.name;
+    if (n == "sensitivity" || n == "extra_sensitivity" || n == "analysis_detail") return 1;
+    if (n == "repair_amount") return 1.5;
+    if (n == "motion_guard") return 0;
+  }
+  return c.initial;
+}
+
+const char* method_name(int method) { return method ? "Spanish dirt removal" : "Recovery"; }
+
+// This user's saved cleaning defaults: the files the plugin's Save as my default writes
+// (ofx/src/user_defaults.h), one per method.
+fs::path user_defaults_file(int method) {
+  auto env = [](const char* n) -> std::string {
+    const char* p = std::getenv(n);
+    return p && *p ? p : "";
+  };
+  fs::path folder;
+  std::string p = env("ADR_USER_DEFAULTS_DIR");
+  if (!p.empty()) {
+    folder = fs::u8path(p);
+  } else {
+#ifdef _WIN32
+    p = env("LOCALAPPDATA");
+    if (!p.empty()) folder = fs::path(p) / "FabioColor" / "AdvancedDirtRemoval" / "Defaults";
+#elif defined(__APPLE__)
+    p = env("HOME");
+    if (!p.empty()) folder = fs::u8path(p) / "Library" / "Application Support" / "FabioColor" / "AdvancedDirtRemoval" / "Defaults";
+#else
+    p = env("XDG_CONFIG_HOME");
+    if (!p.empty()) folder = fs::u8path(p) / "fabiocolor" / "advanced-dirt-removal" / "defaults";
+    else if (!(p = env("HOME")).empty()) folder = fs::u8path(p) / ".config" / "fabiocolor" / "advanced-dirt-removal" / "defaults";
+#endif
+  }
+  if (folder.empty()) input_error("cannot locate this user's cleaning defaults folder (set ADR_USER_DEFAULTS_DIR)");
+  return folder / (method ? "spanish.adrcfg" : "automatic.adrcfg");
+}
+
+// "ADRCP1 <method> <count> <values of Recovery> <values of Spanish>", as the plugin writes it.
+std::vector<double> load_user_defaults(int method, const fs::path& path) {
+  const std::string where = path.string();
+  std::error_code ec;
+  if (!fs::is_regular_file(path, ec))
+    input_error("--load-defaults: no saved " + std::string(method_name(method)) + " cleaning defaults (" + where +
+                "); save them with --save-defaults or the plugin's Save as my default");
+  const auto bytes = fs::file_size(path, ec);
+  if (ec || bytes > 4096) input_error(where + ": saved cleaning defaults are unreadable or too large");
+  std::ifstream file(path, std::ios::binary);
+  std::stringstream in;
+  in << file.rdbuf();
+  in.imbue(std::locale::classic());
+  const auto list = profile_controls();
+  const size_t count = list.size();
+  std::string version, extra;
+  int active = -1;
+  size_t fields = 0;
+  // The current field count, or one fewer: files saved before detail_guard existed.
+  if (!file || !(in >> version >> active >> fields) || version != "ADRCP1" || (fields != count && fields + 1 != count) ||
+      (active != 0 && active != 1))
+    input_error(where + ": cannot read saved cleaning defaults");
+  std::vector<double> values[2];
+  for (int m = 0; m < 2; ++m) {
+    for (auto* c : list) values[m].push_back(factory_value(*c, m));
+    for (size_t n = 0; n < fields; ++n) {
+      double v = 0;
+      if (!(in >> v)) input_error(where + ": incomplete saved cleaning defaults");
+      const Control& c = *list[n];
+      if (!std::isfinite(v) || v < c.minimum || v > c.maximum || (c.kind != Kind::Double && v != std::round(v)))
+        input_error(where + ": saved cleaning defaults have an invalid value for " + c.name);
+      values[m][n] = v;
+    }
+  }
+  if (in >> extra) input_error(where + ": unexpected data after the saved cleaning defaults");
+  if (active != method) input_error(where + ": saved cleaning defaults belong to a different method");
+  return values[method];
+}
+
+void save_user_defaults(int method, const Values& values, const fs::path& path) {
+  std::ostringstream out;
+  out.imbue(std::locale::classic());
+  const auto list = profile_controls();
+  out << "ADRCP1 " << method << ' ' << list.size() << std::setprecision(17);
+  for (int m = 0; m < 2; ++m)
+    for (auto* c : list) out << ' ' << (m == method ? values.d(c->name) : factory_value(*c, m));
+  std::error_code ec;
+  fs::create_directories(path.parent_path(), ec);
+  fs::path temp = path;
+  temp += ".tmp-adr";
+  {
+    std::ofstream file(temp, std::ios::binary | std::ios::trunc);
+    file << out.str() << '\n';
+    file.close();
+    if (!file) {
+      fs::remove(temp, ec);
+      output_error("--save-defaults: cannot write " + path.string());
+    }
+  }
+  fs::rename(temp, path, ec);
+  if (ec) {
+    fs::remove(temp, ec);
+    output_error("--save-defaults: cannot replace " + path.string());
+  }
 }
 
 // ------------------------------------------------------------------ sequences
@@ -412,13 +567,18 @@ paint::Document boxes_document(const std::string& path, int w, int h) {
     s.last = last;
     s.softness = number(b, "softness", 0, false);
     s.opacity = number(b, "opacity", 1, false);
-    if (const Json* e = b.find("erase")) s.erase = e->type == Json::Bool && e->b;
+    if (const Json* e = b.find("erase")) {
+      if (e->type != Json::Bool) input_error(path + ": \"erase\" must be true or false");
+      s.erase = e->b;
+    }
     if (const Json* pts = b.find("points")) {
       // A brush stroke: points [[x,y],...] in pixels, round or square brush of the given diameter.
       if (pts->type != Json::Array || pts->a.empty()) input_error(path + ": \"points\" must be a list of [x, y]");
       s.diameter = number(b, "diameter", 20, false);
       const Json* shape = b.find("shape");
-      s.shape = shape && shape->type == Json::String && lower(shape->s) == "square" ? paint::Shape::Square : paint::Shape::Round;
+      const std::string brush = !shape ? "round" : shape->type == Json::String ? lower(shape->s) : "";
+      if (brush != "round" && brush != "square") input_error(path + ": \"shape\" must be \"round\" or \"square\"");
+      s.shape = brush == "square" ? paint::Shape::Square : paint::Shape::Round;
       for (auto& p : pts->a) {
         if (p.type != Json::Array || p.a.size() < 2 || !p.a[0].is_number() || !p.a[1].is_number())
           input_error(path + ": each point is [x, y] in pixels");
@@ -577,6 +737,10 @@ struct Options {
   bool single = false, dry_run = false, overwrite = false, quiet = false, hash = true, save_maps = false,
        figue_brushes = false;
   std::string maps_dir, export_strokes;
+  std::string reuse_maps_dir, picture_area, additional_source;
+  int additional_offset = 0;
+  bool factory_settings = false, load_defaults = false, save_defaults = false;
+  std::string defaults_file;  // the saved defaults file read by --load-defaults
   Values values;
   std::vector<std::string> argv;
 };
@@ -590,6 +754,9 @@ USAGE
                                                   the High frequency view of existing frames,
                                                   without cleaning
   adr params                                      every control as JSON (name, type, default, range)
+  adr controls                                    for agents: every control and option as JSON, with the
+                                                  plugin parameter each mirrors, its stage, and the guide
+  adr guide                                       for agents: how to work with this tool, as plain text
   adr version                                     versions and available backends as JSON
   adr help                                        this text
 
@@ -634,12 +801,30 @@ OUTPUT
 CONTROLS (same names, defaults and ranges as the OFX plugin; 'adr params')
   --set NAME=VALUE     any control; repeatable
   --NAME VALUE         the same, e.g. --sensitivity 0.9 --shot-changes skip
-  --params FILE.json   controls from a JSON object {"sensitivity": 0.9, ...}
+  --params FILE.json   controls from a JSON object {"sensitivity": 0.9, ...}, or from
+                       the JSON summary of an earlier run (its "controls" list)
   Booleans take on/off, true/false or 1/0. Choices take the label (any case,
-  spaces or dashes as underscores) or the index.
+  spaces or dashes as underscores) or the index. A value outside a control's
+  range is refused (exit code 2). A control that has no effect with the other
+  settings is reported in the summary's "warnings".
 %CONTROLS%
   Cineon log (--encoding cineon_log) cleans in linear and puts the repair back
   in log, so untouched pixels keep their exact code values.
+
+CLEANING SETTINGS OF A METHOD (the plugin's Cleaning defaults buttons)
+  In the plugin, Recovery and Spanish dirt removal each keep their own cleaning
+  settings. These start a run from one of those sets; controls given on the
+  command line or in --params still win.
+  --factory-settings   the factory settings of the chosen --mask-mode (Use factory
+                       settings). Recovery: the defaults above. Spanish: sensitivity 1,
+                       extra_sensitivity on, analysis_detail 1, repair_amount 1.5,
+                       motion_guard 0.
+  --load-defaults      this user's saved settings for the chosen --mask-mode (Load my
+                       default): the file the plugin's Save as my default writes
+  --save-defaults      save this run's cleaning settings as this user's default for the
+                       chosen --mask-mode (Save as my default); not with --dry-run
+  The files are automatic.adrcfg and spanish.adrcfg in $ADR_USER_DEFAULTS_DIR, or
+  in the plugin's own folder for this user.
 
 AUTO RECOVERY (neural-network recovery)
   --auto-recovery on [--recovery-confidence 0.5] [--dirt-check on]
@@ -650,7 +835,15 @@ AUTO RECOVERY (neural-network recovery)
   --find-dirt          in Spanish dirt removal, find dirt on the requested frames
                        and add each spot found as editable soft rectangle strokes
   --recovery-maps DIR  also save each frame's probability map as an 8-bit PGM
-                       (0 = not repaired, else 1 + p * 254)
+                       (probability.FRAME.pgm: 0 = not repaired, else 1 + p * 254)
+                       and maps.json, which records what the maps belong to
+  --reuse-recovery-maps DIR
+                       use the maps saved by --recovery-maps instead of running
+                       the model again: another --recovery-confidence then costs
+                       no scoring, as in the plugin. A map is used only when the
+                       frame's cleaned picture is exactly the one it was calculated
+                       from; otherwise the run stops. Not with --dirt-check on,
+                       whose maps depend on the confidence.
 
 HIGH FREQUENCY VIEW (checking repairs; the same view as the plugin)
   out = 0.5 + (picture - Gaussian(picture, sigma)) * gain per channel, on the
@@ -706,6 +899,24 @@ MANUAL MASKS (Recovery and Spanish dirt removal)
   Spanish dirt removal and auto recovery cannot be combined (as in the plugin).
   --mask cannot be combined with --boxes/--paint.
 
+PICTURE AREA (overscanned scans)
+  --picture-area X,Y,W,H   Recovery mode: the picture inside the frame, in pixels
+                       from the top left. Everything outside it is delivered exactly
+                       as the source. It adds four Recovery rectangles for the whole
+                       clip, which is how the same is done in the plugin; cleaning
+                       still reads the whole frame. Not with --mask.
+
+ADDITIONAL SOURCE (a picture cleaned elsewhere, and its original)
+  --additional-source SPEC   the plugin's Paint source: Additional source. INPUT is
+                       a picture already cleaned by another tool and SPEC is its
+                       aligned original, the same size (folder, pattern or file).
+                       Nothing is cleaned: Recovery strokes (--boxes, --paint,
+                       --picture-area) or a --mask give the original back, and the
+                       views show what the other tool changed. As in the plugin it
+                       needs --encoding video, auto recovery off and repeated frames
+                       off; Recovery mode only. Statistics compare with the original.
+  --additional-source-offset N   original frame = frame + N
+
 ENGINE
   --backend auto|metal|cuda|opencl|cpu[:index]   (default auto: GPUs first, then CPU)
   --reciprocal-table host|amd|intel   CPU backend: pin the reciprocal table so
@@ -713,8 +924,10 @@ ENGINE
 
 RESULTS
   A JSON summary goes to stdout (or --json PATH; progress to stderr unless
-  --quiet): inputs, every control value, frames processed, timings, backend,
-  per-frame statistics and errors. Per frame: changed_pixels (any value
+  --quiet): inputs, every option ("options") and control ("controls") as used,
+  frames processed, timings, backend, per-frame statistics and errors.
+  "delivery" is false when the run wrote a view instead of the restored
+  picture: views are for review, never a delivery. Per frame: changed_pixels (any value
   differs from the source; cleaning moves untouched pixels by less than one
   10-bit code), repaired_pixels (change above the difference_threshold, 0.1%
   by default: real repairs), max_change, mask_pixels, spots_scored and
@@ -808,8 +1021,9 @@ Options parse_args(int argc, char** argv, std::string& command) {
     else if (a == "--clip") o.clip = next();
     else if (a == "--warmup") {
       const std::string v = next();
-      o.warmup = lower(v) == "all" ? -1 : integer(v);
-      if (o.warmup < -1) usage_error("--warmup must be 0 or more, or 'all'");
+      const bool all = lower(v) == "all";
+      o.warmup = all ? -1 : integer(v);
+      if (!all && o.warmup < 0) usage_error("--warmup must be 0 or more, or 'all'");
     } else if (a == "--single") o.single = true;
     else if (a == "--dry-run") o.dry_run = true;
     else if (a == "--overwrite") o.overwrite = true;
@@ -831,6 +1045,13 @@ Options parse_args(int argc, char** argv, std::string& command) {
     else if (a == "--dirt-model" || a == "--figue-model") o.figue_model = next();
     else if (a == "--find-dirt" || a == "--figue-brushes") o.figue_brushes = true;
     else if (a == "--recovery-maps") { o.maps_dir = next(); o.save_maps = true; }
+    else if (a == "--reuse-recovery-maps") o.reuse_maps_dir = next();
+    else if (a == "--picture-area") o.picture_area = next();
+    else if (a == "--additional-source") o.additional_source = next();
+    else if (a == "--additional-source-offset") o.additional_offset = integer(next());
+    else if (a == "--factory-settings") o.factory_settings = true;
+    else if (a == "--load-defaults") o.load_defaults = true;
+    else if (a == "--save-defaults") o.save_defaults = true;
     else if (a == "--backend") o.backend = next();
     else if (a == "--reciprocal-table") o.reciprocal_table = lower(next());
     else if (a == "--set") {
@@ -852,13 +1073,26 @@ Options parse_args(int argc, char** argv, std::string& command) {
         usage_error(path + ": " + e.what());
       }
       if (j.type != Json::Object) usage_error(path + ": expected a JSON object of controls");
-      for (auto& kv : j.o) {
+      auto text_of = [&](const std::string& name, const Json& value) {
         std::string v;
-        if (kv.second.type == Json::Bool) v = kv.second.b ? "1" : "0";
-        else if (kv.second.type == Json::Number) { std::ostringstream s; s.precision(17); s << kv.second.n; v = s.str(); }
-        else if (kv.second.type == Json::String) v = kv.second.s;
-        else usage_error(path + ": control " + kv.first + " needs a number, boolean or string");
-        set_control(o.values, kv.first, v);
+        if (value.type == Json::Bool) v = value.b ? "1" : "0";
+        else if (value.type == Json::Number) { std::ostringstream s; s.precision(17); s << value.n; v = s.str(); }
+        else if (value.type == Json::String) v = value.s;
+        else usage_error(path + ": control " + name + " needs a number, boolean or string");
+        return v;
+      };
+      const Json* list = j.find("controls");
+      if (list && list->type == Json::Array) {
+        // The summary of an earlier run: its "controls" list holds every control as used.
+        for (auto& e : list->a) {
+          const Json* name = e.type == Json::Object ? e.find("name") : nullptr;
+          const Json* value = e.type == Json::Object ? e.find("value") : nullptr;
+          if (!name || name->type != Json::String || !value)
+            usage_error(path + ": a run summary's \"controls\" entries need \"name\" and \"value\"");
+          set_control(o.values, name->s, text_of(name->s, *value));
+        }
+      } else {
+        for (auto& kv : j.o) set_control(o.values, kv.first, text_of(kv.first, kv.second));
       }
     } else if (a.rfind("--", 0) == 0 && find_control(slug(a.substr(2)))) {
       set_control(o.values, a.substr(2), next());
@@ -866,7 +1100,112 @@ Options parse_args(int argc, char** argv, std::string& command) {
       usage_error("unknown argument '" + a + "' (adr help)");
     }
   }
+  // Cleaning settings of the chosen method, under the controls given explicitly.
+  if (o.factory_settings && o.load_defaults)
+    usage_error("--factory-settings and --load-defaults both set the starting cleaning settings: give one");
+  if (o.factory_settings || o.load_defaults) {
+    const int method = o.values.i("mask_mode");
+    const auto list = profile_controls();
+    std::vector<double> start;
+    if (o.load_defaults) {
+      const fs::path file = user_defaults_file(method);
+      o.defaults_file = file.string();
+      start = load_user_defaults(method, file);
+    } else {
+      for (auto* c : list) start.push_back(factory_value(*c, method));
+    }
+    for (size_t n = 0; n < list.size(); ++n) {
+      const Control& c = *list[n];
+      if (o.values.given.count(c.name)) continue;
+      o.values.v[c.name] = start[n];
+      if (start[n] != c.initial) o.values.changed.insert(c.name);
+      else o.values.changed.erase(c.name);
+    }
+  }
   return o;
+}
+
+// Every option as used, for the summary (the controls are echoed separately).
+Json options_json(const Options& o) {
+  Json j = Json::object();
+  auto text = [](const std::string& s) { return s.empty() ? Json(nullptr) : Json(s); };
+  j["input"] = text(o.input);
+  j["single"] = o.single;
+  j["frames"] = text(o.frames);
+  j["clip"] = text(o.clip);
+  j["warmup"] = o.warmup < 0 ? Json("all") : Json(o.warmup);
+  j["factory_settings"] = o.factory_settings;
+  j["load_defaults"] = o.load_defaults;
+  j["save_defaults"] = o.save_defaults;
+  j["recovery_model"] = text(o.recovery_model);
+  j["dirt_model"] = text(o.figue_model);
+  j["recovery_maps"] = text(o.maps_dir);
+  j["reuse_recovery_maps"] = text(o.reuse_maps_dir);
+  j["mask"] = text(o.mask);
+  j["mask_offset"] = o.mask_offset;
+  j["boxes"] = text(o.boxes_file);
+  j["paint"] = text(o.paint_file);
+  j["paint_offset"] = o.paint_offset;
+  j["export_strokes"] = text(o.export_strokes);
+  j["find_dirt"] = o.figue_brushes;
+  j["spanish_route"] = o.spanish_route;
+  j["picture_area"] = text(o.picture_area);
+  j["additional_source"] = text(o.additional_source);
+  j["additional_source_offset"] = o.additional_offset;
+  j["output"] = text(o.output);
+  j["output_pattern"] = text(o.output_pattern);
+  j["overwrite"] = o.overwrite;
+  j["format"] = o.format;
+  j["dpx_bits"] = o.dpx_bits;
+  j["exr_type"] = o.exr_type;
+  j["exr_compression"] = o.exr_compression;
+  j["backend"] = o.backend;
+  j["reciprocal_table"] = o.reciprocal_table.empty() ? Json("host") : Json(o.reciprocal_table);
+  j["json"] = text(o.json_path);
+  j["no_hash"] = !o.hash;
+  j["dry_run"] = o.dry_run;
+  j["quiet"] = o.quiet;
+  return j;
+}
+
+// Controls that were changed but have no effect with the other settings.
+std::vector<std::string> inactive_controls(const Options& o, bool additional) {
+  const Values& v = o.values;
+  std::vector<std::string> out;
+  auto changed = [&](const char* n) { return v.changed.count(n) != 0; };
+  auto note = [&](const char* n, const std::string& why) {
+    std::string name = n == std::string("figue_check") ? "dirt_check" : n;
+    out.push_back(name + " has no effect: " + why);
+  };
+  const bool cleaning_off = v.i("enabled") == 0;
+  for (auto& c : controls()) {
+    const std::string n = c.name;
+    const bool engine = c.cleaning && n != "enabled";
+    if (engine && additional) {
+      if (changed(c.name)) note(c.name, "nothing is cleaned with --additional-source");
+      continue;
+    }
+    if (engine && cleaning_off && n != "encoding") {
+      if (changed(c.name)) note(c.name, "cleaning is switched off (enabled off)");
+      continue;
+    }
+    bool active = true;
+    if (n == "largest_spot") active = v.i("limit_spot_size") != 0;
+    else if (n == "blend_amount") active = v.i("blend_repairs") != 0;
+    else if (n == "shot_guard") active = v.i("shot_changes") != 0;
+    else if (n == "recovery_confidence") active = v.i("auto_recovery") != 0;
+    else if (n == "repeat_count" || n == "repeat_phase") active = v.i("repeat_mode") == 1;
+    else if (n == "repeat_tolerance") active = v.i("repeat_mode") == 2;
+    else if (n == "red_intensity" || n == "red_opacity" || n == "gray_background") active = v.i("view") == 1;
+    else if (n == "difference_gain") active = v.i("view") == 2;
+    else if (n == "hf_sigma" || n == "hf_gain") active = v.i("view") == ADR_VIEW_HIGH_FREQUENCY;
+    if (!active && changed(c.name)) note(c.name, std::string("it applies when ") + active_when(n));
+  }
+  if (v.given.count("extended_range") && v.i("extended_range") == 0 && v.i("encoding") == 1 && !additional)
+    out.push_back("extended_range off has no effect: Cineon log always cleans with extended range");
+  if (!additional && !cleaning_off && v.i("remove_dark") == 0 && v.i("remove_light") == 0)
+    out.push_back("remove_dark and remove_light are both off: no spot is repaired");
+  return out;
 }
 
 // ------------------------------------------------------------------ output naming and safety
@@ -1142,6 +1481,89 @@ Json output_json(const fs::path& out_dir, const WriteSpec& spec, Format in_forma
   return output;
 }
 
+// ------------------------------------------------------------------ saved auto recovery maps
+// maps.json sits next to the probability.FRAME.pgm files of --recovery-maps and records, per frame,
+// the SHA-256 of the cleaned picture the map belongs to. That picture depends on the frames, the
+// encoding and every cleaning control, so an equal hash means the map still applies.
+struct MapEntry {
+  std::string sha;
+  int spots = 0;
+};
+struct MapStore {
+  int width = 0, height = 0;
+  std::string model_sha;
+  bool dirt_check = false;
+  std::map<int, MapEntry> frames;
+  bool same_kind(const MapStore& other) const {
+    return width == other.width && height == other.height && model_sha == other.model_sha && dirt_check == other.dirt_check;
+  }
+};
+constexpr const char* kMapsFormat = "adr-recovery-maps-1";
+
+fs::path map_path(const std::string& dir, int frame) { return fs::path(dir) / ("probability." + std::to_string(frame) + ".pgm"); }
+
+bool load_maps(const std::string& dir, MapStore& store) {
+  std::ifstream in((fs::path(dir) / "maps.json").string(), std::ios::binary);
+  if (!in) return false;
+  std::stringstream buffer;
+  buffer << in.rdbuf();
+  Json j;
+  try {
+    j = JsonParser(buffer.str()).parse();
+  } catch (const std::exception&) {
+    return false;
+  }
+  const Json *format = j.find("format"), *w = j.find("width"), *h = j.find("height"), *model = j.find("model_sha256"),
+             *dirt = j.find("dirt_check"), *frames = j.find("frames");
+  if (!format || format->s != kMapsFormat || !w || !h || !model || !dirt || !frames) return false;
+  store.width = int(w->n);
+  store.height = int(h->n);
+  store.model_sha = model->s;
+  store.dirt_check = dirt->b;
+  for (auto& kv : frames->o) {
+    const Json *sha = kv.second.find("cleaned_sha256"), *spots = kv.second.find("spots_scored");
+    if (!sha || !spots) return false;
+    store.frames[std::atoi(kv.first.c_str())] = {sha->s, int(spots->n)};
+  }
+  return true;
+}
+
+void save_maps_json(const std::string& dir, MapStore store) {
+  MapStore before;
+  if (load_maps(dir, before) && before.same_kind(store)) store.frames.insert(before.frames.begin(), before.frames.end());
+  Json j = Json::object();
+  j["format"] = kMapsFormat;
+  j["width"] = store.width;
+  j["height"] = store.height;
+  j["model_sha256"] = store.model_sha;
+  j["dirt_check"] = store.dirt_check;
+  Json frames = Json::object();
+  for (auto& kv : store.frames) {
+    Json f = Json::object();
+    f["cleaned_sha256"] = kv.second.sha;
+    f["spots_scored"] = kv.second.spots;
+    frames[std::to_string(kv.first)] = f;
+  }
+  j["frames"] = frames;
+  const fs::path path = fs::path(dir) / "maps.json";
+  std::ofstream out(path.string(), std::ios::binary | std::ios::trunc);
+  out << j.dump(2) << "\n";
+  out.close();
+  if (!out) output_error("cannot write " + path.string());
+}
+
+std::vector<uint8_t> read_map(const std::string& dir, int frame, int w, int h) {
+  const std::string path = map_path(dir, frame).string();
+  std::ifstream in(path, std::ios::binary);
+  const std::string head = "P5\n" + std::to_string(w) + " " + std::to_string(h) + "\n255\n";
+  std::string got(head.size(), '\0');
+  std::vector<uint8_t> data(size_t(w) * size_t(h));
+  if (!in || !in.read(&got[0], std::streamsize(got.size())) || got != head ||
+      !in.read(reinterpret_cast<char*>(data.data()), std::streamsize(data.size())))
+    input_error("--reuse-recovery-maps: cannot read " + path);
+  return data;
+}
+
 struct Runner {
   Options& o;
   Json summary = Json::object();
@@ -1171,6 +1593,7 @@ int Runner::run(const std::string& exe, bool info_only) {
   for (auto& a : o.argv) args.push(a);
   summary["command"] = args;
   summary["dry_run"] = o.dry_run;
+  if (!info_only) summary["options"] = options_json(o);
 
   if (o.input.empty()) usage_error("no input: use -i INPUT (adr help)");
   if (!info_only && !o.dry_run && o.output.empty()) usage_error("no output folder: use -o DIR (adr help)");
@@ -1261,12 +1684,59 @@ int Runner::run(const std::string& exe, bool info_only) {
     warn("Spanish dirt removal without --mask, --boxes, --paint or --find-dirt repairs nothing: every frame is written unchanged");
   if (o.spanish_route != "auto" && o.spanish_route != "window" && o.spanish_route != "sequence")
     usage_error("--spanish-route must be auto, window or sequence");
+  if (o.spanish_route != "auto" && !spanish)
+    usage_error("--spanish-route applies to Spanish dirt removal: add --mask-mode spanish, or leave it out");
+  if (!o.reciprocal_table.empty() && o.reciprocal_table != "host" && o.reciprocal_table != "amd" && o.reciprocal_table != "intel")
+    usage_error("--reciprocal-table must be host, amd or intel");
+  if (o.save_defaults && o.dry_run) usage_error("--save-defaults writes a file and --dry-run writes nothing: give one of them");
+  if (o.mask_offset && o.mask.empty()) usage_error("--mask-offset needs --mask");
+  if (o.paint_offset && o.paint_file.empty()) usage_error("--paint-offset needs --paint");
+  if (o.save_maps && !auto_recovery)
+    usage_error("--recovery-maps saves auto recovery maps: add --auto-recovery on, or leave it out");
+  if (o.values.i("view") == 3 && !auto_recovery)
+    usage_error("--view auto_recovery_matte needs --auto-recovery on: without it there is no matte to show");
+  // Saved auto recovery maps instead of the model.
+  const bool reuse_maps = !o.reuse_maps_dir.empty();
+  if (reuse_maps && !auto_recovery)
+    usage_error("--reuse-recovery-maps gives auto recovery its saved maps: add --auto-recovery on, or leave it out");
+  if (reuse_maps && figue_check)
+    usage_error("--reuse-recovery-maps cannot be used with --dirt-check on: the dirt check looks at the picture restored at "
+                "the chosen confidence, so its maps are calculated again");
+  if (reuse_maps && o.save_maps)
+    usage_error("--reuse-recovery-maps runs no model, so there are no new maps for --recovery-maps: give one of them");
+  // A picture cleaned elsewhere and its original (the plugin's Paint source: Additional source).
+  const bool additional = !o.additional_source.empty();
+  if (o.additional_offset && !additional) usage_error("--additional-source-offset needs --additional-source");
+  if (additional) {
+    if (cineon) usage_error("Additional source: use Video input encoding with matching original/processed values");
+    if (auto_recovery) usage_error("Additional source: set Auto recovery to Off");
+    if (repeat_mode != 0)
+      usage_error("Repeated frames work with Clean this clip only. Set Repeated frames to Off to use an additional or prepared source.");
+    if (spanish)
+      usage_error("--additional-source works in Recovery mode, where strokes or a mask give the original back; nothing is "
+                  "cleaned, so Spanish dirt removal has nothing to repair");
+    if (o.mask.empty() && o.boxes_file.empty() && o.paint_file.empty() && o.picture_area.empty() && o.values.i("view") == 0)
+      warn("--additional-source without --mask, --boxes, --paint or --picture-area gives nothing back: every frame is written as the input");
+  }
   const bool strokes_given = !o.boxes_file.empty() || !o.paint_file.empty() || o.figue_brushes;
   const bool windowed = spanish && (o.spanish_route == "window" || (o.spanish_route == "auto" && strokes_given));
   summary["controls"] = controls_json(&o.values);
   Json changed = Json::array();
   for (auto& n : o.values.changed) changed.push(n);
   summary["changed_controls"] = changed;
+  for (auto& m : inactive_controls(o, additional)) warn(m);
+  // Views are for review: only the restored picture is a delivery.
+  const bool delivery = o.values.i("view") == 0;
+  summary["delivery"] = delivery;
+  if (!delivery)
+    warn(std::string("this run writes the ") + slug(find_control("view")->choices[size_t(o.values.i("view"))]) +
+         " view, not the restored picture: for review only, never a delivery");
+  if (o.load_defaults) {
+    Json d = Json::object();
+    d["loaded"] = o.defaults_file;
+    d["method"] = method_name(spanish ? 1 : 0);
+    summary["cleaning_defaults"] = d;
+  }
 
   // ---- strokes and masks
   paint::Document doc;
@@ -1301,9 +1771,53 @@ int Runner::run(const std::string& exe, bool info_only) {
     }
     have_doc = true;
   }
+  // Picture area: four Recovery rectangles, for the whole clip, give everything outside it back.
+  std::array<int, 4> area{};
+  const bool have_area = !o.picture_area.empty();
+  if (have_area) {
+    char tail = 0;
+    if (std::sscanf(o.picture_area.c_str(), "%d,%d,%d,%d%c", &area[0], &area[1], &area[2], &area[3], &tail) != 4)
+      usage_error("--picture-area expects X,Y,W,H in pixels from the top left, e.g. 100,60,1900,1440");
+    const int ax = area[0], ay = area[1], aw = area[2], ah = area[3];
+    if (spanish)
+      usage_error("--picture-area works in Recovery mode; Spanish dirt removal already changes nothing outside its strokes");
+    if (!o.mask.empty())
+      usage_error("--picture-area cannot be combined with --mask (strokes replace the Mask input): leave the outside of the "
+                  "picture white in the mask instead");
+    if (ax < 0 || ay < 0 || aw <= 0 || ah <= 0 || ax > w - aw || ay > h - ah)
+      usage_error("--picture-area " + o.picture_area + " does not lie inside the " + std::to_string(w) + "x" + std::to_string(h) + " frame");
+    if (!have_doc) {
+      doc = paint::Document();
+      have_doc = true;
+    }
+    auto outside = [&](int x, int y, int bw, int bh) {
+      if (bw <= 0 || bh <= 0) return;
+      paint::Stroke s;
+      s.id = doc.nextId++;
+      s.first = clip_first;
+      s.last = clip_last;
+      s.softness = 0;
+      s.opacity = 1;
+      s.shape = paint::Shape::Rectangle;
+      s.diameter = 80;
+      s.points = {{double(x) / w, 1.0 - double(y) / h, 1}, {double(x + bw) / w, 1.0 - double(y + bh) / h, 1}};
+      doc.strokes.push_back(std::move(s));
+    };
+    outside(0, 0, w, ay);                      // above
+    outside(0, ay + ah, w, h - (ay + ah));     // below
+    outside(0, ay, ax, ah);                    // left
+    outside(ax + aw, ay, w - (ax + aw), ah);   // right
+  }
   if (have_doc) {
     doc.width = w;
     doc.height = h;
+  }
+  if (have_area) {
+    try {
+      paint::validate(doc);
+    } catch (const std::exception& e) {
+      usage_error(std::string("--picture-area: ") + e.what());
+    }
   }
   if (!o.export_strokes.empty() && !o.figue_brushes) {
     if (!have_doc) usage_error("--export-strokes needs --boxes, --paint or --find-dirt");
@@ -1326,6 +1840,24 @@ int Runner::run(const std::string& exe, bool info_only) {
     if (!o.boxes_file.empty()) masks["boxes_file"] = o.boxes_file;
     if (!o.paint_file.empty()) masks["paint_file"] = o.paint_file;
   }
+  if (have_area) {
+    Json a = Json::array();
+    for (int v : area) a.push(v);
+    masks["picture_area"] = a;
+  }
+  Sequence original_seq;
+  if (additional) {
+    original_seq = discover(o.additional_source, false, false);
+    for (int t : targets)
+      if (!original_seq.files.count(t + o.additional_offset))
+        input_error("--additional-source: frame " + std::to_string(t + o.additional_offset) + " (the original of frame " +
+                    std::to_string(t) + ") is not in " + original_seq.pattern);
+    Json a = Json::object();
+    a["pattern"] = original_seq.pattern;
+    a["offset"] = o.additional_offset;
+    a["note"] = "nothing is cleaned; statistics compare the output with the original";
+    summary["additional_source"] = a;
+  }
   summary["masks"] = masks;
 
   // ---- output
@@ -1340,6 +1872,10 @@ int Runner::run(const std::string& exe, bool info_only) {
     input_files.insert(canonical_or_absolute(kv.second));
   }
   for (auto& kv : mask_seq.files) {
+    input_dirs.insert(canonical_or_absolute(kv.second).parent_path());
+    input_files.insert(canonical_or_absolute(kv.second));
+  }
+  for (auto& kv : original_seq.files) {
     input_dirs.insert(canonical_or_absolute(kv.second).parent_path());
     input_files.insert(canonical_or_absolute(kv.second));
   }
@@ -1437,6 +1973,7 @@ int Runner::run(const std::string& exe, bool info_only) {
   auto build_passes = [&]() {
     passes.clear();
     untouched.clear();
+    if (additional) return;  // nothing is cleaned
     if (windowed) {
       for (int vf : v_targets) {
         bool active = false;
@@ -1486,7 +2023,7 @@ int Runner::run(const std::string& exe, bool info_only) {
       j["outputs"] = int(p.outputs.size());
       pj.push(j);
     }
-    plan["route"] = windowed ? "spanish-window" : "sequence";
+    plan["route"] = additional ? "additional-source" : windowed ? "spanish-window" : "sequence";
     plan["passes"] = pj;
     if (windowed) plan["unchanged_frames"] = int(untouched.size());
     summary["plan"] = plan;
@@ -1531,15 +2068,55 @@ int Runner::run(const std::string& exe, bool info_only) {
       input_error(seq.files.at(f) + " is " + std::to_string(info.width) + "x" + std::to_string(info.height) + ", the clip is " + std::to_string(w) + "x" + std::to_string(h));
   }
   summary["frames_read"] = int(to_read.size());
+  if (additional)
+    for (int t : targets) {
+      const std::string& file = original_seq.files.at(t + o.additional_offset);
+      ImageInfo info;
+      try {
+        info = read_info(file);
+      } catch (const std::exception& e) {
+        input_error(e.what());
+      }
+      if (info.width != w || info.height != h)
+        input_error("The additional source is " + std::to_string(info.width) + "x" + std::to_string(info.height) +
+                    "; it must match the processed picture (" + std::to_string(w) + "x" + std::to_string(h) + "): " + file);
+    }
+  if (have_doc && !have_area && !doc.strokes.empty() && !o.figue_brushes &&
+      std::none_of(targets.begin(), targets.end(), [&](int t) { return paint::anyOn(doc, t); }))
+    warn("none of the strokes is on a requested frame: check their frame numbers (and --paint-offset)");
   std::string mpath, fpath;
-  if (auto_recovery) {
+  MapStore saved_maps, new_maps;
+  if (reuse_maps) {
+    if (!load_maps(o.reuse_maps_dir, saved_maps))
+      input_error("--reuse-recovery-maps: no usable maps.json in " + o.reuse_maps_dir + " (save the maps with --recovery-maps)");
+    if (saved_maps.dirt_check)
+      input_error("--reuse-recovery-maps: the maps in " + o.reuse_maps_dir + " were saved with --dirt-check on; save them without it");
+    if (saved_maps.width != w || saved_maps.height != h)
+      input_error("--reuse-recovery-maps: the maps in " + o.reuse_maps_dir + " are for another frame size");
+    std::error_code ec;
+    for (int t : targets)
+      if (!saved_maps.frames.count(t) || !fs::is_regular_file(map_path(o.reuse_maps_dir, t), ec))
+        input_error("--reuse-recovery-maps: no saved map for frame " + std::to_string(t) + " in " + o.reuse_maps_dir);
+    const std::string model = model_path(o, exe);
+    if (!model.empty() && fs::is_regular_file(model, ec) && file_sha256(model) != saved_maps.model_sha)
+      input_error("--reuse-recovery-maps: the maps in " + o.reuse_maps_dir + " were calculated with another recovery model");
+    Json m = Json::object();
+    m["reused_maps"] = o.reuse_maps_dir;
+    m["sha256"] = saved_maps.model_sha;
+    m["confidence"] = o.values.d("recovery_confidence");
+    summary["recovery_model"] = m;
+  } else if (auto_recovery) {
     mpath = model_path(o, exe);
     std::error_code ec;
     if (mpath.empty() || !fs::is_regular_file(mpath, ec))
       throw Failure(kEngine, "engine", "auto recovery model not found (" + (mpath.empty() ? std::string("no path") : mpath) + "); use --recovery-model");
     Json m = Json::object();
     m["path"] = mpath;
-    m["sha256"] = file_sha256(mpath);
+    new_maps.width = w;
+    new_maps.height = h;
+    new_maps.dirt_check = figue_check;
+    new_maps.model_sha = file_sha256(mpath);
+    m["sha256"] = new_maps.model_sha;
     m["confidence"] = o.values.d("recovery_confidence");
     summary["recovery_model"] = m;
   }
@@ -1570,8 +2147,6 @@ int Runner::run(const std::string& exe, bool info_only) {
 
   // ---- engine
   if (!o.reciprocal_table.empty()) {
-    if (o.reciprocal_table != "host" && o.reciprocal_table != "amd" && o.reciprocal_table != "intel")
-      usage_error("--reciprocal-table must be host, amd or intel");
 #ifdef _WIN32
     _putenv_s("ADR_RECIPROCAL_TABLE", o.reciprocal_table.c_str());
 #else
@@ -1587,19 +2162,25 @@ int Runner::run(const std::string& exe, bool info_only) {
   }
   char error[4096] = {};
   const double t_ctx = now();
-  std::unique_ptr<adr_context, void (*)(adr_context*)> context(adr_context_create(o.backend.c_str(), error, sizeof error), adr_context_destroy);
-  if (!context) throw Failure(kEngine, "engine", std::string("no usable backend (") + o.backend + "): " + error);
+  std::unique_ptr<adr_context, void (*)(adr_context*)> context(
+      additional ? nullptr : adr_context_create(o.backend.c_str(), error, sizeof error), adr_context_destroy);
+  if (!additional && !context) throw Failure(kEngine, "engine", std::string("no usable backend (") + o.backend + "): " + error);
   Json backend = Json::object();
   backend["requested"] = o.backend;
-  backend["backend"] = adr_context_backend(context.get());
-  backend["device"] = adr_context_device_name(context.get());
-  backend["reciprocal_table"] = adr_reciprocal_table() ? adr_reciprocal_table() : "";
-  backend["init_ms"] = std::round(ms_since(t_ctx));
-  summary["backend"] = backend;
-  note(std::string("engine on ") + adr_context_backend(context.get()) + " / " + adr_context_device_name(context.get()));
-  if (!std::strcmp(adr_context_backend(context.get()), "cpu")) note("running on the CPU, which is much slower than a GPU");
+  if (context) {
+    backend["backend"] = adr_context_backend(context.get());
+    backend["device"] = adr_context_device_name(context.get());
+    backend["reciprocal_table"] = adr_reciprocal_table() ? adr_reciprocal_table() : "";
+    backend["init_ms"] = std::round(ms_since(t_ctx));
+    summary["backend"] = backend;
+    note(std::string("engine on ") + adr_context_backend(context.get()) + " / " + adr_context_device_name(context.get()));
+    if (!std::strcmp(adr_context_backend(context.get()), "cpu")) note("running on the CPU, which is much slower than a GPU");
+  } else {
+    backend["backend"] = "none";  // additional source: nothing is cleaned
+    summary["backend"] = backend;
+  }
   std::unique_ptr<adr_recovery, void (*)(adr_recovery*)> recovery(nullptr, adr_recovery_destroy);
-  if (auto_recovery) {
+  if (auto_recovery && !reuse_maps) {
     recovery.reset(adr_recovery_create(context.get(), mpath.c_str(), error, sizeof error));
     if (!recovery) throw Failure(kEngine, "engine", std::string("auto recovery model unavailable (") + mpath + "): " + error);
   }
@@ -1849,8 +2430,7 @@ int Runner::run(const std::string& exe, bool info_only) {
         st.unmatched_pixels = unmatched_px;
       }
       if (o.save_maps && have_matte) {
-        std::string name = "probability." + std::to_string(t) + ".pgm";
-        std::ofstream pgm((fs::path(o.maps_dir) / name).string(), std::ios::binary);
+        std::ofstream pgm(map_path(o.maps_dir, t).string(), std::ios::binary);
         pgm << "P5\n" << w << " " << h << "\n255\n";
         pgm.write(reinterpret_cast<const char*>(probability.data()), std::streamsize(probability.size()));
         if (!pgm) throw Failure(kOutput, "output", "cannot write the probability map for frame " + std::to_string(t));
@@ -1871,6 +2451,18 @@ int Runner::run(const std::string& exe, bool info_only) {
     }
   };
 
+  // The cleaned picture a probability map belongs to (code values, as auto recovery sees it).
+  auto cleaned_sha = [&](const float* rep) {
+    adr_tools::Sha256 sha;
+    sha.update(rep, samples * sizeof(float));
+    return sha.hex();
+  };
+  auto remember_map = [&](int vf, const float* rep, int spots) {
+    if (!o.save_maps) return;
+    const std::string sha = cleaned_sha(rep);
+    for (int t : v_to_targets.at(vf)) new_maps.frames[t] = {sha, spots};
+  };
+
   // Hands one virtual frame over for finishing (when figue_check is off).
   auto deliver = [&](int vf, const FramePtr& src, const float* cleaned_ptr, double engine_ms, bool cleaned_frame,
                      const std::string& route) {
@@ -1888,13 +2480,24 @@ int Runner::run(const std::string& exe, bool info_only) {
         adr_cineon_delta(src->rgb.data(), cleaned.data(), enc.data(), samples);
         rep = enc.data();
       }
-      int va = vf, vb = vf;
-      adr_recovery_neighbours(vf, v_first, v_last, &va, &vb);
-      const FramePtr prev = cache.get(cad.toHost(va)), next = cache.get(cad.toHost(vb));
-      probability.assign(size_t(pixels), 0);
-      spots = adr_recovery_frame(recovery.get(), prev->rgb.data(), src->rgb.data(), next->rgb.data(), rep, w, h,
-                                 size_t(w) * 12, ADR_RECOVERY_INPUT_VIDEO, probability.data(), error, sizeof error);
-      if (spots < 0) throw Failure(kProcessing, "recovery", std::string("auto recovery frame ") + std::to_string(cad.toHost(vf)) + ": " + error);
+      if (reuse_maps) {
+        const int t = v_to_targets.at(vf).front();
+        const MapEntry& entry = saved_maps.frames.at(t);
+        if (cleaned_sha(rep) != entry.sha)
+          input_error("--reuse-recovery-maps: the saved map of frame " + std::to_string(t) +
+                      " belongs to another cleaned picture (the frames or the cleaning settings changed); run again with --recovery-maps");
+        probability = read_map(o.reuse_maps_dir, t, w, h);
+        spots = entry.spots;
+      } else {
+        int va = vf, vb = vf;
+        adr_recovery_neighbours(vf, v_first, v_last, &va, &vb);
+        const FramePtr prev = cache.get(cad.toHost(va)), next = cache.get(cad.toHost(vb));
+        probability.assign(size_t(pixels), 0);
+        spots = adr_recovery_frame(recovery.get(), prev->rgb.data(), src->rgb.data(), next->rgb.data(), rep, w, h,
+                                   size_t(w) * 12, ADR_RECOVERY_INPUT_VIDEO, probability.data(), error, sizeof error);
+        if (spots < 0) throw Failure(kProcessing, "recovery", std::string("auto recovery frame ") + std::to_string(cad.toHost(vf)) + ": " + error);
+        remember_map(vf, rep, spots);
+      }
       matte.resize(size_t(pixels));
       adr_recovery_matte(probability.data(), size_t(pixels), o.values.d("recovery_confidence"), matte.data());
       have_matte = true;
@@ -1905,6 +2508,31 @@ int Runner::run(const std::string& exe, bool info_only) {
 
   int exit_code = kOk;
   try {
+    // Additional source: the input is the repaired picture and the additional source its original.
+    for (size_t k = 0; additional && k < targets.size(); ++k) {
+      const int t = targets[k];
+      failed_frame = t;
+      for (size_t ahead = k + 1; ahead < std::min(targets.size(), k + 4); ++ahead) cache.prefetch(targets[ahead]);
+      const FramePtr processed = cache.get(t);
+      FramePtr original;
+      try {
+        original = load_frame(original_seq.files.at(t + o.additional_offset));
+      } catch (const std::exception& e) {
+        input_error(e.what());
+      }
+      FrameStats& st = by_frame.at(t);
+      st.route = "additional-source";
+      st.read_ms = processed->read_ms + original->read_ms;
+      auto job = std::make_shared<DeliverJob>();
+      job->t = t;
+      job->src = original;
+      job->header_src = processed;
+      job->cleaned_frame = true;
+      job->cleaned = processed->rgb;
+      drain(max_pending - 1);
+      pending.push_back({t, std::async(std::launch::async, [&complete, job] { complete(*job); })});
+      cache.evict_below(t + 1);
+    }
     // Untouched Spanish frames: no strokes, nothing to repair: the source unchanged.
     for (int vf : untouched) {
       const int rep_t = cad.toHost(vf);
@@ -2041,6 +2669,7 @@ int Runner::run(const std::string& exe, bool info_only) {
                                                entry.prob.data(), &entry.unmatched_px, error, sizeof error);
           if (entry.unmatched < 0)
             throw Failure(kProcessing, "dirt_check", std::string("dirt check, frame ") + std::to_string(rep_frame) + ": " + error);
+          if (wanted_out.count(vframe)) remember_map(vframe, rep, entry.spots);
           entry.picture.resize(samples);
           for (size_t k = 0; k < size_t(pixels); ++k)
             for (int c = 0; c < 3; ++c)
@@ -2097,7 +2726,16 @@ int Runner::run(const std::string& exe, bool info_only) {
   for (auto& kv : by_frame) frames.push(stats_json(kv.second, pixels));
   summary["frames"] = frames;
   uint64_t allocated = 0, peak = 0;
-  adr_context_memory(context.get(), &allocated, &peak);
+  if (context) adr_context_memory(context.get(), &allocated, &peak);
+  if (o.save_maps && !new_maps.frames.empty()) save_maps_json(o.maps_dir, new_maps);
+  if (o.save_defaults && exit_code == kOk) {
+    const fs::path file = user_defaults_file(spanish ? 1 : 0);
+    save_user_defaults(spanish ? 1 : 0, o.values, file);
+    Json d = summary.find("cleaning_defaults") ? summary["cleaning_defaults"] : Json::object();
+    d["saved"] = file.string();
+    d["method"] = method_name(spanish ? 1 : 0);
+    summary["cleaning_defaults"] = d;
+  }
   Json totals = Json::object();
   totals["frames_requested"] = total;
   totals["frames_written"] = written.load();
@@ -2127,6 +2765,8 @@ int Runner::run_high_frequency() {
   for (auto& a : o.argv) args.push(a);
   summary["command"] = args;
   summary["dry_run"] = o.dry_run;
+  summary["options"] = options_json(o);
+  summary["delivery"] = false;  // a view is for review, never a delivery
 
   // Options that belong to cleaning.
   std::vector<std::string> wrong;
@@ -2143,6 +2783,13 @@ int Runner::run_high_frequency() {
   if (!o.figue_model.empty()) wrong.push_back("--figue-model");
   if (o.figue_brushes) wrong.push_back("--figue-brushes");
   if (o.save_maps) wrong.push_back("--recovery-maps");
+  if (!o.reuse_maps_dir.empty()) wrong.push_back("--reuse-recovery-maps");
+  if (!o.picture_area.empty()) wrong.push_back("--picture-area");
+  if (!o.additional_source.empty()) wrong.push_back("--additional-source");
+  if (o.additional_offset) wrong.push_back("--additional-source-offset");
+  if (o.factory_settings) wrong.push_back("--factory-settings");
+  if (o.load_defaults) wrong.push_back("--load-defaults");
+  if (o.save_defaults) wrong.push_back("--save-defaults");
   if (o.backend != "auto") wrong.push_back("--backend");
   if (!o.reciprocal_table.empty()) wrong.push_back("--reciprocal-table");
   for (auto& n : o.values.changed)
@@ -2330,6 +2977,62 @@ int Runner::run_high_frequency() {
   return exit_code;
 }
 
+// adr controls: everything an agent can set, from the same tables that parse the command line.
+Json describe_controls() {
+  auto strings = [](const std::vector<const char*>& v) {
+    Json a = Json::array();
+    for (auto* x : v) a.push(x);
+    return a;
+  };
+  Json j = Json::object();
+  j["tool"] = "adr";
+  j["version"] = ADR_CLI_VERSION;
+  j["engine"] = adr_version();
+  j["stage_order"] = strings(stage_order());
+  j["ofx_id_note"] = "ofx_id is the plugin's parameter identifier; clip:NAME is an input of the plugin; an empty list is command line only";
+  j["out_of_range"] = "refused with exit code 2, never clamped";
+  Json list = controls_json(nullptr);
+  for (size_t k = 0; k < list.a.size(); ++k) {
+    const Control& c = controls()[k];
+    Json& e = list.a[k];
+    e["option"] = "--" + std::string(c.name == std::string("figue_check") ? "dirt_check" : c.name);
+    for (char& ch : e["option"].s) if (ch == '_') ch = '-';
+    e["ofx_id"] = c.name;  // names are the plugin's own parameter identifiers
+    e["stage"] = stage_of(c);
+    for (auto& kv : e.o)
+      if (kv.first == "hint") kv.first = "description";
+    if (*active_when(c.name)) e["active_when"] = active_when(c.name);
+    if (c.name == std::string("repeat_phase")) e["note"] = "Taken modulo repeat_count, as in the plugin.";
+    if (c.cleaning && std::string(c.name) != "enabled" && std::string(c.name) != "encoding" && factory_value(c, 1) != c.initial)
+      e["spanish_factory_value"] = control_value_json(c, factory_value(c, 1));
+  }
+  j["controls"] = list;
+  Json opts = Json::array();
+  for (auto& x : options()) {
+    Json e = Json::object();
+    e["option"] = x.name;
+    e["value"] = *x.value ? Json(x.value) : Json(nullptr);
+    e["default"] = *x.fallback ? Json(x.fallback) : Json(nullptr);
+    e["stage"] = x.stage;
+    e["ofx_id"] = strings(x.ofx_ids);
+    e["description"] = x.description;
+    opts.push(e);
+  }
+  j["options"] = opts;
+  Json only = Json::array();
+  for (auto& x : plugin_only()) {
+    Json e = Json::object();
+    e["ofx_id"] = x.ofx_id;
+    e["reason"] = x.reason;
+    only.push(e);
+  }
+  j["plugin_only"] = only;
+  Json guide = Json::array();
+  for (auto& line : guide_lines()) guide.push(line);
+  j["guide"] = guide;
+  return j;
+}
+
 int emit(const Options& o, Json& summary, int code) {
   summary["exit_code"] = code;
   const std::string text = summary.dump(2) + "\n";
@@ -2376,6 +3079,14 @@ int main(int argc, char** argv) {
     j["tool"] = "adr";
     j["controls"] = controls_json(nullptr);
     std::cout << j.dump(2) << "\n";
+    return kOk;
+  }
+  if (command == "controls") {
+    std::cout << describe_controls().dump(2) << "\n";
+    return kOk;
+  }
+  if (command == "guide") {
+    for (auto& line : guide_lines()) std::cout << line << "\n";
     return kOk;
   }
   if (command == "version") {

@@ -331,6 +331,23 @@ to Off).
 
 ## Command-line tool
 
+### Agent interface and plugin-only abilities (unreleased)
+
+January 2027, Linux x86-64, AMD Radeon 680M (OpenCL, Mesa) and CPU, on real
+overscanned 720×546 10-bit DPX film frames and the same frames as float OpenEXR.
+
+| Check | Result |
+| --- | --- |
+| `cli/tests/parity.py`, `adr` against the plugin binary, now with the Spanish factory settings, the picture area, the additional source (restored and red difference) and reused recovery maps | 24/24 cases bit-identical on OpenCL, 24/24 on the CPU |
+| Files written by this build and by the released 2.3.2 tool, same commands: 16 groups of controls, masks, views, repeated frames and formats, and 5 with auto recovery, Dirt check and Find dirt using the release's models | 42/42 comparisons byte-identical (21 groups on each backend) |
+| `--picture-area`: pixels outside equal the source, pixels inside equal the run without it | 3/3 frames |
+| Saved cleaning defaults: written by `adr` and read by the plugin's code, and the reverse | same values |
+| `ctest` (with the new `adr_cli_agent_interface`), `tools/check_release.py build --backends opencl,cpu` | passed |
+
+Not run: CUDA, Metal, Windows, macOS, and DaVinci Resolve or Nuke themselves.
+
+### Parity with the plugin (2.2.0)
+
 December 2026, shipped in 2.2.0. The [`adr` command-line tool](CLI.md) was
 checked against the plugin built from the same source: for every case below,
 the frames were rendered by `adr` and by the plugin binary loaded into a
