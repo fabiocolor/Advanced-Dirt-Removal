@@ -37,6 +37,14 @@ if(UNIX)
   add_test(NAME adr_cli_on_path COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/on_path.sh $<TARGET_FILE:adr>)
 endif()
 
+# The agent interface (adr controls, adr guide), checked against the plugin's own parameter
+# definitions, and the options that are not plain controls. CPU backend, synthetic frames.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME adr_cli_agent_interface COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_agent_interface.py $<TARGET_FILE:adr>)
+endif()
+
 # The parity host uses dlopen; it is built on macOS and Linux.
 if(WIN32)
   set(_adr_cli_tests_default OFF)

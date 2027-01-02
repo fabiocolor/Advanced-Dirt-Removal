@@ -155,6 +155,16 @@ def main():
                     rgba[k:k + 4] = [0, 0, 0, 1]   # black: keep the repair over the matte
         write_rgba_exr(os.path.join(rmasks, "r.%04d.exr" % f), cw, ch, rgba)
 
+    # The picture inside an overscanned frame, and the shot as another tool might deliver it
+    # (here: this tool, strong settings) for painting the original back.
+    area = f"{dw // 7},{dh // 11},{dw * 5 // 7 + 1},{dh * 9 // 11 - 1}"
+    processed_folder = os.path.join(work, "processed")
+    p, _ = run([adr, "clean", "-q", "-i", a.dpx, "-o", processed_folder, "--overwrite", "--backend", a.backend, "--clip", f"{d0}-{d1}",
+                "--frames", f"{d0}-{d1}", "--sensitivity", "1", "--motion-guard", "0", "--json", os.path.join(work, "processed.json")], env)
+    if p.returncode:
+        sys.exit("cannot prepare the processed clip: " + p.stderr[-500:])
+    processed, _, _ = frames_of(processed_folder)
+
     def rng(frames):
         return f"{frames[0]}-{frames[-1]}"
 
@@ -181,11 +191,24 @@ def main():
              cli=["--boxes", boxes_path], host="resolve", strokes=True),
         dict(name="dpx-recovery-boxes-resolve", input=dpx, folder=a.dpx, clip=dpx_clip, frames=t, controls={"encoding": 1},
              cli=["--boxes", boxes_path], host="resolve", strokes=True),
+        dict(name="dpx-spanish-factory-settings-resolve", input=dpx, folder=a.dpx, clip=dpx_clip, frames=t, controls={"mask_mode": 1},
+             cli=["--boxes", boxes_path, "--factory-settings"], host="resolve", strokes=True,
+             plugin_controls={"sensitivity": 1, "extra_sensitivity": 1, "analysis_detail": 1, "repair_amount": 1.5, "motion_guard": 0}),
+        dict(name="dpx-picture-area-resolve", input=dpx, folder=a.dpx, clip=dpx_clip, frames=t, controls={},
+             cli=["--picture-area", area], host="resolve", strokes=True),
+        dict(name="dpx-additional-source-resolve", input=processed, folder=processed, clip=dpx_clip, frames=t, controls={},
+             cli=["--additional-source", a.dpx, "--boxes", boxes_path], host="resolve", strokes=True,
+             plugin_controls={"paint_source_kind": 1}, hostargs=["--original", dpx]),
+        dict(name="dpx-additional-source-red-resolve", input=processed, folder=processed, clip=dpx_clip, frames=t,
+             controls={"view": 1}, cli=["--additional-source", a.dpx, "--boxes", boxes_path], host="resolve", strokes=True,
+             plugin_controls={"paint_source_kind": 1}, hostargs=["--original", dpx]),
         dict(name="dpx-spanish-mask-sequence", input=dpx, folder=a.dpx, clip=dpx_clip, frames=t, controls={"mask_mode": 1},
              cli=["--mask", os.path.join(masks, "m.%08d.pgm")], hostargs=["--mask", os.path.join(masks, "m.%08d.pgm")]),
         dict(name="exr-defaults", input=exr, folder=a.exr, clip=exr_clip, frames=[e0 + 4, e0 + 5, e0 + 6], controls={}),
         dict(name="exr-cineon-every-control", input=exr, folder=a.exr, clip=exr_clip, frames=[e0 + 4, e0 + 5], controls=dict(every, encoding=1)),
         dict(name="crop-auto-recovery", input=crop, folder=a.crop, clip=crop_clip, frames=ct, controls={"auto_recovery": 1}),
+        dict(name="crop-auto-recovery-reused-maps", input=crop, folder=a.crop, clip=crop_clip, frames=ct,
+             controls={"auto_recovery": 1, "recovery_confidence": 0.3}, save_maps=True),
         dict(name="crop-auto-recovery-cineon-0.95", input=crop, folder=a.crop, clip=crop_clip, frames=ct,
              controls={"auto_recovery": 1, "encoding": 1, "recovery_confidence": 0.95}),
         dict(name="crop-auto-recovery-matte-view", input=crop, folder=a.crop, clip=crop_clip, frames=ct[:1],
@@ -211,6 +234,10 @@ def main():
                "--clip", case["clip"], "--backend", a.backend, "--json", summary] + sets + case.get("cli", [])
         if case.get("strokes"):
             cli += ["--export-strokes", os.path.join(out, "strokes.txt")]
+        if case.get("save_maps"):  # score once at another confidence, then reuse the maps
+            maps = os.path.join(out, "maps")
+            p, _ = run(cli + ["--recovery-confidence", "0.9", "--recovery-maps", maps], env)
+            cli += ["--reuse-recovery-maps", maps]
         p, cli_s = run(cli, env)
         record = dict(case=name, frames=case["frames"], controls=case["controls"], cli_exit=p.returncode, cli_seconds=round(cli_s, 1))
         if p.returncode:
@@ -223,6 +250,8 @@ def main():
         hostcmd = [host, "--plugin", plugin, "--input", case["input"], "--clip", case["clip"], "--frames", frames,
                    "--host", case.get("host", "nuke"), "--recovery-folder", os.path.join(out, "plugin-mattes")] + sets
         hostcmd += case.get("hostargs", [])
+        for k, v in case.get("plugin_controls", {}).items():
+            hostcmd += ["--set", f"{k}={v}"]
         if case.get("strokes"):
             hostcmd += ["--paint", os.path.join(out, "strokes.txt")]
         q, host_s = run(hostcmd, env)

@@ -5,6 +5,7 @@
 //
 //   adr_plugin_parity --plugin AdvancedDirtRemoval.ofx --input PATTERN --clip A-B --frames A-B
 //       [--host nuke|resolve] [--set name=value ...] [--mask PATTERN] [--mask-offset N]
+//       [--original PATTERN]  (the Additional source input)
 //       [--paint FILE] [--recovery-folder DIR] [--dump DIR]
 //
 // --host resolve presents itself as DaVinci Resolve (viewer painting, windowed
@@ -180,7 +181,7 @@ Clip& clip_named(Effect& e, const std::string& n) {
   return n == "Source" ? e.source : n == "Output" ? e.output : n == "Mask" ? e.mask : e.original;
 }
 
-std::map<int, std::string> source_files, mask_files;
+std::map<int, std::string> source_files, mask_files, original_files;
 int width = 0, height = 0;
 std::map<std::string, std::shared_ptr<adrcli::Image>> decoded;
 std::shared_ptr<adrcli::Image> decode(const std::string& path) {
@@ -224,9 +225,10 @@ OfxStatus clipGetImage(OfxImageClipHandle c, OfxTime t, const OfxRectD*, OfxProp
     if (!clip.images.count(f)) {
       if (clip.role == "Output") {
         clip.images[f] = make_image(nullptr, width, height, 3, true);
-      } else if (clip.role == "Source") {
-        auto it = source_files.find(f);
-        if (it == source_files.end()) return kOfxStatFailed;
+      } else if (clip.role == "Source" || clip.role == "Original") {
+        auto& files = clip.role == "Source" ? source_files : original_files;
+        auto it = files.find(f);
+        if (it == files.end()) return kOfxStatFailed;
         auto im = decode(it->second);
         std::vector<float> rgb(size_t(width) * height * 3);
         const int ch = im->info.channels;
@@ -332,7 +334,7 @@ void env(const char* k, const std::string& v) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string plugin_path, input, clip, frames, mask, paint_file, recovery_folder, dump;
+  std::string plugin_path, input, clip, frames, mask, original, paint_file, recovery_folder, dump;
   std::vector<std::pair<std::string, std::string>> sets;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -346,6 +348,7 @@ int main(int argc, char** argv) {
     else if (a == "--frames") frames = next();
     else if (a == "--host") resolveHost = next() == "resolve";
     else if (a == "--mask") mask = next();
+    else if (a == "--original") original = next();
     else if (a == "--mask-offset") maskOffset = std::stoi(next());
     else if (a == "--paint") paint_file = next();
     else if (a == "--recovery-folder") recovery_folder = next();
@@ -367,6 +370,7 @@ int main(int argc, char** argv) {
     const auto range = parse_range(clip);
     source_files = list_pattern(input, range.front(), range.back(), true);
     if (!mask.empty()) mask_files = list_pattern(mask, range.front() + maskOffset, range.back() + maskOffset, false);
+    if (!original.empty()) original_files = list_pattern(original, range.front(), range.back(), true);
     const auto info = adrcli::read_info(source_files.begin()->second);
     width = info.width;
     height = info.height;
@@ -445,7 +449,7 @@ int main(int argc, char** argv) {
     setDoubleN(H(effect.source.props), kOfxImageEffectPropFrameRange, 2, fr);
     for (Clip* c : {&effect.source, &effect.output, &effect.mask, &effect.original}) {
       setString(H(c->props), kOfxImageClipPropFieldOrder, 0, kOfxImageFieldNone);
-      setInt(H(c->props), kOfxImageClipPropConnected, 0, c == &effect.mask ? !mask.empty() : c != &effect.original);
+      setInt(H(c->props), kOfxImageClipPropConnected, 0, c == &effect.mask ? !mask.empty() : c == &effect.original ? !original.empty() : true);
     }
     setDouble(H(effect.props), kOfxImageEffectPropFrameRate, 0, 24);
     call(kOfxActionCreateInstance, handle, nullptr, "create instance");

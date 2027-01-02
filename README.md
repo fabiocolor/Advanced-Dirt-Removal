@@ -1,6 +1,6 @@
 # Advanced Dirt Removal
 
-[![Version](https://img.shields.io/badge/version-2.3.2-blue?style=flat-square)](https://github.com/fabiocolor/Advanced-Dirt-Removal/releases)
+[![Version](https://img.shields.io/badge/version-2.4.0-blue?style=flat-square)](https://github.com/fabiocolor/Advanced-Dirt-Removal/releases)
 [![Code licence](https://img.shields.io/badge/code-MIT-green?style=flat-square)](LICENSE)
 [![Weights licence](https://img.shields.io/badge/model%20weights-CC%20BY--NC%204.0-orange?style=flat-square)](WEIGHTS_LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey?style=flat-square)](#install)
@@ -207,7 +207,9 @@ adr clean -i /scans/reel1 -o /out/reel1 --frames 1004-1006 \
 
 Each release has a download of the tool for macOS, Windows and Linux, and it
 is built with the plugin (`build/cli/adr`). See [docs/CLI.md](docs/CLI.md)
-for every option, the JSON summary and the exit codes.
+for every option, the JSON summary and the exit codes. Agents can start with
+`adr guide` (how to work with the tool) and `adr controls` (every control and
+option as JSON).
 
 ## Limits
 

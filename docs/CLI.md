@@ -70,11 +70,44 @@ adr clean -i /scans/reel1 -o /out/review --frames 1001-1010 --view high_frequenc
 # High frequency view of frames cleaned elsewhere (no cleaning), as 8-bit DPX stills
 adr high-frequency -i /restored/reel1 -o /out/hf --frames 1001-1010 \
     --format dpx --dpx-bits 8
+
+# Another confidence without scoring the shot again
+adr clean -i /scans/reel1 -o /out/a --frames 1001-1100 --auto-recovery on --recovery-maps /out/maps
+adr clean -i /scans/reel1 -o /out/b --frames 1001-1100 --auto-recovery on --recovery-confidence 0.7 \
+    --reuse-recovery-maps /out/maps
+
+# Overscanned scan: clean the picture, deliver the rest exactly as scanned
+adr clean -i /scans/reel1 -o /out/reel1 --frames 1001-1100 --picture-area 100,60,1900,1440
 ```
 
 `adr help` documents every option. `adr params` lists every control as JSON,
 `adr info -i INPUT` describes an input sequence, and `adr version` lists the
 versions and the backends available on this computer.
+
+## For agents
+
+- `adr guide` prints how to work with the tool as plain text: what it is for,
+  where it sits in the usual signal path, defaults first and then one correction
+  at a time, which single control answers which fault and in which direction,
+  how to check a result, and what never to do.
+- `adr controls` prints one JSON document:
+  - `controls`: every control with `option`, `type`, `min`/`max` or `choices`,
+    `default`, `ofx_id` (the plugin parameter it mirrors), `stage`,
+    `description`, `active_when` (when it only applies with another setting) and
+    `spanish_factory_value` (where the plugin's Spanish factory setting differs);
+  - `options`: every other option, with the plugin parameters or inputs it
+    stands for (`ofx_id`, where `clip:NAME` is an input) and its default;
+  - `plugin_only`: the plugin parameters with no counterpart here, and why
+    (viewer painting, status texts, the plugin's internal storage);
+  - `stage_order`, and `guide` (the lines of `adr guide`).
+
+`cli/tests/test_agent_interface.py` compares this document with the plugin's
+parameter definitions, so the two cannot drift apart. `adr params` is the
+earlier, shorter list and stays as it was.
+
+Nothing is adjusted silently. A value outside a control's range and settings that
+contradict each other are refused (exit code 2). A changed control that has no
+effect with the other settings is reported in `warnings`.
 
 ## Input
 
@@ -136,6 +169,7 @@ choices:
 adr clean ... --sensitivity 0.9 --shot-changes skip --remove-light off
 adr clean ... --set sensitivity=0.9 --set shot_changes=2
 adr clean ... --params settings.json     # {"sensitivity": 0.9, "shot_changes": "skip"}
+adr clean ... --params run.json          # every control of an earlier run, from its summary
 ```
 
 Booleans take `on`/`off`, `true`/`false` or `1`/`0`. Choices take the label
@@ -155,6 +189,22 @@ are refused (exit code 2).
 
 What each control does is described in the [user guide](USER_GUIDE.md).
 `adr params` prints the full table (type, default, range, choices, help).
+
+### Starting settings of a method
+
+In the plugin, Recovery and Spanish dirt removal each keep their own cleaning
+settings, with three **Cleaning defaults** buttons. Here:
+
+| Option | Plugin button | What it does |
+| --- | --- | --- |
+| `--factory-settings` | Use factory settings | Starts from the factory settings of the chosen `--mask-mode` (for Spanish, the stronger ones below). |
+| `--load-defaults` | Load my default | Starts from this user's saved settings for that mode. Refused if none are saved (exit code 3). |
+| `--save-defaults` | Save as my default | After a successful run, saves its cleaning settings for that mode. |
+
+Controls given on the command line or in `--params` win over the loaded ones.
+The files are the plugin's own (`automatic.adrcfg` and `spanish.adrcfg`), in
+`$ADR_USER_DEFAULTS_DIR` or the plugin's folder for this user, so settings saved
+in one can be loaded in the other.
 
 ## High frequency view
 
@@ -219,6 +269,14 @@ each spot as an editable rectangle stroke, like **Find dirt** in the plugin.
 Both need the dirt detection model (`--dirt-model PATH`, `$ADR_FIGUE_MODEL`, or `figue-model.bin`
 next to the program).
 
+`--recovery-maps` also writes `maps.json`, which records the cleaned picture each
+map belongs to. `--reuse-recovery-maps DIR` then uses the maps instead of running
+the model, so trying another `--recovery-confidence` costs no scoring, as in the
+plugin. A map is used only when the frame's cleaned picture is exactly the one it
+was calculated from; if the frames or the cleaning settings changed, the run
+stops (exit code 3). It cannot be used with `--dirt-check on`, whose maps depend
+on the confidence.
+
 The model is found in this order: `--recovery-model PATH`,
 `$ADR_RECOVERY_MODEL`, `recovery-model.bin` next to the program,
 `../share/advanced-dirt-removal/recovery-model.bin`, then the source tree. The
@@ -240,7 +298,7 @@ cannot be combined with auto recovery.
 
 In the plugin, Spanish dirt removal starts with stronger cleaning settings.
 `--mask-mode spanish` changes no other control, so to start from the same
-settings as the plugin add:
+settings as the plugin add `--factory-settings`, which is the same as:
 
 ```sh
 --sensitivity 1 --extra-sensitivity on --analysis-detail 1 --repair-amount 1.5 --motion-guard 0
@@ -279,6 +337,32 @@ cleans one continuous pass, as the plugin does with a Mask input in other
 hosts. The default, `auto`, uses `window` for boxes and stroke documents and
 `sequence` for a mask sequence.
 
+## Picture area
+
+On an overscanned scan the whole frame is cleaned, frame lines and perforations
+included. `--picture-area X,Y,W,H` (pixels from the top left) delivers everything
+outside that rectangle exactly as the source; inside it the result does not
+change. It adds four Recovery rectangles for the whole clip, which is how the
+same is done in the plugin, and they combine with `--boxes` and `--paint`.
+Recovery mode only, and not with `--mask`.
+
+## Additional source: a picture cleaned elsewhere
+
+`--additional-source SPEC` is the plugin's **Paint source: Additional source**. The
+input is a picture another tool already cleaned and `SPEC` its aligned original, of
+the same size (frame + `--additional-source-offset N`). Nothing is cleaned and no
+GPU is used: `--boxes`, `--paint`, `--picture-area` or `--mask` give the original
+back, and the views show what the other tool changed.
+
+```sh
+adr clean -i /cleaned/reel1 --additional-source /scans/reel1 -o /out/reel1 \
+    --frames 1001-1010 --boxes give_back.json
+```
+
+As in the plugin it needs Video input encoding, auto recovery off and repeated
+frames off. The statistics compare the output with the original. The output keeps
+the input's file header.
+
 ## Backends
 
 `--backend auto|metal|cuda|opencl|cpu[:index]`. `auto` tries the GPUs first,
@@ -293,6 +377,9 @@ unless `--quiet`. It holds:
 
 - `tool`, `version`, `engine`, `kernel_source_sha256`, `command`, `dry_run`;
 - `input`: pattern, format, size, channels, bit depth, clip and frames;
+- `options`: every option as used, given or not;
+- `delivery`: false when the run wrote a view instead of the restored picture. A
+  view is for review, never a delivery;
 - `controls`: every control with its label, type, default and value;
   `changed_controls` lists the ones not at their default;
 - `masks`, `output`, `plan` (the passes the frames are cleaned in),

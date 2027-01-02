@@ -1,5 +1,31 @@
 # Release notes
 
+## 2.4.0
+
+This release is about the command-line tool, `adr`. The plugin, the engine and
+the model weights are unchanged from 2.3.2, and existing commands give the same
+frames.
+
+### New
+
+- **For agents and scripts.** `adr controls` prints every control and option as
+  JSON, with its range, default and the plugin parameter it mirrors. `adr guide`
+  explains how to work with the tool: which control answers which fault and how
+  to check a result.
+- **Picture area.** `--picture-area X,Y,W,H` leaves everything outside the
+  picture of an overscanned scan, such as the sound track, exactly as it was.
+- **Plugin abilities the tool did not have.** Give the original back on a
+  picture cleaned elsewhere (`--additional-source`), use the Cleaning defaults
+  (`--factory-settings`, `--load-defaults`, `--save-defaults`), and try another
+  recovery confidence without scoring the shot again (`--reuse-recovery-maps`).
+- `--params` also takes the JSON summary of an earlier run.
+
+### Changed
+
+- Settings that contradict each other are refused instead of ignored, for
+  example `--recovery-maps` without auto recovery. Check scripts that pass such
+  settings. The [changelog](../CHANGELOG.md) lists them.
+
 ## 2.3.2
 
 Fixes for older AMD Radeon cards. Nothing changes on other GPUs or on the CPU.
