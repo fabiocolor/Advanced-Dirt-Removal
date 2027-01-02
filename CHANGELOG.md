@@ -2,7 +2,7 @@
 
 Longer notes for each release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
-## Unreleased
+## 2.4.0
 
 Command-line tool only. The plugin and the engine are unchanged, and existing
 commands give the same frames.
